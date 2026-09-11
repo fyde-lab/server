@@ -49,9 +49,8 @@ mod tests {
     use crate::documents::storage_sqlite::SqliteDocumentsStorage;
 
     async fn service() -> DefaultDocumentsService {
-        let storage = SqliteDocumentsStorage::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let storage = SqliteDocumentsStorage::new(pool).await.unwrap();
         DefaultDocumentsService::new(Arc::new(storage))
     }
 

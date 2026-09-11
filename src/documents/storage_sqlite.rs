@@ -1,10 +1,5 @@
-use std::str::FromStr;
-
 use async_trait::async_trait;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use super::{Document, DocumentMeta, DocumentsError, Result};
@@ -33,24 +28,11 @@ pub struct SqliteDocumentsStorage {
 }
 
 impl SqliteDocumentsStorage {
-    /// Connects to the SQLite database at `url`, creating the database file
-    /// and the `documents` table if they don't already exist.
+    /// Creates the `documents` table if it doesn't already exist on `pool`.
     ///
-    /// `url` accepts any `sqlx` SQLite connection string, e.g.
-    /// `sqlite://fyde.db` or `sqlite::memory:`.
-    pub async fn connect(url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(url)
-            .map_err(storage_err)?
-            .create_if_missing(true);
-
-        // SQLite only supports a single writer at a time, so a single pooled
-        // connection avoids lock-contention errors under concurrent writes.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .map_err(storage_err)?;
-
+    /// `pool` is expected to be shared with the other storages persisting to
+    /// the same SQLite database (see [`crate::db::connect`]).
+    pub async fn new(pool: SqlitePool) -> Result<Self> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,

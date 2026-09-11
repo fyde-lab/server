@@ -103,9 +103,8 @@ mod tests {
     use crate::users::storage_sqlite::SqliteUsersStorage;
 
     async fn service() -> DefaultUsersService {
-        let storage = SqliteUsersStorage::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let storage = SqliteUsersStorage::new(pool).await.unwrap();
         DefaultUsersService::new(Arc::new(storage))
     }
 

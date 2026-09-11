@@ -1,0 +1,23 @@
+use std::str::FromStr;
+
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+
+/// Connects to the SQLite database at `url`, creating the database file if
+/// it doesn't already exist.
+///
+/// `url` accepts any `sqlx` SQLite connection string, e.g. `sqlite://fyde.db`
+/// or `sqlite::memory:`. The returned pool is meant to be shared by every
+/// storage that persists to this database.
+pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
+
+    // SQLite only supports a single writer at a time, so a single pooled
+    // connection avoids lock-contention errors under concurrent writes.
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+}

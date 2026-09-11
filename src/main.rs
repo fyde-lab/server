@@ -1,3 +1,4 @@
+mod db;
 mod documents;
 mod users;
 
@@ -23,14 +24,18 @@ async fn main() {
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://fyde.db".to_string());
 
-    let documents_storage = SqliteDocumentsStorage::connect(&database_url)
+    let pool = db::connect(&database_url)
         .await
-        .expect("failed to connect to the documents database");
+        .expect("failed to connect to the database");
+
+    let documents_storage = SqliteDocumentsStorage::new(pool.clone())
+        .await
+        .expect("failed to initialize the documents storage");
     let documents_service = Arc::new(DefaultDocumentsService::new(Arc::new(documents_storage)));
 
-    let users_storage = SqliteUsersStorage::connect(&database_url)
+    let users_storage = SqliteUsersStorage::new(pool)
         .await
-        .expect("failed to connect to the users database");
+        .expect("failed to initialize the users storage");
     let users_service = Arc::new(DefaultUsersService::new(Arc::new(users_storage)));
 
     let app = Router::new()
