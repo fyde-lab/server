@@ -27,7 +27,9 @@ pub struct Document {
 pub struct DocumentMeta {
     pub id: Uuid,
     pub name: String,
+    #[serde(with = "serde_bytes")]
     pub dek: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub metadatas: Vec<u8>,
 }
 

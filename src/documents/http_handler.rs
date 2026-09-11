@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{DocumentsService, NewDocument};
@@ -22,6 +22,28 @@ struct SaveDocumentRequest {
     dek: Vec<u8>,
     #[serde(with = "serde_bytes")]
     metadatas: Vec<u8>,
+}
+
+/// The MessagePack body returned by [`save_document`].
+#[derive(Serialize)]
+struct SaveDocumentResponse {
+    id: Uuid,
+}
+
+/// Wraps a value to be encoded as a MessagePack response body, with an
+/// `application/msgpack` content type.
+struct MsgPack<T>(T);
+
+impl<T: Serialize> IntoResponse for MsgPack<T> {
+    fn into_response(self) -> Response {
+        match rmp_serde::to_vec_named(&self.0) {
+            Ok(bytes) => ([(header::CONTENT_TYPE, "application/msgpack")], bytes).into_response(),
+            Err(err) => {
+                tracing::error!("failed to encode messagepack response: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -71,7 +93,7 @@ async fn save_document(
     match state.service.save(document).await {
         Ok(document) => (
             StatusCode::CREATED,
-            Json(serde_json::json!({ "id": document.id })),
+            MsgPack(SaveDocumentResponse { id: document.id }),
         )
             .into_response(),
         Err(err) => {
@@ -82,10 +104,10 @@ async fn save_document(
 }
 
 /// Lists the metadata of every stored document (not their file content), as
-/// a JSON array.
+/// a MessagePack array.
 async fn list_documents(State(state): State<DocumentsState>) -> impl IntoResponse {
     match state.service.list().await {
-        Ok(documents) => Json(documents).into_response(),
+        Ok(documents) => MsgPack(documents).into_response(),
         Err(err) => {
             tracing::error!("failed to list documents: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
