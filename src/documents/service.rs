@@ -24,7 +24,6 @@ impl DocumentsService for DefaultDocumentsService {
     async fn save(&self, document: NewDocument) -> Result<Document> {
         let document = Document {
             id: Uuid::new_v4(),
-            name: document.name,
             content: document.content,
             dek: document.dek,
             metadatas: document.metadatas,
@@ -62,7 +61,6 @@ mod tests {
 
         let saved = service
             .save(NewDocument {
-                name: "hello.txt".to_string(),
                 content: b"hello world".to_vec(),
                 dek: b"dek".to_vec(),
                 metadatas: b"metadatas".to_vec(),
@@ -90,7 +88,6 @@ mod tests {
 
         let a = service
             .save(NewDocument {
-                name: "a.txt".to_string(),
                 content: b"a".to_vec(),
                 dek: b"dek-a".to_vec(),
                 metadatas: b"metadatas-a".to_vec(),
@@ -99,7 +96,6 @@ mod tests {
             .unwrap();
         let b = service
             .save(NewDocument {
-                name: "b.txt".to_string(),
                 content: b"b".to_vec(),
                 dek: b"dek-b".to_vec(),
                 metadatas: b"metadatas-b".to_vec(),
@@ -113,13 +109,11 @@ mod tests {
         let mut expected = vec![
             DocumentMeta {
                 id: a.id,
-                name: a.name,
                 dek: a.dek,
                 metadatas: a.metadatas,
             },
             DocumentMeta {
                 id: b.id,
-                name: b.name,
                 dek: b.dek,
                 metadatas: b.metadatas,
             },

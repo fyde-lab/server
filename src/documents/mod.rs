@@ -14,7 +14,6 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub id: Uuid,
-    pub name: String,
     pub content: Vec<u8>,
     /// The data encryption key used to encrypt `content` and `metadatas`.
     pub dek: Vec<u8>,
@@ -26,7 +25,6 @@ pub struct Document {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DocumentMeta {
     pub id: Uuid,
-    pub name: String,
     #[serde(with = "serde_bytes")]
     pub dek: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -36,7 +34,6 @@ pub struct DocumentMeta {
 /// A file to be stored by the documents service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDocument {
-    pub name: String,
     pub content: Vec<u8>,
     pub dek: Vec<u8>,
     pub metadatas: Vec<u8>,

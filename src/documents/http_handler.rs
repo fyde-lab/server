@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -61,20 +61,11 @@ pub fn router(service: Arc<dyn DocumentsService>) -> Router {
 }
 
 /// Saves the request body as a new document. The body is a MessagePack
-/// object with `content`, `dek` and `metadatas` byte-array fields. The file
-/// name is taken from the `x-file-name` header, falling back to a sensible
-/// default when absent.
+/// object with `content`, `dek` and `metadatas` byte-array fields.
 async fn save_document(
     State(state): State<DocumentsState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let name = headers
-        .get("x-file-name")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("untitled")
-        .to_string();
-
     let request: SaveDocumentRequest = match rmp_serde::from_slice(&body) {
         Ok(request) => request,
         Err(err) => {
@@ -84,7 +75,6 @@ async fn save_document(
     };
 
     let document = NewDocument {
-        name,
         content: request.content,
         dek: request.dek,
         metadatas: request.metadatas,
@@ -120,13 +110,7 @@ async fn fetch_document(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     match state.service.fetch(id).await {
-        Ok(Some(document)) => {
-            let mut headers = HeaderMap::new();
-            if let Ok(value) = format!("attachment; filename=\"{}\"", document.name).parse() {
-                headers.insert(header::CONTENT_DISPOSITION, value);
-            }
-            (headers, document.content).into_response()
-        }
+        Ok(Some(document)) => document.content.into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
             tracing::error!("failed to fetch document: {err}");

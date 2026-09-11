@@ -54,7 +54,6 @@ impl SqliteDocumentsStorage {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
                 content BLOB NOT NULL,
                 dek BLOB NOT NULL,
                 metadatas BLOB NOT NULL
@@ -72,11 +71,10 @@ impl SqliteDocumentsStorage {
 impl DocumentsStorage for SqliteDocumentsStorage {
     async fn insert(&self, document: &Document) -> Result<()> {
         sqlx::query(
-            "INSERT INTO documents (id, name, content, dek, metadatas)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO documents (id, content, dek, metadatas)
+             VALUES (?, ?, ?, ?)",
         )
         .bind(document.id.to_string())
-        .bind(&document.name)
         .bind(&document.content)
         .bind(&document.dek)
         .bind(&document.metadatas)
@@ -89,7 +87,7 @@ impl DocumentsStorage for SqliteDocumentsStorage {
 
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>> {
         let row =
-            sqlx::query("SELECT id, name, content, dek, metadatas FROM documents WHERE id = ?")
+            sqlx::query("SELECT id, content, dek, metadatas FROM documents WHERE id = ?")
                 .bind(id.to_string())
                 .fetch_optional(&self.pool)
                 .await
@@ -102,7 +100,6 @@ impl DocumentsStorage for SqliteDocumentsStorage {
         let id: String = row.try_get("id").map_err(storage_err)?;
         Ok(Some(Document {
             id: Uuid::parse_str(&id).map_err(storage_err)?,
-            name: row.try_get("name").map_err(storage_err)?,
             content: row.try_get("content").map_err(storage_err)?,
             dek: row.try_get("dek").map_err(storage_err)?,
             metadatas: row.try_get("metadatas").map_err(storage_err)?,
@@ -110,7 +107,7 @@ impl DocumentsStorage for SqliteDocumentsStorage {
     }
 
     async fn list(&self) -> Result<Vec<DocumentMeta>> {
-        let rows = sqlx::query("SELECT id, name, dek, metadatas FROM documents")
+        let rows = sqlx::query("SELECT id, dek, metadatas FROM documents")
             .fetch_all(&self.pool)
             .await
             .map_err(storage_err)?;
@@ -120,7 +117,6 @@ impl DocumentsStorage for SqliteDocumentsStorage {
                 let id: String = row.try_get("id").map_err(storage_err)?;
                 Ok(DocumentMeta {
                     id: Uuid::parse_str(&id).map_err(storage_err)?,
-                    name: row.try_get("name").map_err(storage_err)?,
                     dek: row.try_get("dek").map_err(storage_err)?,
                     metadatas: row.try_get("metadatas").map_err(storage_err)?,
                 })
