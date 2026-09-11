@@ -1,4 +1,5 @@
 mod documents;
+mod users;
 
 use std::sync::Arc;
 
@@ -13,15 +14,18 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use documents::{DocumentsService, NewDocument, SqliteDocumentsService};
+use users::{NewUser, SqliteUsersService, UsersError, UsersService};
 
 #[derive(Clone)]
 struct AppState {
     documents: Arc<dyn DocumentsService>,
+    users: Arc<dyn UsersService>,
 }
 
 #[tokio::main]
@@ -35,9 +39,13 @@ async fn main() {
     let documents = SqliteDocumentsService::connect(&database_url)
         .await
         .expect("failed to connect to the documents database");
+    let users = SqliteUsersService::connect(&database_url)
+        .await
+        .expect("failed to connect to the users database");
 
     let state = AppState {
         documents: Arc::new(documents),
+        users: Arc::new(users),
     };
 
     let app = Router::new()
@@ -45,6 +53,8 @@ async fn main() {
         .route("/ws", get(ws_handler))
         .route("/documents", get(list_documents).post(save_document))
         .route("/documents/{id}", get(fetch_document))
+        .route("/users", axum::routing::post(create_user))
+        .route("/users/login", axum::routing::post(login))
         .with_state(state);
 
     let addr = "0.0.0.0:8080";
@@ -151,6 +161,53 @@ async fn fetch_document(
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
             tracing::error!("failed to fetch document: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UserCredentials {
+    username: String,
+    password: String,
+}
+
+/// Creates a new user account. Responds with `409 Conflict` if the
+/// username is already taken.
+async fn create_user(
+    State(state): State<AppState>,
+    Json(credentials): Json<UserCredentials>,
+) -> impl IntoResponse {
+    let new_user = NewUser {
+        username: credentials.username,
+        password: credentials.password,
+    };
+
+    match state.users.create(new_user).await {
+        Ok(user) => (StatusCode::CREATED, Json(user)).into_response(),
+        Err(UsersError::UsernameTaken) => StatusCode::CONFLICT.into_response(),
+        Err(err) => {
+            tracing::error!("failed to create user: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Verifies a username/password pair. Responds with `401 Unauthorized` if
+/// the credentials are invalid.
+async fn login(
+    State(state): State<AppState>,
+    Json(credentials): Json<UserCredentials>,
+) -> impl IntoResponse {
+    match state
+        .users
+        .verify_password(&credentials.username, &credentials.password)
+        .await
+    {
+        Ok(user) => Json(user).into_response(),
+        Err(UsersError::InvalidCredentials) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(err) => {
+            tracing::error!("failed to verify credentials: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
