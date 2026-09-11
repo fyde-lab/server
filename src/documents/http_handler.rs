@@ -8,9 +8,21 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{DocumentsService, NewDocument};
+
+/// The MessagePack body expected by [`save_document`].
+#[derive(Deserialize)]
+struct SaveDocumentRequest {
+    #[serde(with = "serde_bytes")]
+    content: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    dek: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    metadatas: Vec<u8>,
+}
 
 #[derive(Clone)]
 struct DocumentsState {
@@ -26,11 +38,10 @@ pub fn router(service: Arc<dyn DocumentsService>) -> Router {
         .with_state(DocumentsState { service })
 }
 
-/// Saves the request body as a new document. The file name is taken from the
-/// `x-file-name` header, falling back to a sensible default when absent.
-///
-/// `dek` and `metadatas` are left as placeholders until encryption is wired
-/// up; the documents service already stores them as opaque blobs.
+/// Saves the request body as a new document. The body is a MessagePack
+/// object with `content`, `dek` and `metadatas` byte-array fields. The file
+/// name is taken from the `x-file-name` header, falling back to a sensible
+/// default when absent.
 async fn save_document(
     State(state): State<DocumentsState>,
     headers: HeaderMap,
@@ -42,11 +53,19 @@ async fn save_document(
         .unwrap_or("untitled")
         .to_string();
 
+    let request: SaveDocumentRequest = match rmp_serde::from_slice(&body) {
+        Ok(request) => request,
+        Err(err) => {
+            tracing::warn!("failed to decode document body: {err}");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+
     let document = NewDocument {
         name,
-        content: body.to_vec(),
-        dek: Vec::new(),
-        metadatas: Vec::new(),
+        content: request.content,
+        dek: request.dek,
+        metadatas: request.metadatas,
     };
 
     match state.service.save(document).await {
