@@ -68,12 +68,11 @@ impl DocumentsStorage for SqliteDocumentsStorage {
     }
 
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>> {
-        let row =
-            sqlx::query("SELECT id, content, dek, metadatas FROM documents WHERE id = ?")
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(storage_err)?;
+        let row = sqlx::query("SELECT id, content, dek, metadatas FROM documents WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage_err)?;
 
         let Some(row) = row else {
             return Ok(None);

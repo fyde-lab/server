@@ -40,9 +40,7 @@ impl Users for UsersGrpcService {
 
         match self.service.create(new_user).await {
             Ok(user) => Ok(Response::new(user.into())),
-            Err(UsersError::UsernameTaken) => {
-                Err(Status::already_exists("username already taken"))
-            }
+            Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
             Err(err) => {
                 tracing::error!("failed to create user: {err}");
                 Err(Status::internal("failed to create user"))

@@ -3,19 +3,24 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::changelog::{ChangelogService, EventType};
+
 use super::{
-    Document, DocumentMeta, DocumentsService, NewDocument, Result, storage_sqlite::DocumentsStorage,
+    Document, DocumentMeta, DocumentsError, DocumentsService, NewDocument, Result,
+    storage_sqlite::DocumentsStorage,
 };
 
 /// The default [`DocumentsService`] implementation: generates document ids
-/// and delegates persistence to an injected [`DocumentsStorage`].
+/// and delegates persistence to an injected [`DocumentsStorage`], logging
+/// every write to the injected [`ChangelogService`].
 pub struct DefaultDocumentsService {
     storage: Arc<dyn DocumentsStorage>,
+    changelog: Arc<dyn ChangelogService>,
 }
 
 impl DefaultDocumentsService {
-    pub fn new(storage: Arc<dyn DocumentsStorage>) -> Self {
-        Self { storage }
+    pub fn new(storage: Arc<dyn DocumentsStorage>, changelog: Arc<dyn ChangelogService>) -> Self {
+        Self { storage, changelog }
     }
 }
 
@@ -30,6 +35,11 @@ impl DocumentsService for DefaultDocumentsService {
         };
 
         self.storage.insert(&document).await?;
+
+        self.changelog
+            .record(document.id, EventType::Created)
+            .await
+            .map_err(|err| DocumentsError::Storage(err.to_string()))?;
 
         Ok(document)
     }
@@ -46,12 +56,24 @@ impl DocumentsService for DefaultDocumentsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changelog::{DefaultChangelogService, SqliteChangelogStorage};
     use crate::documents::storage_sqlite::SqliteDocumentsStorage;
 
     async fn service() -> DefaultDocumentsService {
+        let (service, _) = service_with_changelog().await;
+        service
+    }
+
+    async fn service_with_changelog() -> (DefaultDocumentsService, Arc<dyn ChangelogService>) {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteDocumentsStorage::new(pool).await.unwrap();
-        DefaultDocumentsService::new(Arc::new(storage))
+        let storage = SqliteDocumentsStorage::new(pool.clone()).await.unwrap();
+        let changelog_storage = SqliteChangelogStorage::new(pool).await.unwrap();
+        let changelog: Arc<dyn ChangelogService> =
+            Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
+        (
+            DefaultDocumentsService::new(Arc::new(storage), changelog.clone()),
+            changelog,
+        )
     }
 
     #[tokio::test]
@@ -70,6 +92,26 @@ mod tests {
         let fetched = service.fetch(saved.id).await.unwrap();
 
         assert_eq!(fetched, Some(saved));
+    }
+
+    #[tokio::test]
+    async fn saving_a_document_logs_a_created_changelog_entry() {
+        let (service, changelog) = service_with_changelog().await;
+
+        let saved = service
+            .save(NewDocument {
+                content: b"hello world".to_vec(),
+                dek: b"dek".to_vec(),
+                metadatas: b"metadatas".to_vec(),
+            })
+            .await
+            .unwrap();
+
+        let entries = changelog.list_for_document(saved.id).await.unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].document_id, saved.id);
+        assert_eq!(entries[0].event_type, EventType::Created);
     }
 
     #[tokio::test]
