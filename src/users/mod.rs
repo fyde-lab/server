@@ -1,23 +1,21 @@
-mod http_handler;
+mod grpc_handler;
 mod service;
 mod storage_sqlite;
 
-pub use http_handler::router;
+pub use grpc_handler::server;
 pub use service::DefaultUsersService;
 pub use storage_sqlite::SqliteUsersStorage;
 
 use async_trait::async_trait;
-use serde::Serialize;
 use uuid::Uuid;
 
 /// A user account managed by the users service.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub id: Uuid,
     pub username: String,
     /// An Argon2id hash of the user's password (see OWASP's Password
-    /// Storage Cheat Sheet). Never serialized in API responses.
-    #[serde(skip_serializing)]
+    /// Storage Cheat Sheet). Never exposed by the API.
     pub password_hash: String,
     pub created_at: i64,
 }

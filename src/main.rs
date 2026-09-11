@@ -4,12 +4,6 @@ mod users;
 
 use std::sync::Arc;
 
-use axum::{
-    Router,
-    extract::ws::{Message, WebSocket, WebSocketUpgrade},
-    response::IntoResponse,
-    routing::get,
-};
 use tracing_subscriber::EnvFilter;
 
 use documents::{DefaultDocumentsService, SqliteDocumentsStorage};
@@ -38,41 +32,13 @@ async fn main() {
         .expect("failed to initialize the users storage");
     let users_service = Arc::new(DefaultUsersService::new(Arc::new(users_storage)));
 
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/ws", get(ws_handler))
-        .merge(documents::router(documents_service))
-        .merge(users::router(users_service));
+    let grpc_addr = "0.0.0.0:50051".parse().unwrap();
+    let grpc_server = tonic::transport::Server::builder()
+        .add_service(documents::server(documents_service))
+        .add_service(users::server(users_service))
+        .serve(grpc_addr);
 
-    let addr = "0.0.0.0:8080";
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    tracing::info!("listening on {addr}");
-    axum::serve(listener, app).await.unwrap();
-}
+    tracing::info!("gRPC listening on {grpc_addr}");
 
-async fn healthz() -> &'static str {
-    "ok"
-}
-
-async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_socket)
-}
-
-async fn handle_socket(mut socket: WebSocket) {
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            Message::Text(text) => {
-                if socket.send(Message::Text(text)).await.is_err() {
-                    break;
-                }
-            }
-            Message::Binary(data) => {
-                if socket.send(Message::Binary(data)).await.is_err() {
-                    break;
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
+    grpc_server.await.unwrap();
 }

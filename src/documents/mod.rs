@@ -1,13 +1,12 @@
-mod http_handler;
+mod grpc_handler;
 mod service;
 mod storage_sqlite;
 
-pub use http_handler::router;
+pub use grpc_handler::server;
 pub use service::DefaultDocumentsService;
 pub use storage_sqlite::SqliteDocumentsStorage;
 
 use async_trait::async_trait;
-use serde::Serialize;
 use uuid::Uuid;
 
 /// A file stored by the documents service.
@@ -22,12 +21,10 @@ pub struct Document {
 }
 
 /// A document's metadata, without its file content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentMeta {
     pub id: Uuid,
-    #[serde(with = "serde_bytes")]
     pub dek: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     pub metadatas: Vec<u8>,
 }
 
