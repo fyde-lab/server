@@ -1,0 +1,45 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`fyde-server` is the Rust gRPC backend for the Fyde project. It's one component of a larger workspace of sibling directories (not a Cargo workspace, just adjacent checkouts under `../`):
+
+- `../api-protos` — protobuf definitions shared across components (this repo consumes them at build time)
+- `../sdk` — client SDK
+- `../tui` — terminal client
+- `../server` — this repository
+
+## Commands
+
+```sh
+cargo build              # build (also regenerates gRPC code from ../api-protos/*.proto)
+cargo test                # run all tests
+cargo test <name>         # run a single test by name (substring match)
+cargo fmt                 # format
+cargo clippy              # lint
+```
+
+There is no separate integration test suite; unit tests live inline in each module under `#[cfg(test)] mod tests`, exercising the service layer against an in-memory SQLite database (`sqlite::memory:`).
+
+Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. The SQLite database path defaults to `sqlite://fyde.db` (created on demand) and can be overridden with `DATABASE_URL`.
+
+The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, and `protoc`. `protoc` (or an equivalent on `PATH`) is required for `build.rs` to compile the `.proto` files.
+
+## Architecture
+
+Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `documents::grpc_handler::proto`).
+
+Each domain (`src/documents/`, `src/users/`) is a self-contained module following the same three-layer split:
+
+- **`mod.rs`** — the public domain types (e.g. `Document`, `NewDocument`), the domain error enum, and a `Service` trait (`DocumentsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
+- **`service.rs`** — the concrete `Default*Service` implementing the trait: business logic (id generation, password hashing, validation) that is storage-agnostic and depends only on a `Storage` trait object.
+- **`storage_sqlite.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a SQLite implementation. Each storage owns its table's `CREATE TABLE IF NOT EXISTS` migration, run on construction.
+- **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module.
+
+Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`), so services are tested against real SQLite storage in-memory rather than mocks.
+
+`src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server.
+
+Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.
