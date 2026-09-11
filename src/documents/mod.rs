@@ -1,6 +1,10 @@
-mod sqlite;
+mod http_handler;
+mod service;
+mod storage_sqlite;
 
-pub use sqlite::SqliteDocumentsService;
+pub use http_handler::router;
+pub use service::DefaultDocumentsService;
+pub use storage_sqlite::SqliteDocumentsStorage;
 
 use async_trait::async_trait;
 use serde::Serialize;
@@ -11,10 +15,11 @@ use uuid::Uuid;
 pub struct Document {
     pub id: Uuid,
     pub name: String,
-    pub content_type: String,
     pub content: Vec<u8>,
-    pub checksum: String,
-    pub created_at: i64,
+    /// The data encryption key used to encrypt `content` and `metadatas`.
+    pub dek: Vec<u8>,
+    /// Encrypted, opaque document metadata (e.g. content type, checksum).
+    pub metadatas: Vec<u8>,
 }
 
 /// A document's metadata, without its file content.
@@ -22,18 +27,17 @@ pub struct Document {
 pub struct DocumentMeta {
     pub id: Uuid,
     pub name: String,
-    pub content_type: String,
-    pub checksum: String,
-    pub created_at: i64,
+    pub dek: Vec<u8>,
+    pub metadatas: Vec<u8>,
 }
 
 /// A file to be stored by the documents service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDocument {
     pub name: String,
-    pub content_type: String,
     pub content: Vec<u8>,
-    pub checksum: String,
+    pub dek: Vec<u8>,
+    pub metadatas: Vec<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]

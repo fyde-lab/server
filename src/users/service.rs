@@ -1,5 +1,5 @@
 use std::{
-    str::FromStr,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -8,23 +8,12 @@ use argon2::{
     password_hash::{SaltString, rand_core::OsRng},
 };
 use async_trait::async_trait;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
 use uuid::Uuid;
 
-use super::{NewUser, Result, User, UsersError, UsersService};
+use super::{NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
-}
-
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    matches!(
-        err.as_database_error().map(|db_err| db_err.kind()),
-        Some(sqlx::error::ErrorKind::UniqueViolation)
-    )
 }
 
 // OWASP-recommended Argon2id parameters (`Argon2::default()`: 19 MiB
@@ -45,48 +34,21 @@ fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
         .is_ok())
 }
 
-/// A [`UsersService`] backed by a SQLite database.
-pub struct SqliteUsersService {
-    pool: SqlitePool,
+/// The default [`UsersService`] implementation: hashes and verifies
+/// passwords and generates user ids, delegating persistence to an injected
+/// [`UsersStorage`].
+pub struct DefaultUsersService {
+    storage: Arc<dyn UsersStorage>,
 }
 
-impl SqliteUsersService {
-    /// Connects to the SQLite database at `url`, creating the database file
-    /// and the `users` table if they don't already exist.
-    ///
-    /// `url` accepts any `sqlx` SQLite connection string, e.g.
-    /// `sqlite://fyde.db` or `sqlite::memory:`.
-    pub async fn connect(url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(url)
-            .map_err(storage_err)?
-            .create_if_missing(true);
-
-        // SQLite only supports a single writer at a time, so a single pooled
-        // connection avoids lock-contention errors under concurrent writes.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .map_err(storage_err)?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(storage_err)?;
-
-        Ok(Self { pool })
+impl DefaultUsersService {
+    pub fn new(storage: Arc<dyn UsersStorage>) -> Self {
+        Self { storage }
     }
 }
 
 #[async_trait]
-impl UsersService for SqliteUsersService {
+impl UsersService for DefaultUsersService {
     async fn create(&self, user: NewUser) -> Result<User> {
         let NewUser { username, password } = user;
 
@@ -96,57 +58,23 @@ impl UsersService for SqliteUsersService {
             .await
             .map_err(storage_err)??;
 
-        let id = Uuid::new_v4();
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is before the unix epoch")
-            .as_secs() as i64;
-
-        sqlx::query(
-            "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(&username)
-        .bind(&password_hash)
-        .bind(created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| {
-            if is_unique_violation(&err) {
-                UsersError::UsernameTaken
-            } else {
-                storage_err(err)
-            }
-        })?;
-
-        Ok(User {
-            id,
+        let user = User {
+            id: Uuid::new_v4(),
             username,
             password_hash,
-            created_at,
-        })
+            created_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is before the unix epoch")
+                .as_secs() as i64,
+        };
+
+        self.storage.insert(&user).await?;
+
+        Ok(user)
     }
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
-        let row = sqlx::query(
-            "SELECT id, username, password_hash, created_at FROM users WHERE username = ?",
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage_err)?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-
-        let id: String = row.try_get("id").map_err(storage_err)?;
-        Ok(Some(User {
-            id: Uuid::parse_str(&id).map_err(storage_err)?,
-            username: row.try_get("username").map_err(storage_err)?,
-            password_hash: row.try_get("password_hash").map_err(storage_err)?,
-            created_at: row.try_get("created_at").map_err(storage_err)?,
-        }))
+        self.storage.fetch_by_username(username).await
     }
 
     async fn verify_password(&self, username: &str, password: &str) -> Result<User> {
@@ -172,12 +100,18 @@ impl UsersService for SqliteUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::users::storage_sqlite::SqliteUsersStorage;
+
+    async fn service() -> DefaultUsersService {
+        let storage = SqliteUsersStorage::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        DefaultUsersService::new(Arc::new(storage))
+    }
 
     #[tokio::test]
     async fn creates_and_fetches_a_user() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         let created = service
             .create(NewUser {
@@ -196,9 +130,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_username_returns_none() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         let fetched = service.fetch_by_username("nobody").await.unwrap();
 
@@ -207,9 +139,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_duplicate_username() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         service
             .create(NewUser {
@@ -232,9 +162,7 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_a_correct_password() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         let created = service
             .create(NewUser {
@@ -254,9 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_an_incorrect_password() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         service
             .create(NewUser {
@@ -276,9 +202,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_password_for_an_unknown_username() {
-        let service = SqliteUsersService::connect("sqlite::memory:")
-            .await
-            .unwrap();
+        let service = service().await;
 
         let err = service
             .verify_password("nobody", "whatever")

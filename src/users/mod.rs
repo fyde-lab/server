@@ -1,6 +1,10 @@
-mod sqlite;
+mod http_handler;
+mod service;
+mod storage_sqlite;
 
-pub use sqlite::SqliteUsersService;
+pub use http_handler::router;
+pub use service::DefaultUsersService;
+pub use storage_sqlite::SqliteUsersStorage;
 
 use async_trait::async_trait;
 use serde::Serialize;
