@@ -43,6 +43,10 @@ pub trait ChangelogStorage: Send + Sync {
 
     /// Lists every logged entry for a document, oldest first.
     async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>>;
+
+    /// Lists up to `limit` entries with an offset greater than or equal to
+    /// `offset`, oldest first.
+    async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>>;
 }
 
 /// A [`ChangelogStorage`] backed by a SQLite database.
@@ -104,17 +108,31 @@ impl ChangelogStorage for SqliteChangelogStorage {
         .await
         .map_err(storage_err)?;
 
-        rows.into_iter()
-            .map(|row| {
-                let document_id: String = row.try_get("document_id").map_err(storage_err)?;
-                let event_type: String = row.try_get("event_type").map_err(storage_err)?;
-                Ok(ChangelogEntry {
-                    offset: row.try_get("offset").map_err(storage_err)?,
-                    document_id: Uuid::parse_str(&document_id).map_err(storage_err)?,
-                    event_type: EventType::parse(&event_type)?,
-                    created_at: row.try_get("created_at").map_err(storage_err)?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(entry_from_row).collect()
     }
+
+    async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>> {
+        let rows = sqlx::query(
+            "SELECT offset, document_id, event_type, created_at FROM changelog
+             WHERE offset >= ? ORDER BY offset ASC LIMIT ?",
+        )
+        .bind(offset)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        rows.into_iter().map(entry_from_row).collect()
+    }
+}
+
+fn entry_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ChangelogEntry> {
+    let document_id: String = row.try_get("document_id").map_err(storage_err)?;
+    let event_type: String = row.try_get("event_type").map_err(storage_err)?;
+    Ok(ChangelogEntry {
+        offset: row.try_get("offset").map_err(storage_err)?,
+        document_id: Uuid::parse_str(&document_id).map_err(storage_err)?,
+        event_type: EventType::parse(&event_type)?,
+        created_at: row.try_get("created_at").map_err(storage_err)?,
+    })
 }

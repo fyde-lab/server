@@ -27,14 +27,15 @@ async fn main() {
     let changelog_storage = SqliteChangelogStorage::new(pool.clone())
         .await
         .expect("failed to initialize the changelog storage");
-    let changelog_service = Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
+    let changelog_service: Arc<dyn changelog::ChangelogService> =
+        Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
 
     let documents_storage = SqliteDocumentsStorage::new(pool.clone())
         .await
         .expect("failed to initialize the documents storage");
     let documents_service = Arc::new(DefaultDocumentsService::new(
         Arc::new(documents_storage),
-        changelog_service,
+        changelog_service.clone(),
     ));
 
     let users_storage = SqliteUsersStorage::new(pool)
@@ -46,6 +47,7 @@ async fn main() {
     let grpc_server = tonic::transport::Server::builder()
         .add_service(documents::server(documents_service))
         .add_service(users::server(users_service))
+        .add_service(changelog::server(changelog_service))
         .serve(grpc_addr);
 
     tracing::info!("gRPC listening on {grpc_addr}");

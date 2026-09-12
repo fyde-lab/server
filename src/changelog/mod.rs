@@ -1,6 +1,8 @@
+mod grpc_handler;
 mod service;
 mod storage_sqlite;
 
+pub use grpc_handler::server;
 pub use service::DefaultChangelogService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
@@ -42,4 +44,15 @@ pub trait ChangelogService: Send + Sync {
 
     /// Lists every logged entry for a document, oldest first.
     async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>>;
+
+    /// Lists up to `limit` entries recorded after `offset`, oldest first.
+    ///
+    /// An `offset` of 0 lists from the beginning of the changelog. A nonzero
+    /// `offset` must correspond to an existing entry; if it doesn't, `None`
+    /// is returned.
+    async fn list_since(&self, offset: i64, limit: u32) -> Result<Option<Vec<ChangelogEntry>>>;
+
+    /// Subscribes to entries as they're recorded, starting from the moment
+    /// of the call (it does not replay past entries).
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ChangelogEntry>;
 }
