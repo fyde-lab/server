@@ -92,3 +92,91 @@ impl DocumentsStorage for SqliteDocumentsStorage {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn storage() -> SqliteDocumentsStorage {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        SqliteDocumentsStorage::new(pool)
+    }
+
+    fn document(id: Uuid) -> Document {
+        Document {
+            id,
+            content: b"hello world".to_vec(),
+            dek: b"dek".to_vec(),
+            metadatas: b"metadatas".to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn inserts_and_fetches_a_document() {
+        let storage = storage().await;
+        let document = document(Uuid::new_v4());
+
+        storage.insert(&document).await.unwrap();
+
+        let fetched = storage.fetch(document.id).await.unwrap();
+
+        assert_eq!(fetched, Some(document));
+    }
+
+    #[tokio::test]
+    async fn fetching_an_unknown_id_returns_none() {
+        let storage = storage().await;
+
+        let fetched = storage.fetch(Uuid::new_v4()).await.unwrap();
+
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn lists_document_metadata_without_content() {
+        let storage = storage().await;
+
+        let a = Document {
+            id: Uuid::new_v4(),
+            content: b"a".to_vec(),
+            dek: b"dek-a".to_vec(),
+            metadatas: b"metadatas-a".to_vec(),
+        };
+        let b = Document {
+            id: Uuid::new_v4(),
+            content: b"b".to_vec(),
+            dek: b"dek-b".to_vec(),
+            metadatas: b"metadatas-b".to_vec(),
+        };
+        storage.insert(&a).await.unwrap();
+        storage.insert(&b).await.unwrap();
+
+        let mut listed = storage.list().await.unwrap();
+        listed.sort_by_key(|doc| doc.id);
+
+        let mut expected = vec![
+            DocumentMeta {
+                id: a.id,
+                dek: a.dek,
+                metadatas: a.metadatas,
+            },
+            DocumentMeta {
+                id: b.id,
+                dek: b.dek,
+                metadatas: b.metadatas,
+            },
+        ];
+        expected.sort_by_key(|doc| doc.id);
+
+        assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    async fn listing_with_no_documents_returns_an_empty_vec() {
+        let storage = storage().await;
+
+        let listed = storage.list().await.unwrap();
+
+        assert_eq!(listed, Vec::new());
+    }
+}

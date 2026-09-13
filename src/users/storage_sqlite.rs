@@ -86,3 +86,54 @@ impl UsersStorage for SqliteUsersStorage {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn storage() -> SqliteUsersStorage {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        SqliteUsersStorage::new(pool)
+    }
+
+    fn user(username: &str) -> User {
+        User {
+            id: Uuid::new_v4(),
+            username: username.to_string(),
+            password_hash: "hashed-password".to_string(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn inserts_and_fetches_a_user_by_username() {
+        let storage = storage().await;
+        let user = user("alice");
+
+        storage.insert(&user).await.unwrap();
+
+        let fetched = storage.fetch_by_username("alice").await.unwrap();
+
+        assert_eq!(fetched, Some(user));
+    }
+
+    #[tokio::test]
+    async fn fetching_an_unknown_username_returns_none() {
+        let storage = storage().await;
+
+        let fetched = storage.fetch_by_username("nobody").await.unwrap();
+
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_duplicate_username() {
+        let storage = storage().await;
+
+        storage.insert(&user("alice")).await.unwrap();
+
+        let err = storage.insert(&user("alice")).await.unwrap_err();
+
+        assert!(matches!(err, UsersError::UsernameTaken));
+    }
+}
