@@ -66,8 +66,8 @@ mod tests {
 
     async fn service_with_changelog() -> (DefaultDocumentsService, Arc<dyn ChangelogService>) {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteDocumentsStorage::new(pool.clone()).await.unwrap();
-        let changelog_storage = SqliteChangelogStorage::new(pool).await.unwrap();
+        let storage = SqliteDocumentsStorage::new(pool.clone());
+        let changelog_storage = SqliteChangelogStorage::new(pool);
         let changelog: Arc<dyn ChangelogService> =
             Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
         (

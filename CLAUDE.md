@@ -35,11 +35,11 @@ Each domain (`src/documents/`, `src/users/`) is a self-contained module followin
 
 - **`mod.rs`** — the public domain types (e.g. `Document`, `NewDocument`), the domain error enum, and a `Service` trait (`DocumentsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
 - **`service.rs`** — the concrete `Default*Service` implementing the trait: business logic (id generation, password hashing, validation) that is storage-agnostic and depends only on a `Storage` trait object.
-- **`storage_sqlite.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a SQLite implementation. Each storage owns its table's `CREATE TABLE IF NOT EXISTS` migration, run on construction.
+- **`storage_sqlite.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a SQLite implementation. Schema is not created here; it comes from the `migrations/` directory (see below).
 - **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module.
 
 Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`), so services are tested against real SQLite storage in-memory rather than mocks.
 
-`src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server.
+`src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
 
 Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.

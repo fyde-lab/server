@@ -28,24 +28,11 @@ pub struct SqliteDocumentsStorage {
 }
 
 impl SqliteDocumentsStorage {
-    /// Creates the `documents` table if it doesn't already exist on `pool`.
-    ///
-    /// `pool` is expected to be shared with the other storages persisting to
-    /// the same SQLite database (see [`crate::db::connect`]).
-    pub async fn new(pool: SqlitePool) -> Result<Self> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS documents (
-                id TEXT PRIMARY KEY,
-                content BLOB NOT NULL,
-                dek BLOB NOT NULL,
-                metadatas BLOB NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(storage_err)?;
-
-        Ok(Self { pool })
+    /// `pool` is expected to already have the `documents` table migrated
+    /// onto it (see [`crate::db::connect`]), and to be shared with the
+    /// other storages persisting to the same SQLite database.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 }
 

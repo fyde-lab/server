@@ -24,23 +24,17 @@ async fn main() {
         .await
         .expect("failed to connect to the database");
 
-    let changelog_storage = SqliteChangelogStorage::new(pool.clone())
-        .await
-        .expect("failed to initialize the changelog storage");
+    let changelog_storage = SqliteChangelogStorage::new(pool.clone());
     let changelog_service: Arc<dyn changelog::ChangelogService> =
         Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
 
-    let documents_storage = SqliteDocumentsStorage::new(pool.clone())
-        .await
-        .expect("failed to initialize the documents storage");
+    let documents_storage = SqliteDocumentsStorage::new(pool.clone());
     let documents_service = Arc::new(DefaultDocumentsService::new(
         Arc::new(documents_storage),
         changelog_service.clone(),
     ));
 
-    let users_storage = SqliteUsersStorage::new(pool)
-        .await
-        .expect("failed to initialize the users storage");
+    let users_storage = SqliteUsersStorage::new(pool);
     let users_service = Arc::new(DefaultUsersService::new(Arc::new(users_storage)));
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();

@@ -6,7 +6,8 @@ use sqlx::{
 };
 
 /// Connects to the SQLite database at `url`, creating the database file if
-/// it doesn't already exist.
+/// it doesn't already exist, and applies any pending migrations from the
+/// `migrations/` directory.
 ///
 /// `url` accepts any `sqlx` SQLite connection string, e.g. `sqlite://fyde.db`
 /// or `sqlite::memory:`. The returned pool is meant to be shared by every
@@ -16,8 +17,15 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
 
     // SQLite only supports a single writer at a time, so a single pooled
     // connection avoids lock-contention errors under concurrent writes.
-    SqlitePoolOptions::new()
+    let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
+        .await?;
+
+    sqlx::migrate!()
+        .run(&pool)
         .await
+        .map_err(|err| sqlx::Error::Migrate(Box::new(err)))?;
+
+    Ok(pool)
 }

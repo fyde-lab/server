@@ -33,24 +33,11 @@ pub struct SqliteUsersStorage {
 }
 
 impl SqliteUsersStorage {
-    /// Creates the `users` table if it doesn't already exist on `pool`.
-    ///
-    /// `pool` is expected to be shared with the other storages persisting to
-    /// the same SQLite database (see [`crate::db::connect`]).
-    pub async fn new(pool: SqlitePool) -> Result<Self> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(storage_err)?;
-
-        Ok(Self { pool })
+    /// `pool` is expected to already have the `users` table migrated onto it
+    /// (see [`crate::db::connect`]), and to be shared with the other
+    /// storages persisting to the same SQLite database.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 }
 

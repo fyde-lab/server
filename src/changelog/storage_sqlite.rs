@@ -55,24 +55,11 @@ pub struct SqliteChangelogStorage {
 }
 
 impl SqliteChangelogStorage {
-    /// Creates the `changelog` table if it doesn't already exist on `pool`.
-    ///
-    /// `pool` is expected to be shared with the other storages persisting to
-    /// the same SQLite database (see [`crate::db::connect`]).
-    pub async fn new(pool: SqlitePool) -> Result<Self> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS changelog (
-                offset INTEGER PRIMARY KEY AUTOINCREMENT,
-                document_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(storage_err)?;
-
-        Ok(Self { pool })
+    /// `pool` is expected to already have the `changelog` table migrated
+    /// onto it (see [`crate::db::connect`]), and to be shared with the
+    /// other storages persisting to the same SQLite database.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 }
 

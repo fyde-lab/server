@@ -102,7 +102,7 @@ mod tests {
 
     async fn service() -> DefaultChangelogService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteChangelogStorage::new(pool).await.unwrap();
+        let storage = SqliteChangelogStorage::new(pool);
         DefaultChangelogService::new(Arc::new(storage))
     }
 
