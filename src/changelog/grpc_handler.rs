@@ -3,7 +3,7 @@ use std::{pin::Pin, sync::Arc};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use tonic::{Request, Response, Status};
 
-use super::{ChangelogEntry, ChangelogService, EventType};
+use super::{ChangelogEntry, EventType, Service};
 
 pub mod proto {
     tonic::include_proto!("changelog");
@@ -17,16 +17,16 @@ use proto::{
 
 /// Builds the gRPC server for the changelog API, with `service` injected as
 /// the sole dependency.
-pub fn server(service: Arc<dyn ChangelogService>) -> ChangelogServer<impl Changelog> {
-    ChangelogServer::new(ChangelogGrpcService { service })
+pub fn server(service: Arc<dyn Service>) -> ChangelogServer<impl Changelog> {
+    ChangelogServer::new(GrpcService { service })
 }
 
-struct ChangelogGrpcService {
-    service: Arc<dyn ChangelogService>,
+struct GrpcService {
+    service: Arc<dyn Service>,
 }
 
 #[tonic::async_trait]
-impl Changelog for ChangelogGrpcService {
+impl Changelog for GrpcService {
     type WatchEventsStream = Pin<Box<dyn Stream<Item = Result<ChangelogEvent, Status>> + Send>>;
 
     /// Streams a [`ChangelogEvent`] every time a new entry is recorded,

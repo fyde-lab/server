@@ -3,7 +3,7 @@ mod service;
 mod storage_sqlite;
 
 pub use grpc_handler::server;
-pub use service::DefaultChangelogService;
+pub use service::DefaultService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
 use async_trait::async_trait;
@@ -37,7 +37,7 @@ pub type Result<T> = std::result::Result<T, ChangelogError>;
 
 /// Records write operations performed on documents.
 #[async_trait]
-pub trait ChangelogService: Send + Sync {
+pub trait Service: Send + Sync {
     /// Logs that `event_type` happened to the document identified by
     /// `document_id`, and returns the stored entry.
     async fn record(&self, document_id: Uuid, event_type: EventType) -> Result<ChangelogEntry>;

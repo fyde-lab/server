@@ -7,30 +7,28 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::{
-    ChangelogEntry, ChangelogService, EventType, Result, storage_sqlite::ChangelogStorage,
-};
+use super::{ChangelogEntry, EventType, Result, Service, storage_sqlite::ChangelogStorage};
 
 /// The maximum number of not-yet-delivered events buffered per subscriber
 /// before the slowest one starts missing entries.
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 
-/// The page size used by [`ChangelogService::list_since`] when the caller
+/// The page size used by [`Service::list_since`] when the caller
 /// doesn't specify one.
 const DEFAULT_PAGE_SIZE: u32 = 100;
 
-/// The largest page size [`ChangelogService::list_since`] will honor.
+/// The largest page size [`Service::list_since`] will honor.
 const MAX_PAGE_SIZE: u32 = 1000;
 
-/// The default [`ChangelogService`] implementation: generates entry ids and
+/// The default [`Service`] implementation: generates entry ids and
 /// timestamps, delegating persistence to an injected [`ChangelogStorage`],
 /// and broadcasting each recorded entry to live subscribers.
-pub struct DefaultChangelogService {
+pub struct DefaultService {
     storage: Arc<dyn ChangelogStorage>,
     events: broadcast::Sender<ChangelogEntry>,
 }
 
-impl DefaultChangelogService {
+impl DefaultService {
     pub fn new(storage: Arc<dyn ChangelogStorage>) -> Self {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self { storage, events }
@@ -38,7 +36,7 @@ impl DefaultChangelogService {
 }
 
 #[async_trait]
-impl ChangelogService for DefaultChangelogService {
+impl Service for DefaultService {
     async fn record(&self, document_id: Uuid, event_type: EventType) -> Result<ChangelogEntry> {
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -100,10 +98,10 @@ mod tests {
     use super::*;
     use crate::changelog::storage_sqlite::SqliteChangelogStorage;
 
-    async fn service() -> DefaultChangelogService {
+    async fn service() -> DefaultService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let storage = SqliteChangelogStorage::new(pool);
-        DefaultChangelogService::new(Arc::new(storage))
+        DefaultService::new(Arc::new(storage))
     }
 
     #[tokio::test]

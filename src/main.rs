@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use changelog::{DefaultChangelogService, SqliteChangelogStorage};
+use changelog::{DefaultService as DefaultChangelogService, SqliteChangelogStorage};
 use documents::{DefaultDocumentsService, SqliteDocumentsStorage};
 use users::{DefaultUsersService, SqliteUsersStorage};
 
@@ -25,7 +25,7 @@ async fn main() {
         .expect("failed to connect to the database");
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
-    let changelog_service: Arc<dyn changelog::ChangelogService> =
+    let changelog_service: Arc<dyn changelog::Service> =
         Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
 
     let documents_storage = SqliteDocumentsStorage::new(pool.clone());
