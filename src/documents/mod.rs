@@ -3,7 +3,7 @@ mod service;
 mod storage_sqlite;
 
 pub use grpc_handler::server;
-pub use service::DefaultDocumentsService;
+pub use service::DefaultService;
 pub use storage_sqlite::SqliteDocumentsStorage;
 
 use async_trait::async_trait;
@@ -17,14 +17,6 @@ pub struct Document {
     /// The data encryption key used to encrypt `content` and `metadatas`.
     pub dek: Vec<u8>,
     /// Encrypted, opaque document metadata (e.g. content type, checksum).
-    pub metadatas: Vec<u8>,
-}
-
-/// A document's metadata, without its file content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DocumentMeta {
-    pub id: Uuid,
-    pub dek: Vec<u8>,
     pub metadatas: Vec<u8>,
 }
 
@@ -46,14 +38,11 @@ pub type Result<T> = std::result::Result<T, DocumentsError>;
 
 /// Manages storage and retrieval of files.
 #[async_trait]
-pub trait DocumentsService: Send + Sync {
+pub trait Service: Send + Sync {
     /// Saves a new document and returns the stored record, including its
     /// generated id.
     async fn save(&self, document: NewDocument) -> Result<Document>;
 
     /// Fetches a document by id, or `None` if it doesn't exist.
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>>;
-
-    /// Lists the metadata of every stored document, without file content.
-    async fn list(&self) -> Result<Vec<DocumentMeta>>;
 }

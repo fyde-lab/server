@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
-use super::{Document, DocumentMeta, DocumentsError, Result};
+use crate::tools::uuid::UuidProvider;
+
+use super::{Document, DocumentsError, Result};
 
 fn storage_err(err: impl std::fmt::Display) -> DocumentsError {
     DocumentsError::Storage(err.to_string())
@@ -17,22 +21,23 @@ pub trait DocumentsStorage: Send + Sync {
 
     /// Fetches a document by id, or `None` if it doesn't exist.
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>>;
-
-    /// Lists the metadata of every stored document, without file content.
-    async fn list(&self) -> Result<Vec<DocumentMeta>>;
 }
 
 /// A [`DocumentsStorage`] backed by a SQLite database.
 pub struct SqliteDocumentsStorage {
     pool: SqlitePool,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
 impl SqliteDocumentsStorage {
     /// `pool` is expected to already have the `documents` table migrated
     /// onto it (see [`crate::db::connect`]), and to be shared with the
     /// other storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+        Self {
+            pool,
+            uuid_provider,
+        }
     }
 }
 
@@ -67,39 +72,22 @@ impl DocumentsStorage for SqliteDocumentsStorage {
 
         let id: String = row.try_get("id").map_err(storage_err)?;
         Ok(Some(Document {
-            id: Uuid::parse_str(&id).map_err(storage_err)?,
+            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             content: row.try_get("content").map_err(storage_err)?,
             dek: row.try_get("dek").map_err(storage_err)?,
             metadatas: row.try_get("metadatas").map_err(storage_err)?,
         }))
-    }
-
-    async fn list(&self) -> Result<Vec<DocumentMeta>> {
-        let rows = sqlx::query("SELECT id, dek, metadatas FROM documents")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage_err)?;
-
-        rows.into_iter()
-            .map(|row| {
-                let id: String = row.try_get("id").map_err(storage_err)?;
-                Ok(DocumentMeta {
-                    id: Uuid::parse_str(&id).map_err(storage_err)?,
-                    dek: row.try_get("dek").map_err(storage_err)?,
-                    metadatas: row.try_get("metadatas").map_err(storage_err)?,
-                })
-            })
-            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::uuid::DefaultUuidProvider;
 
     async fn storage() -> SqliteDocumentsStorage {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        SqliteDocumentsStorage::new(pool)
+        SqliteDocumentsStorage::new(pool, Arc::new(DefaultUuidProvider))
     }
 
     fn document(id: Uuid) -> Document {
@@ -130,53 +118,5 @@ mod tests {
         let fetched = storage.fetch(Uuid::new_v4()).await.unwrap();
 
         assert_eq!(fetched, None);
-    }
-
-    #[tokio::test]
-    async fn lists_document_metadata_without_content() {
-        let storage = storage().await;
-
-        let a = Document {
-            id: Uuid::new_v4(),
-            content: b"a".to_vec(),
-            dek: b"dek-a".to_vec(),
-            metadatas: b"metadatas-a".to_vec(),
-        };
-        let b = Document {
-            id: Uuid::new_v4(),
-            content: b"b".to_vec(),
-            dek: b"dek-b".to_vec(),
-            metadatas: b"metadatas-b".to_vec(),
-        };
-        storage.insert(&a).await.unwrap();
-        storage.insert(&b).await.unwrap();
-
-        let mut listed = storage.list().await.unwrap();
-        listed.sort_by_key(|doc| doc.id);
-
-        let mut expected = vec![
-            DocumentMeta {
-                id: a.id,
-                dek: a.dek,
-                metadatas: a.metadatas,
-            },
-            DocumentMeta {
-                id: b.id,
-                dek: b.dek,
-                metadatas: b.metadatas,
-            },
-        ];
-        expected.sort_by_key(|doc| doc.id);
-
-        assert_eq!(listed, expected);
-    }
-
-    #[tokio::test]
-    async fn listing_with_no_documents_returns_an_empty_vec() {
-        let storage = storage().await;
-
-        let listed = storage.list().await.unwrap();
-
-        assert_eq!(listed, Vec::new());
     }
 }

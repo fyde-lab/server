@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::{Row, SqlitePool};
-use uuid::Uuid;
+
+use crate::tools::uuid::UuidProvider;
 
 use super::{Result, User, UsersError};
 
@@ -30,14 +33,18 @@ pub trait UsersStorage: Send + Sync {
 /// A [`UsersStorage`] backed by a SQLite database.
 pub struct SqliteUsersStorage {
     pool: SqlitePool,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
 impl SqliteUsersStorage {
     /// `pool` is expected to already have the `users` table migrated onto it
     /// (see [`crate::db::connect`]), and to be shared with the other
     /// storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+        Self {
+            pool,
+            uuid_provider,
+        }
     }
 }
 
@@ -79,7 +86,7 @@ impl UsersStorage for SqliteUsersStorage {
 
         let id: String = row.try_get("id").map_err(storage_err)?;
         Ok(Some(User {
-            id: Uuid::parse_str(&id).map_err(storage_err)?,
+            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
             password_hash: row.try_get("password_hash").map_err(storage_err)?,
             created_at: row.try_get("created_at").map_err(storage_err)?,
@@ -90,10 +97,12 @@ impl UsersStorage for SqliteUsersStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::uuid::DefaultUuidProvider;
+    use uuid::Uuid;
 
     async fn storage() -> SqliteUsersStorage {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        SqliteUsersStorage::new(pool)
+        SqliteUsersStorage::new(pool, Arc::new(DefaultUuidProvider))
     }
 
     fn user(username: &str) -> User {

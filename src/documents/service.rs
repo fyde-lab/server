@@ -4,31 +4,40 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::changelog::{EventType, Service as ChangelogService};
+use crate::tools::uuid::UuidProvider;
 
 use super::{
-    Document, DocumentMeta, DocumentsError, DocumentsService, NewDocument, Result,
-    storage_sqlite::DocumentsStorage,
+    Document, DocumentsError, NewDocument, Result, Service, storage_sqlite::DocumentsStorage,
 };
 
 /// The default [`DocumentsService`] implementation: generates document ids
 /// and delegates persistence to an injected [`DocumentsStorage`], logging
 /// every write to the injected [`ChangelogService`].
-pub struct DefaultDocumentsService {
+pub struct DefaultService {
     storage: Arc<dyn DocumentsStorage>,
     changelog: Arc<dyn ChangelogService>,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
-impl DefaultDocumentsService {
-    pub fn new(storage: Arc<dyn DocumentsStorage>, changelog: Arc<dyn ChangelogService>) -> Self {
-        Self { storage, changelog }
+impl DefaultService {
+    pub fn new(
+        storage: Arc<dyn DocumentsStorage>,
+        changelog: Arc<dyn ChangelogService>,
+        uuid_provider: Arc<dyn UuidProvider>,
+    ) -> Self {
+        Self {
+            storage,
+            changelog,
+            uuid_provider,
+        }
     }
 }
 
 #[async_trait]
-impl DocumentsService for DefaultDocumentsService {
+impl Service for DefaultService {
     async fn save(&self, document: NewDocument) -> Result<Document> {
         let document = Document {
-            id: Uuid::new_v4(),
+            id: self.uuid_provider.generate(),
             content: document.content,
             dek: document.dek,
             metadatas: document.metadatas,
@@ -47,10 +56,6 @@ impl DocumentsService for DefaultDocumentsService {
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>> {
         self.storage.fetch(id).await
     }
-
-    async fn list(&self) -> Result<Vec<DocumentMeta>> {
-        self.storage.list().await
-    }
 }
 
 #[cfg(test)]
@@ -58,20 +63,22 @@ mod tests {
     use super::*;
     use crate::changelog::{DefaultService as DefaultChangelogService, SqliteChangelogStorage};
     use crate::documents::storage_sqlite::SqliteDocumentsStorage;
+    use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn service() -> DefaultDocumentsService {
+    async fn service() -> DefaultService {
         let (service, _) = service_with_changelog().await;
         service
     }
 
-    async fn service_with_changelog() -> (DefaultDocumentsService, Arc<dyn ChangelogService>) {
+    async fn service_with_changelog() -> (DefaultService, Arc<dyn ChangelogService>) {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteDocumentsStorage::new(pool.clone());
-        let changelog_storage = SqliteChangelogStorage::new(pool);
+        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
+        let storage = SqliteDocumentsStorage::new(pool.clone(), uuid_provider.clone());
+        let changelog_storage = SqliteChangelogStorage::new(pool, uuid_provider.clone());
         let changelog: Arc<dyn ChangelogService> =
             Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
         (
-            DefaultDocumentsService::new(Arc::new(storage), changelog.clone()),
+            DefaultService::new(Arc::new(storage), changelog.clone(), uuid_provider),
             changelog,
         )
     }
@@ -121,46 +128,5 @@ mod tests {
         let fetched = service.fetch(Uuid::new_v4()).await.unwrap();
 
         assert_eq!(fetched, None);
-    }
-
-    #[tokio::test]
-    async fn lists_document_metadata_without_content() {
-        let service = service().await;
-
-        let a = service
-            .save(NewDocument {
-                content: b"a".to_vec(),
-                dek: b"dek-a".to_vec(),
-                metadatas: b"metadatas-a".to_vec(),
-            })
-            .await
-            .unwrap();
-        let b = service
-            .save(NewDocument {
-                content: b"b".to_vec(),
-                dek: b"dek-b".to_vec(),
-                metadatas: b"metadatas-b".to_vec(),
-            })
-            .await
-            .unwrap();
-
-        let mut listed = service.list().await.unwrap();
-        listed.sort_by_key(|doc| doc.id);
-
-        let mut expected = vec![
-            DocumentMeta {
-                id: a.id,
-                dek: a.dek,
-                metadatas: a.metadatas,
-            },
-            DocumentMeta {
-                id: b.id,
-                dek: b.dek,
-                metadatas: b.metadatas,
-            },
-        ];
-        expected.sort_by_key(|doc| doc.id);
-
-        assert_eq!(listed, expected);
     }
 }

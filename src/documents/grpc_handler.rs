@@ -3,35 +3,44 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{DocumentMeta, DocumentsService, NewDocument};
+use crate::tools::uuid::UuidProvider;
+
+use super::{Document, NewDocument, Service};
 
 pub mod proto {
     tonic::include_proto!("documents");
 }
 
 use proto::{
-    DocumentMeta as ProtoDocumentMeta, FetchDocumentRequest, FetchDocumentResponse,
-    ListDocumentsRequest, ListDocumentsResponse, SaveDocumentRequest, SaveDocumentResponse,
+    EncryptedDocument, FetchDocumentRequest, FetchDocumentResponse, UploadDocumentRequest,
+    UploadDocumentResponse,
     documents_server::{Documents, DocumentsServer},
 };
 
-/// Builds the gRPC server for the documents API, with `service` injected as
-/// the sole dependency.
-pub fn server(service: Arc<dyn DocumentsService>) -> DocumentsServer<impl Documents> {
-    DocumentsServer::new(DocumentsGrpcService { service })
+/// Builds the gRPC server for the documents API, with `service` and
+/// `uuid_provider` injected as dependencies.
+pub fn server(
+    service: Arc<dyn Service>,
+    uuid_provider: Arc<dyn UuidProvider>,
+) -> DocumentsServer<impl Documents> {
+    DocumentsServer::new(DocumentsGrpcService {
+        service,
+        uuid_provider,
+    })
 }
 
 struct DocumentsGrpcService {
-    service: Arc<dyn DocumentsService>,
+    service: Arc<dyn Service>,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
 #[tonic::async_trait]
 impl Documents for DocumentsGrpcService {
-    /// Saves the request as a new document.
-    async fn save_document(
+    /// Uploads the request as a new document.
+    async fn upload_document(
         &self,
-        request: Request<SaveDocumentRequest>,
-    ) -> Result<Response<SaveDocumentResponse>, Status> {
+        request: Request<UploadDocumentRequest>,
+    ) -> Result<Response<UploadDocumentResponse>, Status> {
         let request = request.into_inner();
 
         let document = NewDocument {
@@ -41,12 +50,12 @@ impl Documents for DocumentsGrpcService {
         };
 
         match self.service.save(document).await {
-            Ok(document) => Ok(Response::new(SaveDocumentResponse {
+            Ok(document) => Ok(Response::new(UploadDocumentResponse {
                 id: document.id.to_string(),
             })),
             Err(err) => {
-                tracing::error!("failed to save document: {err}");
-                Err(Status::internal("failed to save document"))
+                tracing::error!("failed to upload document: {err}");
+                Err(Status::internal("failed to upload document"))
             }
         }
     }
@@ -57,11 +66,11 @@ impl Documents for DocumentsGrpcService {
         &self,
         request: Request<FetchDocumentRequest>,
     ) -> Result<Response<FetchDocumentResponse>, Status> {
-        let id = parse_id(&request.into_inner().id)?;
+        let id = parse_id(&request.into_inner().id, self.uuid_provider.as_ref())?;
 
         match self.service.fetch(id).await {
             Ok(Some(document)) => Ok(Response::new(FetchDocumentResponse {
-                content: document.content,
+                document: Some(document.into()),
             })),
             Ok(None) => Err(Status::not_found("document not found")),
             Err(err) => {
@@ -70,34 +79,21 @@ impl Documents for DocumentsGrpcService {
             }
         }
     }
-
-    /// Lists the metadata of every stored document (not their file content).
-    async fn list_documents(
-        &self,
-        _request: Request<ListDocumentsRequest>,
-    ) -> Result<Response<ListDocumentsResponse>, Status> {
-        match self.service.list().await {
-            Ok(documents) => Ok(Response::new(ListDocumentsResponse {
-                documents: documents.into_iter().map(Into::into).collect(),
-            })),
-            Err(err) => {
-                tracing::error!("failed to list documents: {err}");
-                Err(Status::internal("failed to list documents"))
-            }
-        }
-    }
 }
 
-fn parse_id(id: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(id).map_err(|_| Status::invalid_argument("invalid document id"))
+fn parse_id(id: &str, uuid_provider: &dyn UuidProvider) -> Result<Uuid, Status> {
+    uuid_provider
+        .parse(id)
+        .map_err(|_| Status::invalid_argument("invalid document id"))
 }
 
-impl From<DocumentMeta> for ProtoDocumentMeta {
-    fn from(meta: DocumentMeta) -> Self {
+impl From<Document> for EncryptedDocument {
+    fn from(document: Document) -> Self {
         Self {
-            id: meta.id.to_string(),
-            dek: meta.dek,
-            metadatas: meta.metadatas,
+            id: document.id.to_string(),
+            content: document.content,
+            dek: document.dek,
+            metadatas: document.metadatas,
         }
     }
 }

@@ -8,7 +8,8 @@ use argon2::{
     password_hash::{SaltString, rand_core::OsRng},
 };
 use async_trait::async_trait;
-use uuid::Uuid;
+
+use crate::tools::uuid::UuidProvider;
 
 use super::{NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage};
 
@@ -39,11 +40,15 @@ fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
 /// [`UsersStorage`].
 pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
 impl DefaultUsersService {
-    pub fn new(storage: Arc<dyn UsersStorage>) -> Self {
-        Self { storage }
+    pub fn new(storage: Arc<dyn UsersStorage>, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+        Self {
+            storage,
+            uuid_provider,
+        }
     }
 }
 
@@ -59,7 +64,7 @@ impl UsersService for DefaultUsersService {
             .map_err(storage_err)??;
 
         let user = User {
-            id: Uuid::new_v4(),
+            id: self.uuid_provider.generate(),
             username,
             password_hash,
             created_at: SystemTime::now()
@@ -100,12 +105,14 @@ impl UsersService for DefaultUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::uuid::DefaultUuidProvider;
     use crate::users::storage_sqlite::SqliteUsersStorage;
 
     async fn service() -> DefaultUsersService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteUsersStorage::new(pool);
-        DefaultUsersService::new(Arc::new(storage))
+        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
+        let storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
+        DefaultUsersService::new(Arc::new(storage), uuid_provider)
     }
 
     #[tokio::test]

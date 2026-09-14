@@ -97,10 +97,11 @@ impl Service for DefaultService {
 mod tests {
     use super::*;
     use crate::changelog::storage_sqlite::SqliteChangelogStorage;
+    use crate::tools::uuid::DefaultUuidProvider;
 
     async fn service() -> DefaultService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteChangelogStorage::new(pool);
+        let storage = SqliteChangelogStorage::new(pool, Arc::new(DefaultUuidProvider));
         DefaultService::new(Arc::new(storage))
     }
 

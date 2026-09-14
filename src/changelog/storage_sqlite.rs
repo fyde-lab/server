@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
+
+use crate::tools::uuid::UuidProvider;
 
 use super::{ChangelogEntry, ChangelogError, EventType, Result};
 
@@ -52,14 +56,18 @@ pub trait ChangelogStorage: Send + Sync {
 /// A [`ChangelogStorage`] backed by a SQLite database.
 pub struct SqliteChangelogStorage {
     pool: SqlitePool,
+    uuid_provider: Arc<dyn UuidProvider>,
 }
 
 impl SqliteChangelogStorage {
     /// `pool` is expected to already have the `changelog` table migrated
     /// onto it (see [`crate::db::connect`]), and to be shared with the
     /// other storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+        Self {
+            pool,
+            uuid_provider,
+        }
     }
 }
 
@@ -95,7 +103,9 @@ impl ChangelogStorage for SqliteChangelogStorage {
         .await
         .map_err(storage_err)?;
 
-        rows.into_iter().map(entry_from_row).collect()
+        rows.into_iter()
+            .map(|row| self.entry_from_row(row))
+            .collect()
     }
 
     async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>> {
@@ -109,17 +119,24 @@ impl ChangelogStorage for SqliteChangelogStorage {
         .await
         .map_err(storage_err)?;
 
-        rows.into_iter().map(entry_from_row).collect()
+        rows.into_iter()
+            .map(|row| self.entry_from_row(row))
+            .collect()
     }
 }
 
-fn entry_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ChangelogEntry> {
-    let document_id: String = row.try_get("document_id").map_err(storage_err)?;
-    let event_type: String = row.try_get("event_type").map_err(storage_err)?;
-    Ok(ChangelogEntry {
-        offset: row.try_get("offset").map_err(storage_err)?,
-        document_id: Uuid::parse_str(&document_id).map_err(storage_err)?,
-        event_type: EventType::parse(&event_type)?,
-        created_at: row.try_get("created_at").map_err(storage_err)?,
-    })
+impl SqliteChangelogStorage {
+    fn entry_from_row(&self, row: sqlx::sqlite::SqliteRow) -> Result<ChangelogEntry> {
+        let document_id: String = row.try_get("document_id").map_err(storage_err)?;
+        let event_type: String = row.try_get("event_type").map_err(storage_err)?;
+        Ok(ChangelogEntry {
+            offset: row.try_get("offset").map_err(storage_err)?,
+            document_id: self
+                .uuid_provider
+                .parse(&document_id)
+                .map_err(storage_err)?,
+            event_type: EventType::parse(&event_type)?,
+            created_at: row.try_get("created_at").map_err(storage_err)?,
+        })
+    }
 }
