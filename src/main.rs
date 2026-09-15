@@ -1,6 +1,5 @@
-mod changelog;
 mod db;
-mod documents;
+mod services;
 mod tools;
 mod users;
 
@@ -8,8 +7,8 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use changelog::{DefaultService as DefaultChangelogService, SqliteChangelogStorage};
-use documents::{DefaultService as DefaultDocumentsService, SqliteDocumentsStorage};
+use services::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
+use services::documents::{self, DefaultService as DefaultDocumentsService, SqliteDocumentsStorage};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
 use users::{DefaultUsersService, SqliteUsersStorage};
 

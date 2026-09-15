@@ -96,7 +96,7 @@ impl Service for DefaultService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changelog::storage_sqlite::SqliteChangelogStorage;
+    use crate::services::changelog::storage_sqlite::SqliteChangelogStorage;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn service() -> DefaultService {

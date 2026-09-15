@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::changelog::{EventType, Service as ChangelogService};
+use crate::services::changelog::{EventType, Service as ChangelogService};
 use crate::tools::uuid::UuidProvider;
 
 use super::{
@@ -61,8 +61,10 @@ impl Service for DefaultService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changelog::{DefaultService as DefaultChangelogService, SqliteChangelogStorage};
-    use crate::documents::storage_sqlite::SqliteDocumentsStorage;
+    use crate::services::changelog::{
+        DefaultService as DefaultChangelogService, SqliteChangelogStorage,
+    };
+    use crate::services::documents::storage_sqlite::SqliteDocumentsStorage;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn service() -> DefaultService {
