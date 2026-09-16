@@ -21,6 +21,10 @@ pub trait DocumentsStorage: Send + Sync {
 
     /// Fetches a document by id, or `None` if it doesn't exist.
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>>;
+
+    /// Fetches multiple documents by id in a single call. Ids that don't
+    /// exist are omitted from the result.
+    async fn fetch_many(&self, ids: &[Uuid]) -> Result<Vec<Document>>;
 }
 
 /// A [`DocumentsStorage`] backed by a SQLite database.
@@ -78,6 +82,39 @@ impl DocumentsStorage for SqliteDocumentsStorage {
             metadatas: row.try_get("metadatas").map_err(storage_err)?,
         }))
     }
+
+    async fn fetch_many(&self, ids: &[Uuid]) -> Result<Vec<Document>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut query_builder = sqlx::QueryBuilder::new(
+            "SELECT id, content, dek, metadatas FROM documents WHERE id IN (",
+        );
+        let mut separated = query_builder.separated(", ");
+        for id in ids {
+            separated.push_bind(id.to_string());
+        }
+        separated.push_unseparated(")");
+
+        let rows = query_builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage_err)?;
+
+        rows.into_iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(storage_err)?;
+                Ok(Document {
+                    id: self.uuid_provider.parse(&id).map_err(storage_err)?,
+                    content: row.try_get("content").map_err(storage_err)?,
+                    dek: row.try_get("dek").map_err(storage_err)?,
+                    metadatas: row.try_get("metadatas").map_err(storage_err)?,
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +155,33 @@ mod tests {
         let fetched = storage.fetch(Uuid::new_v4()).await.unwrap();
 
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_many_returns_only_the_documents_that_exist() {
+        let storage = storage().await;
+        let first = document(Uuid::new_v4());
+        let second = document(Uuid::new_v4());
+        storage.insert(&first).await.unwrap();
+        storage.insert(&second).await.unwrap();
+
+        let mut fetched = storage
+            .fetch_many(&[first.id, second.id, Uuid::new_v4()])
+            .await
+            .unwrap();
+        fetched.sort_by_key(|document| document.id);
+
+        let mut expected = vec![first, second];
+        expected.sort_by_key(|document| document.id);
+        assert_eq!(fetched, expected);
+    }
+
+    #[tokio::test]
+    async fn fetch_many_with_no_ids_returns_an_empty_vec() {
+        let storage = storage().await;
+
+        let fetched = storage.fetch_many(&[]).await.unwrap();
+
+        assert_eq!(fetched, Vec::new());
     }
 }

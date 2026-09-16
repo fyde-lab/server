@@ -56,6 +56,10 @@ impl Service for DefaultService {
     async fn fetch(&self, id: Uuid) -> Result<Option<Document>> {
         self.storage.fetch(id).await
     }
+
+    async fn fetch_many(&self, ids: Vec<Uuid>) -> Result<Vec<Document>> {
+        self.storage.fetch_many(&ids).await
+    }
 }
 
 #[cfg(test)]
@@ -130,5 +134,37 @@ mod tests {
         let fetched = service.fetch(Uuid::new_v4()).await.unwrap();
 
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_many_returns_only_the_documents_that_exist() {
+        let service = service().await;
+
+        let first = service
+            .save(NewDocument {
+                content: b"first".to_vec(),
+                dek: b"dek".to_vec(),
+                metadatas: b"metadatas".to_vec(),
+            })
+            .await
+            .unwrap();
+        let second = service
+            .save(NewDocument {
+                content: b"second".to_vec(),
+                dek: b"dek".to_vec(),
+                metadatas: b"metadatas".to_vec(),
+            })
+            .await
+            .unwrap();
+
+        let mut fetched = service
+            .fetch_many(vec![first.id, second.id, Uuid::new_v4()])
+            .await
+            .unwrap();
+        fetched.sort_by_key(|document| document.id);
+
+        let mut expected = vec![first, second];
+        expected.sort_by_key(|document| document.id);
+        assert_eq!(fetched, expected);
     }
 }
