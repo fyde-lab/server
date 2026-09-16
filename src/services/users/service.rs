@@ -105,8 +105,8 @@ impl UsersService for DefaultUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::users::storage_sqlite::SqliteUsersStorage;
     use crate::tools::uuid::DefaultUuidProvider;
-    use crate::users::storage_sqlite::SqliteUsersStorage;
 
     async fn service() -> DefaultUsersService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();

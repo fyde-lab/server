@@ -31,7 +31,7 @@ The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`,
 
 Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `services::documents::grpc_handler::proto`).
 
-Each domain (`src/services/documents/`, `src/services/changelog/`, `src/users/`) is a self-contained module following the same three-layer split. `documents` and `changelog` live under `src/services/`; `users` has not been moved there yet.
+Each domain (`src/services/documents/`, `src/services/changelog/`, `src/services/users/`) is a self-contained module following the same three-layer split.
 
 - **`mod.rs`** — the public domain types (e.g. `Document`, `NewDocument`), the domain error enum, and a `Service` trait (`DocumentsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
 - **`service.rs`** — the concrete `Default*Service` implementing the trait: business logic (id generation, password hashing, validation) that is storage-agnostic and depends only on a `Storage` trait object.

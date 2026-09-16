@@ -1,16 +1,19 @@
 mod db;
 mod services;
 mod tools;
-mod users;
 
 use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use services::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
-use services::documents::{self, DefaultService as DefaultDocumentsService, SqliteDocumentsStorage};
+use services::changelog::{
+    self, DefaultService as DefaultChangelogService, SqliteChangelogStorage,
+};
+use services::documents::{
+    self, DefaultService as DefaultDocumentsService, SqliteDocumentsStorage,
+};
+use services::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
-use users::{DefaultUsersService, SqliteUsersStorage};
 
 #[tokio::main]
 async fn main() {
