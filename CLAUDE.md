@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - `../api-protos` — protobuf definitions shared across components (this repo consumes them at build time)
 - `../sdk` — client SDK
-- `../tui` — terminal client
+- `../cli` — terminal client
 - `../server` — this repository
 
 ## Commands
