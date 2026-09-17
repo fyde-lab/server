@@ -43,3 +43,9 @@ Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Co
 `src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
 
 Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.
+
+### Errors
+
+Each domain's `mod.rs` defines its own `thiserror` enum (`DocumentsError`, `ChangelogError`, `UsersError`, plus `UuidError` in `src/tools/uuid/`), each with a `Storage(String)` variant covering persistence failures.
+
+**Every error must be wrapped with a context message before it's returned** — not a bare `err.to_string()`. The `storage_err` helpers in `storage_sqlite.rs` currently do just that (e.g. `documents/storage_sqlite.rs:12`, `changelog/storage_sqlite.rs:12`); that's a known gap, not a pattern to copy. Prefer `DocumentsError::Storage(format!("failed to insert document: {err}"))` over `DocumentsError::Storage(err.to_string())`. See `../sdk/CLAUDE.md`'s Errors section for an `ErrorContext`/`.context()` helper worth mirroring here.
