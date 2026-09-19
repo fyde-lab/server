@@ -42,9 +42,6 @@ pub trait Service: Send + Sync {
     /// `document_id`, and returns the stored entry.
     async fn record(&self, document_id: Uuid, event_type: EventType) -> Result<ChangelogEntry>;
 
-    /// Lists every logged entry for a document, oldest first.
-    async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>>;
-
     /// Lists up to `limit` entries recorded after `offset`, oldest first.
     ///
     /// An `offset` of 0 lists from the beginning of the changelog. A nonzero

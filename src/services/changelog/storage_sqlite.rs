@@ -45,9 +45,6 @@ pub trait ChangelogStorage: Send + Sync {
         created_at: i64,
     ) -> Result<i64>;
 
-    /// Lists every logged entry for a document, oldest first.
-    async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>>;
-
     /// Lists up to `limit` entries with an offset greater than or equal to
     /// `offset`, oldest first.
     async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>>;
@@ -91,21 +88,6 @@ impl ChangelogStorage for SqliteChangelogStorage {
         .map_err(storage_err)?;
 
         Ok(result.last_insert_rowid())
-    }
-
-    async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>> {
-        let rows = sqlx::query(
-            "SELECT offset, document_id, event_type, created_at FROM changelog
-             WHERE document_id = ? ORDER BY created_at ASC",
-        )
-        .bind(document_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage_err)?;
-
-        rows.into_iter()
-            .map(|row| self.entry_from_row(row))
-            .collect()
     }
 
     async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>> {

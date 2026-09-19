@@ -120,7 +120,7 @@ mod tests {
             .await
             .unwrap();
 
-        let entries = changelog.list_for_document(saved.id).await.unwrap();
+        let entries = changelog.list_since(0, 10).await.unwrap().unwrap();
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].document_id, saved.id);

@@ -1,7 +1,7 @@
+#[cfg(test)]
 mod mock;
 mod service;
 
-pub use mock::MockUuidProvider;
 pub use service::DefaultUuidProvider;
 
 use uuid::Uuid;

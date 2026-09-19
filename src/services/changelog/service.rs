@@ -61,10 +61,6 @@ impl Service for DefaultService {
         Ok(entry)
     }
 
-    async fn list_for_document(&self, document_id: Uuid) -> Result<Vec<ChangelogEntry>> {
-        self.storage.list_for_document(document_id).await
-    }
-
     async fn list_since(&self, offset: i64, limit: u32) -> Result<Option<Vec<ChangelogEntry>>> {
         let limit = match limit {
             0 => DEFAULT_PAGE_SIZE,
@@ -103,56 +99,6 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let storage = SqliteChangelogStorage::new(pool, Arc::new(DefaultUuidProvider));
         DefaultService::new(Arc::new(storage))
-    }
-
-    #[tokio::test]
-    async fn records_and_lists_entries_for_a_document() {
-        let service = service().await;
-        let document_id = Uuid::new_v4();
-
-        let created = service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
-        let updated = service
-            .record(document_id, EventType::Updated)
-            .await
-            .unwrap();
-
-        let entries = service.list_for_document(document_id).await.unwrap();
-
-        assert_eq!(entries, vec![created, updated]);
-    }
-
-    #[tokio::test]
-    async fn only_lists_entries_for_the_requested_document() {
-        let service = service().await;
-        let document_id = Uuid::new_v4();
-        let other_document_id = Uuid::new_v4();
-
-        service
-            .record(document_id, EventType::Deleted)
-            .await
-            .unwrap();
-        service
-            .record(other_document_id, EventType::Created)
-            .await
-            .unwrap();
-
-        let entries = service.list_for_document(document_id).await.unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].document_id, document_id);
-        assert_eq!(entries[0].event_type, EventType::Deleted);
-    }
-
-    #[tokio::test]
-    async fn an_unknown_document_has_no_entries() {
-        let service = service().await;
-
-        let entries = service.list_for_document(Uuid::new_v4()).await.unwrap();
-
-        assert!(entries.is_empty());
     }
 
     #[tokio::test]
