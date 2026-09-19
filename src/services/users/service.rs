@@ -198,10 +198,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = service
-            .login("alice", "wrong password")
-            .await
-            .unwrap_err();
+        let err = service.login("alice", "wrong password").await.unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
@@ -210,10 +207,7 @@ mod tests {
     async fn rejects_a_password_for_an_unknown_username() {
         let service = service().await;
 
-        let err = service
-            .login("nobody", "whatever")
-            .await
-            .unwrap_err();
+        let err = service.login("nobody", "whatever").await.unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
     }

@@ -1,2 +1,3 @@
 pub(crate) mod changelog;
+pub(crate) mod sessions;
 pub(crate) mod users;
