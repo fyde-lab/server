@@ -58,7 +58,7 @@ impl Users for UsersGrpcService {
 
         match self
             .service
-            .verify_password(&request.username, &request.password)
+            .login(&request.username, &request.password)
             .await
         {
             Ok(user) => Ok(Response::new(user.into())),

@@ -55,5 +55,5 @@ pub trait UsersService: Send + Sync {
 
     /// Verifies `password` against the stored hash for `username`, returning
     /// the user on success or [`UsersError::InvalidCredentials`] otherwise.
-    async fn verify_password(&self, username: &str, password: &str) -> Result<User>;
+    async fn login(&self, username: &str, password: &str) -> Result<User>;
 }

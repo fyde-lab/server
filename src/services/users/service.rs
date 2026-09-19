@@ -82,7 +82,7 @@ impl UsersService for DefaultUsersService {
         self.storage.fetch_by_username(username).await
     }
 
-    async fn verify_password(&self, username: &str, password: &str) -> Result<User> {
+    async fn login(&self, username: &str, password: &str) -> Result<User> {
         let user = self
             .fetch_by_username(username)
             .await?
@@ -179,7 +179,7 @@ mod tests {
             .unwrap();
 
         let verified = service
-            .verify_password("alice", "correct horse battery staple")
+            .login("alice", "correct horse battery staple")
             .await
             .unwrap();
 
@@ -199,7 +199,7 @@ mod tests {
             .unwrap();
 
         let err = service
-            .verify_password("alice", "wrong password")
+            .login("alice", "wrong password")
             .await
             .unwrap_err();
 
@@ -211,7 +211,7 @@ mod tests {
         let service = service().await;
 
         let err = service
-            .verify_password("nobody", "whatever")
+            .login("nobody", "whatever")
             .await
             .unwrap_err();
 
