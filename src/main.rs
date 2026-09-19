@@ -47,7 +47,7 @@ async fn main() {
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
     let grpc_server = tonic::transport::Server::builder()
-        .add_service(users::server(users_service))
+        .add_service(users::server(users_service, sessions_service.clone()))
         .add_service(changelog::server(changelog_service, sessions_service))
         .serve(grpc_addr);
 

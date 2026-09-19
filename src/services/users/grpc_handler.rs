@@ -3,24 +3,43 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 use super::{NewUser, User, UsersError, UsersService};
+use crate::services::sessions::{NewSession, SessionsError, SessionsService};
 
 pub mod proto {
     tonic::include_proto!("users");
 }
 
 use proto::{
-    UserCredentials,
+    LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, UserCredentials,
     users_server::{Users, UsersServer},
 };
 
-/// Builds the gRPC server for the users API, with `service` injected as the
-/// sole dependency.
-pub fn server(service: Arc<dyn UsersService>) -> UsersServer<impl Users> {
-    UsersServer::new(UsersGrpcService { service })
+/// Builds the gRPC server for the users API. `service` is the sole
+/// business-logic dependency; `sessions` opens a session at login and
+/// closes it at logout.
+pub fn server(
+    service: Arc<dyn UsersService>,
+    sessions: Arc<dyn SessionsService>,
+) -> UsersServer<impl Users> {
+    UsersServer::new(UsersGrpcService { service, sessions })
 }
 
 struct UsersGrpcService {
     service: Arc<dyn UsersService>,
+    sessions: Arc<dyn SessionsService>,
+}
+
+/// Extracts the bearer token carried by `request`'s `authorization`
+/// metadata, failing with `UNAUTHENTICATED` if it's missing or malformed.
+fn bearer_token<T>(request: &Request<T>) -> Result<&str, Status> {
+    request
+        .metadata()
+        .get("authorization")
+        .ok_or_else(|| Status::unauthenticated("missing authorization token"))?
+        .to_str()
+        .map_err(|_| Status::unauthenticated("malformed authorization token"))?
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
 }
 
 #[tonic::async_trait]
@@ -48,26 +67,65 @@ impl Users for UsersGrpcService {
         }
     }
 
-    /// Verifies a username/password pair, failing with `UNAUTHENTICATED` if
-    /// the credentials are invalid.
+    /// Verifies a username/password pair and opens a new session linked to
+    /// the authenticated user for the named device, failing with
+    /// `UNAUTHENTICATED` if the credentials are invalid.
     async fn login(
         &self,
-        request: Request<UserCredentials>,
-    ) -> Result<Response<proto::User>, Status> {
+        request: Request<LoginRequest>,
+    ) -> Result<Response<LoginResponse>, Status> {
         let request = request.into_inner();
 
-        match self
+        let user = match self
             .service
             .login(&request.username, &request.password)
             .await
         {
-            Ok(user) => Ok(Response::new(user.into())),
+            Ok(user) => user,
             Err(UsersError::InvalidCredentials) => {
-                Err(Status::unauthenticated("invalid credentials"))
+                return Err(Status::unauthenticated("invalid credentials"));
             }
             Err(err) => {
                 tracing::error!("failed to verify credentials: {err}");
-                Err(Status::internal("failed to verify credentials"))
+                return Err(Status::internal("failed to verify credentials"));
+            }
+        };
+
+        let session = self
+            .sessions
+            .create(NewSession {
+                user_id: user.id,
+                name: request.device_name,
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!("failed to open a session: {err}");
+                Status::internal("failed to open a session")
+            })?;
+
+        Ok(Response::new(LoginResponse {
+            user: Some(user.into()),
+            session_token: session.token,
+        }))
+    }
+
+    /// Closes the session identified by the bearer token carried in the
+    /// call's `authorization` metadata, failing with `UNAUTHENTICATED` if
+    /// it doesn't match an active session.
+    async fn logout(
+        &self,
+        request: Request<LogoutRequest>,
+    ) -> Result<Response<LogoutResponse>, Status> {
+        let token = bearer_token(&request)?;
+
+        match self.sessions.revoke(token).await {
+            Ok(()) => Ok(Response::new(LogoutResponse {})),
+            Err(SessionsError::NotFound) => {
+                Err(Status::unauthenticated("invalid authorization token"))
+            }
+            Err(err) => {
+                tracing::error!("failed to close session: {err}");
+                Err(Status::internal("failed to close session"))
             }
         }
     }
@@ -88,16 +146,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
     use crate::services::users::{DefaultUsersService, SqliteUsersStorage};
+    use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
     async fn grpc_service() -> UsersGrpcService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
-        let storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
-        let service: Arc<dyn UsersService> =
-            Arc::new(DefaultUsersService::new(Arc::new(storage), uuid_provider));
-        UsersGrpcService { service }
+
+        let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
+        let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
+            Arc::new(users_storage),
+            uuid_provider.clone(),
+        ));
+
+        let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
+        let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
+            Arc::new(sessions_storage),
+            uuid_provider,
+            Arc::new(DefaultTokenProvider),
+        ));
+
+        UsersGrpcService { service, sessions }
     }
 
     #[tokio::test]
@@ -139,7 +210,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_returns_the_user_on_correct_credentials() {
+    async fn login_returns_the_user_and_a_session_token_on_correct_credentials() {
         let grpc = grpc_service().await;
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
@@ -149,15 +220,17 @@ mod tests {
         .unwrap();
 
         let response = grpc
-            .login(Request::new(UserCredentials {
+            .login(Request::new(LoginRequest {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "Pierre's iPhone".to_string(),
             }))
             .await
             .unwrap()
             .into_inner();
 
-        assert_eq!(response.username, "alice");
+        assert_eq!(response.user.unwrap().username, "alice");
+        assert!(!response.session_token.is_empty());
     }
 
     #[tokio::test]
@@ -171,12 +244,73 @@ mod tests {
         .unwrap();
 
         let err = grpc
-            .login(Request::new(UserCredentials {
+            .login(Request::new(LoginRequest {
                 username: "alice".to_string(),
                 password: "wrong password".to_string(),
+                device_name: "device".to_string(),
             }))
             .await
             .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_the_session() {
+        let grpc = grpc_service().await;
+        grpc.create_user(Request::new(UserCredentials {
+            username: "alice".to_string(),
+            password: "correct horse battery staple".to_string(),
+        }))
+        .await
+        .unwrap();
+        let login = grpc
+            .login(Request::new(LoginRequest {
+                username: "alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+                device_name: "device".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut request = Request::new(LogoutRequest {});
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", login.session_token).parse().unwrap(),
+        );
+        grpc.logout(request).await.unwrap();
+
+        let session = grpc
+            .sessions
+            .fetch_by_token(&login.session_token)
+            .await
+            .unwrap();
+        assert_eq!(session, None);
+    }
+
+    #[tokio::test]
+    async fn logout_rejects_a_request_without_a_token() {
+        let grpc = grpc_service().await;
+
+        let err = grpc
+            .logout(Request::new(LogoutRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn logout_rejects_an_invalid_token() {
+        let grpc = grpc_service().await;
+
+        let mut request = Request::new(LogoutRequest {});
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer not-a-real-token".parse().unwrap());
+
+        let err = grpc.logout(request).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
