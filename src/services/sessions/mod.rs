@@ -1,8 +1,6 @@
-mod grpc_handler;
 mod service;
 mod storage_sqlite;
 
-pub use grpc_handler::server;
 pub use service::DefaultSessionsService;
 pub use storage_sqlite::SqliteSessionsStorage;
 
@@ -41,6 +39,12 @@ pub type Result<T> = std::result::Result<T, SessionsError>;
 
 /// Manages device sessions: creating them at login, authenticating requests
 /// by token, and revoking them at logout.
+///
+/// Not exposed as its own gRPC service: exposing `create`/`revoke` directly
+/// would let any caller mint or drop a session for an arbitrary user without
+/// proving their identity first. Instead, other domains (e.g. `users` at
+/// login, `changelog` to authenticate a call) depend on this trait
+/// in-process.
 #[async_trait]
 pub trait SessionsService: Send + Sync {
     /// Creates a new session for `session.user_id` on the named device,

@@ -41,21 +41,14 @@ async fn main() {
     ));
 
     let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
-    let sessions_service: Arc<dyn sessions::SessionsService> =
-        Arc::new(DefaultSessionsService::new(
-            Arc::new(sessions_storage),
-            uuid_provider.clone(),
-            token_provider,
-        ));
+    let sessions_service: Arc<dyn sessions::SessionsService> = Arc::new(
+        DefaultSessionsService::new(Arc::new(sessions_storage), uuid_provider, token_provider),
+    );
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
     let grpc_server = tonic::transport::Server::builder()
         .add_service(users::server(users_service))
-        .add_service(changelog::server(
-            changelog_service,
-            sessions_service.clone(),
-        ))
-        .add_service(sessions::server(sessions_service, uuid_provider))
+        .add_service(changelog::server(changelog_service, sessions_service))
         .serve(grpc_addr);
 
     tracing::info!("gRPC listening on {grpc_addr}");
