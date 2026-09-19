@@ -1,0 +1,26 @@
+version: '3'
+
+tasks:
+  build:
+    desc: Build fyde-server (also regenerates gRPC code from ../api-protos)
+    cmd: cargo build
+
+  run:
+    desc: Run the gRPC server (listens on 0.0.0.0:40051, DATABASE_URL overrides sqlite path)
+    cmd: cargo run
+
+  test:
+    desc: Run all tests
+    cmd: cargo test
+
+  test-one:
+    desc: Run a single test by substring match, e.g. task server:test-one -- documents
+    cmd: cargo test {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format code
+    cmd: cargo fmt
+
+  clippy:
+    desc: Lint code
+    cmd: cargo clippy
