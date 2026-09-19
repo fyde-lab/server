@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -36,6 +36,19 @@ fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed_hash)
         .is_ok())
+}
+
+// A hash of a fixed, unguessable-by-configuration password, computed once
+// and reused as the verification target for unknown usernames. This keeps
+// the Argon2 work (and thus the response time) for a login attempt the same
+// whether or not the username exists, closing a timing side channel that
+// would otherwise let an attacker enumerate registered usernames.
+fn dummy_password_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        hash_password("fyde-login-timing-mitigation-dummy-password")
+            .expect("hashing the static dummy password cannot fail")
+    })
 }
 
 /// The default [`UsersService`] implementation: hashes and verifies
@@ -97,20 +110,21 @@ impl UsersService for DefaultUsersService {
         password: &str,
         device_name: &str,
     ) -> Result<LoggedInUser> {
-        let user = self
-            .fetch_by_username(username)
-            .await?
-            .ok_or(UsersError::InvalidCredentials)?;
+        let user = self.fetch_by_username(username).await?;
 
         let password = password.to_string();
-        let hash = user.password_hash.clone();
+        let hash = user
+            .as_ref()
+            .map(|user| user.password_hash.clone())
+            .unwrap_or_else(|| dummy_password_hash().to_string());
         let valid = tokio::task::spawn_blocking(move || verify_password_hash(&password, &hash))
             .await
             .map_err(storage_err)??;
 
-        if !valid {
-            return Err(UsersError::InvalidCredentials);
-        }
+        let user = match user {
+            Some(user) if valid => user,
+            _ => return Err(UsersError::InvalidCredentials),
+        };
 
         let session = self
             .sessions
