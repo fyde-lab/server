@@ -9,9 +9,12 @@ use argon2::{
 };
 use async_trait::async_trait;
 
+use crate::services::sessions::{NewSession, SessionsService};
 use crate::tools::uuid::UuidProvider;
 
-use super::{NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage};
+use super::{
+    LoggedInUser, NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage,
+};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
@@ -41,13 +44,19 @@ fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
 pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
+    sessions: Arc<dyn SessionsService>,
 }
 
 impl DefaultUsersService {
-    pub fn new(storage: Arc<dyn UsersStorage>, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+    pub fn new(
+        storage: Arc<dyn UsersStorage>,
+        uuid_provider: Arc<dyn UuidProvider>,
+        sessions: Arc<dyn SessionsService>,
+    ) -> Self {
         Self {
             storage,
             uuid_provider,
+            sessions,
         }
     }
 }
@@ -82,7 +91,12 @@ impl UsersService for DefaultUsersService {
         self.storage.fetch_by_username(username).await
     }
 
-    async fn login(&self, username: &str, password: &str) -> Result<User> {
+    async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<LoggedInUser> {
         let user = self
             .fetch_by_username(username)
             .await?
@@ -94,25 +108,44 @@ impl UsersService for DefaultUsersService {
             .await
             .map_err(storage_err)??;
 
-        if valid {
-            Ok(user)
-        } else {
-            Err(UsersError::InvalidCredentials)
+        if !valid {
+            return Err(UsersError::InvalidCredentials);
         }
+
+        let session = self
+            .sessions
+            .create(NewSession {
+                user_id: user.id,
+                name: device_name.to_string(),
+            })
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
+
+        Ok(LoggedInUser { user, session })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
     use crate::services::users::storage_sqlite::SqliteUsersStorage;
+    use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn service() -> DefaultUsersService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
-        let storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
-        DefaultUsersService::new(Arc::new(storage), uuid_provider)
+        let storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
+
+        let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
+        let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
+            Arc::new(sessions_storage),
+            uuid_provider.clone(),
+            Arc::new(DefaultTokenProvider),
+        ));
+
+        DefaultUsersService::new(Arc::new(storage), uuid_provider, sessions)
     }
 
     #[tokio::test]
@@ -167,7 +200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verifies_a_correct_password() {
+    async fn logs_in_with_a_correct_password_and_opens_a_session() {
         let service = service().await;
 
         let created = service
@@ -178,12 +211,15 @@ mod tests {
             .await
             .unwrap();
 
-        let verified = service
-            .login("alice", "correct horse battery staple")
+        let logged_in = service
+            .login("alice", "correct horse battery staple", "Pierre's iPhone")
             .await
             .unwrap();
 
-        assert_eq!(verified, created);
+        assert_eq!(logged_in.user, created);
+        assert_eq!(logged_in.session.user_id, created.id);
+        assert_eq!(logged_in.session.name, "Pierre's iPhone");
+        assert!(!logged_in.session.token.is_empty());
     }
 
     #[tokio::test]
@@ -198,7 +234,10 @@ mod tests {
             .await
             .unwrap();
 
-        let err = service.login("alice", "wrong password").await.unwrap_err();
+        let err = service
+            .login("alice", "wrong password", "device")
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
@@ -207,7 +246,10 @@ mod tests {
     async fn rejects_a_password_for_an_unknown_username() {
         let service = service().await;
 
-        let err = service.login("nobody", "whatever").await.unwrap_err();
+        let err = service
+            .login("nobody", "whatever", "device")
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
     }

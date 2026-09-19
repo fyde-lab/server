@@ -34,16 +34,20 @@ async fn main() {
     let changelog_service: Arc<dyn changelog::Service> =
         Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
 
-    let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
+    let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
+    let sessions_service: Arc<dyn sessions::SessionsService> =
+        Arc::new(DefaultSessionsService::new(
+            Arc::new(sessions_storage),
+            uuid_provider.clone(),
+            token_provider,
+        ));
+
+    let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
     let users_service = Arc::new(DefaultUsersService::new(
         Arc::new(users_storage),
-        uuid_provider.clone(),
+        uuid_provider,
+        sessions_service.clone(),
     ));
-
-    let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
-    let sessions_service: Arc<dyn sessions::SessionsService> = Arc::new(
-        DefaultSessionsService::new(Arc::new(sessions_storage), uuid_provider, token_provider),
-    );
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
     let grpc_server = tonic::transport::Server::builder()

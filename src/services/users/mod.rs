@@ -9,6 +9,8 @@ pub use storage_sqlite::SqliteUsersStorage;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::services::sessions::Session;
+
 /// A user account managed by the users service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -41,6 +43,14 @@ pub enum UsersError {
 
 pub type Result<T> = std::result::Result<T, UsersError>;
 
+/// The outcome of a successful login: the authenticated user and the new
+/// session opened for their device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedInUser {
+    pub user: User,
+    pub session: Session,
+}
+
 /// Manages storage and authentication of user accounts.
 #[async_trait]
 pub trait UsersService: Send + Sync {
@@ -53,7 +63,13 @@ pub trait UsersService: Send + Sync {
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
-    /// Verifies `password` against the stored hash for `username`, returning
-    /// the user on success or [`UsersError::InvalidCredentials`] otherwise.
-    async fn login(&self, username: &str, password: &str) -> Result<User>;
+    /// Verifies `password` against the stored hash for `username` and opens
+    /// a new session for the device named `device_name`, returning both on
+    /// success or [`UsersError::InvalidCredentials`] if they don't match.
+    async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<LoggedInUser>;
 }

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use super::{NewUser, User, UsersError, UsersService};
-use crate::services::sessions::{NewSession, SessionsError, SessionsService};
+use super::{LoggedInUser, NewUser, User, UsersError, UsersService};
+use crate::services::sessions::{SessionsError, SessionsService};
 
 pub mod proto {
     tonic::include_proto!("users");
@@ -76,37 +76,23 @@ impl Users for UsersGrpcService {
     ) -> Result<Response<LoginResponse>, Status> {
         let request = request.into_inner();
 
-        let user = match self
+        match self
             .service
-            .login(&request.username, &request.password)
+            .login(&request.username, &request.password, &request.device_name)
             .await
         {
-            Ok(user) => user,
+            Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
+                user: Some(user.into()),
+                session_token: session.token,
+            })),
             Err(UsersError::InvalidCredentials) => {
-                return Err(Status::unauthenticated("invalid credentials"));
+                Err(Status::unauthenticated("invalid credentials"))
             }
             Err(err) => {
-                tracing::error!("failed to verify credentials: {err}");
-                return Err(Status::internal("failed to verify credentials"));
+                tracing::error!("failed to log in: {err}");
+                Err(Status::internal("failed to log in"))
             }
-        };
-
-        let session = self
-            .sessions
-            .create(NewSession {
-                user_id: user.id,
-                name: request.device_name,
-            })
-            .await
-            .map_err(|err| {
-                tracing::error!("failed to open a session: {err}");
-                Status::internal("failed to open a session")
-            })?;
-
-        Ok(Response::new(LoginResponse {
-            user: Some(user.into()),
-            session_token: session.token,
-        }))
+        }
     }
 
     /// Closes the session identified by the bearer token carried in the
@@ -155,17 +141,18 @@ mod tests {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
 
-        let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
-        let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
-            Arc::new(users_storage),
-            uuid_provider.clone(),
-        ));
-
-        let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
+        let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
         let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
             Arc::new(sessions_storage),
-            uuid_provider,
+            uuid_provider.clone(),
             Arc::new(DefaultTokenProvider),
+        ));
+
+        let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
+        let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
+            Arc::new(users_storage),
+            uuid_provider,
+            sessions.clone(),
         ));
 
         UsersGrpcService { service, sessions }
