@@ -45,12 +45,6 @@ impl DefaultService {
 
         self.storage.list_since(offset, limit).await
     }
-
-    /// Subscribes to entries as they're recorded, starting from the moment
-    /// of the call (it does not replay past entries).
-    fn subscribe(&self) -> broadcast::Receiver<ChangelogEntry> {
-        self.events.subscribe()
-    }
 }
 
 #[async_trait]
@@ -77,7 +71,7 @@ impl Service for DefaultService {
             return Err(ChangelogError::NegativeOffset);
         }
 
-        let live = self.subscribe();
+        let live = self.events.subscribe();
 
         let mut history = Vec::new();
         let mut next = offset;
@@ -116,7 +110,7 @@ mod tests {
     #[tokio::test]
     async fn subscribers_receive_newly_recorded_entries() {
         let service = service().await;
-        let mut subscriber = service.subscribe();
+        let mut subscriber = service.events.subscribe();
 
         let recorded = service.record(b"event one".to_vec()).await.unwrap();
 
