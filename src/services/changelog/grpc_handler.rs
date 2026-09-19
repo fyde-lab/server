@@ -4,6 +4,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
 use super::{ChangelogEntry, ChangelogError, Service};
+use crate::services::sessions::SessionsService;
 
 pub mod proto {
     tonic::include_proto!("changelog");
@@ -14,14 +15,46 @@ use proto::{
     changelog_server::{Changelog, ChangelogServer},
 };
 
-/// Builds the gRPC server for the changelog API, with `service` injected as
-/// the sole dependency.
-pub fn server(service: Arc<dyn Service>) -> ChangelogServer<impl Changelog> {
-    ChangelogServer::new(GrpcService { service })
+/// Builds the gRPC server for the changelog API. `service` is the sole
+/// business-logic dependency; `sessions` authenticates every call against
+/// the bearer token carried in its `authorization` metadata.
+pub fn server(
+    service: Arc<dyn Service>,
+    sessions: Arc<dyn SessionsService>,
+) -> ChangelogServer<impl Changelog> {
+    ChangelogServer::new(GrpcService { service, sessions })
 }
 
 struct GrpcService {
     service: Arc<dyn Service>,
+    sessions: Arc<dyn SessionsService>,
+}
+
+impl GrpcService {
+    /// Validates the bearer token carried by `request`'s `authorization`
+    /// metadata against an active session, failing with `UNAUTHENTICATED`
+    /// if it's missing, malformed, or doesn't match a session.
+    async fn authenticate<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        let header = request
+            .metadata()
+            .get("authorization")
+            .ok_or_else(|| Status::unauthenticated("missing authorization token"))?
+            .to_str()
+            .map_err(|_| Status::unauthenticated("malformed authorization token"))?;
+
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| Status::unauthenticated("malformed authorization token"))?;
+
+        match self.sessions.fetch_by_token(token).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Status::unauthenticated("invalid authorization token")),
+            Err(err) => {
+                tracing::error!("failed to authenticate request: {err}");
+                Err(Status::internal("failed to authenticate request"))
+            }
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -34,6 +67,8 @@ impl Changelog for GrpcService {
         &self,
         request: Request<RecordEventRequest>,
     ) -> Result<Response<RecordEventResponse>, Status> {
+        self.authenticate(&request).await?;
+
         let encrypted_content = request.into_inner().encrypted_content;
 
         match self.service.record(encrypted_content).await {
@@ -53,6 +88,8 @@ impl Changelog for GrpcService {
         &self,
         request: Request<ConsumeSinceRequest>,
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
+        self.authenticate(&request).await?;
+
         let offset = request.into_inner().offset;
 
         let stream = self.service.consume_since(offset).await.map_err(|err| {
@@ -92,12 +129,45 @@ mod tests {
 
     use super::*;
     use crate::services::changelog::{DefaultService, SqliteChangelogStorage};
+    use crate::services::sessions::{DefaultSessionsService, NewSession, SqliteSessionsStorage};
+    use crate::tools::token::DefaultTokenProvider;
+    use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
     async fn grpc_service() -> GrpcService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteChangelogStorage::new(pool);
+
+        let storage = SqliteChangelogStorage::new(pool.clone());
         let service: Arc<dyn Service> = Arc::new(DefaultService::new(Arc::new(storage)));
-        GrpcService { service }
+
+        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
+        let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
+        let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
+            Arc::new(sessions_storage),
+            uuid_provider,
+            Arc::new(DefaultTokenProvider),
+        ));
+
+        GrpcService { service, sessions }
+    }
+
+    /// Builds a request carrying a valid `authorization` bearer token for a
+    /// freshly created session.
+    async fn authenticated_request<T>(grpc: &GrpcService, message: T) -> Request<T> {
+        let session = grpc
+            .sessions
+            .create(NewSession {
+                user_id: uuid::Uuid::new_v4(),
+                name: "test device".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", session.token).parse().unwrap(),
+        );
+        request
     }
 
     #[tokio::test]
@@ -105,16 +175,28 @@ mod tests {
         let grpc = grpc_service().await;
 
         let first = grpc
-            .record_event(Request::new(RecordEventRequest {
-                encrypted_content: b"one".to_vec(),
-            }))
+            .record_event(
+                authenticated_request(
+                    &grpc,
+                    RecordEventRequest {
+                        encrypted_content: b"one".to_vec(),
+                    },
+                )
+                .await,
+            )
             .await
             .unwrap()
             .into_inner();
         let second = grpc
-            .record_event(Request::new(RecordEventRequest {
-                encrypted_content: b"two".to_vec(),
-            }))
+            .record_event(
+                authenticated_request(
+                    &grpc,
+                    RecordEventRequest {
+                        encrypted_content: b"two".to_vec(),
+                    },
+                )
+                .await,
+            )
             .await
             .unwrap()
             .into_inner();
@@ -123,11 +205,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_event_rejects_a_request_without_a_token() {
+        let grpc = grpc_service().await;
+
+        let err = grpc
+            .record_event(Request::new(RecordEventRequest {
+                encrypted_content: b"one".to_vec(),
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn record_event_rejects_an_invalid_token() {
+        let grpc = grpc_service().await;
+
+        let mut request = Request::new(RecordEventRequest {
+            encrypted_content: b"one".to_vec(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer not-a-real-token".parse().unwrap());
+
+        let err = grpc.record_event(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
     async fn consume_since_rejects_a_negative_offset() {
         let grpc = grpc_service().await;
 
         let result = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: -1 }))
+            .consume_since(authenticated_request(&grpc, ConsumeSinceRequest { offset: -1 }).await)
             .await;
 
         let err = match result {
@@ -138,13 +250,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consume_since_rejects_a_request_without_a_token() {
+        let grpc = grpc_service().await;
+
+        let result = grpc
+            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .await;
+
+        let err = match result {
+            Ok(_) => panic!("a request without a token must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
     async fn consume_since_replays_history_oldest_first() {
         let grpc = grpc_service().await;
         grpc.service.record(b"one".to_vec()).await.unwrap();
         grpc.service.record(b"two".to_vec()).await.unwrap();
 
         let mut stream = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .consume_since(authenticated_request(&grpc, ConsumeSinceRequest { offset: 0 }).await)
             .await
             .unwrap()
             .into_inner();
@@ -163,9 +290,15 @@ mod tests {
         grpc.service.record(b"two".to_vec()).await.unwrap();
 
         let mut stream = grpc
-            .consume_since(Request::new(ConsumeSinceRequest {
-                offset: first.offset + 1,
-            }))
+            .consume_since(
+                authenticated_request(
+                    &grpc,
+                    ConsumeSinceRequest {
+                        offset: first.offset + 1,
+                    },
+                )
+                .await,
+            )
             .await
             .unwrap()
             .into_inner();
@@ -180,7 +313,7 @@ mod tests {
         grpc.service.record(b"one".to_vec()).await.unwrap();
 
         let mut stream = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .consume_since(authenticated_request(&grpc, ConsumeSinceRequest { offset: 0 }).await)
             .await
             .unwrap()
             .into_inner();
