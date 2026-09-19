@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
+use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 
-use super::{ChangelogEntry, Result, Service, storage_sqlite::ChangelogStorage};
+use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::ChangelogStorage};
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
 /// before the slowest one starts missing entries.
@@ -29,6 +30,27 @@ impl DefaultService {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self { storage, events }
     }
+
+    /// Lists up to `limit` entries with an offset greater than or equal to
+    /// `offset`, oldest first. Used internally by [`Self::consume_since`] to
+    /// build its replay portion; unlike the old client-facing
+    /// `ListEventsSince` RPC, an `offset` that doesn't (yet) exist is not an
+    /// error, it just yields nothing. `limit` of `0` falls back to
+    /// [`DEFAULT_PAGE_SIZE`].
+    async fn list_since(&self, offset: i64, limit: u32) -> Result<Vec<ChangelogEntry>> {
+        let limit = match limit {
+            0 => DEFAULT_PAGE_SIZE,
+            limit => limit.min(MAX_PAGE_SIZE),
+        } as i64;
+
+        self.storage.list_since(offset, limit).await
+    }
+
+    /// Subscribes to entries as they're recorded, starting from the moment
+    /// of the call (it does not replay past entries).
+    fn subscribe(&self) -> broadcast::Receiver<ChangelogEntry> {
+        self.events.subscribe()
+    }
 }
 
 #[async_trait]
@@ -47,17 +69,36 @@ impl Service for DefaultService {
         Ok(entry)
     }
 
-    async fn list_since(&self, offset: i64, limit: u32) -> Result<Vec<ChangelogEntry>> {
-        let limit = match limit {
-            0 => DEFAULT_PAGE_SIZE,
-            limit => limit.min(MAX_PAGE_SIZE),
-        } as i64;
+    async fn consume_since(
+        &self,
+        offset: i64,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
+        if offset < 0 {
+            return Err(ChangelogError::NegativeOffset);
+        }
 
-        self.storage.list_since(offset, limit).await
-    }
+        let live = self.subscribe();
 
-    fn subscribe(&self) -> broadcast::Receiver<ChangelogEntry> {
-        self.events.subscribe()
+        let mut history = Vec::new();
+        let mut next = offset;
+        loop {
+            let page = self.list_since(next, 0).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            next = last.offset + 1;
+            history.extend(page);
+        }
+        let last_history_offset = history.last().map_or(offset - 1, |entry| entry.offset);
+
+        let replay = tokio_stream::iter(history).map(Ok);
+        let live = BroadcastStream::new(live).filter_map(move |entry| match entry {
+            Ok(entry) if entry.offset > last_history_offset => Some(Ok(entry)),
+            Ok(_) => None,
+            Err(err) => Some(Err(ChangelogError::Lagged(err.to_string()))),
+        });
+
+        Ok(Box::pin(replay.chain(live)))
     }
 }
 
@@ -131,5 +172,76 @@ mod tests {
         let page = service.list_since(9999, 10).await.unwrap();
 
         assert_eq!(page, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn consume_since_rejects_a_negative_offset() {
+        let service = service().await;
+
+        let result = service.consume_since(-1).await;
+
+        assert!(matches!(result, Err(ChangelogError::NegativeOffset)));
+    }
+
+    #[tokio::test]
+    async fn consume_since_replays_history_oldest_first() {
+        let service = service().await;
+        service.record(b"one".to_vec()).await.unwrap();
+        service.record(b"two".to_vec()).await.unwrap();
+
+        let mut stream = service.consume_since(0).await.unwrap();
+
+        let first = stream.next().await.unwrap().unwrap();
+        let second = stream.next().await.unwrap().unwrap();
+
+        assert_eq!(first.encrypted_content, b"one");
+        assert_eq!(second.encrypted_content, b"two");
+    }
+
+    #[tokio::test]
+    async fn consume_since_excludes_entries_before_the_requested_offset() {
+        let service = service().await;
+        let first = service.record(b"one".to_vec()).await.unwrap();
+        service.record(b"two".to_vec()).await.unwrap();
+
+        let mut stream = service.consume_since(first.offset + 1).await.unwrap();
+
+        let only = stream.next().await.unwrap().unwrap();
+        assert_eq!(only.encrypted_content, b"two");
+    }
+
+    #[tokio::test]
+    async fn consume_since_continues_with_live_entries_after_the_replay() {
+        let service = service().await;
+        service.record(b"one".to_vec()).await.unwrap();
+
+        let mut stream = service.consume_since(0).await.unwrap();
+
+        let replayed = stream.next().await.unwrap().unwrap();
+        assert_eq!(replayed.encrypted_content, b"one");
+
+        service.record(b"two".to_vec()).await.unwrap();
+
+        let live = stream.next().await.unwrap().unwrap();
+        assert_eq!(live.encrypted_content, b"two");
+    }
+
+    #[tokio::test]
+    async fn consume_since_reports_an_error_when_the_subscriber_falls_behind() {
+        let service = service().await;
+        let mut stream = service.consume_since(0).await.unwrap();
+
+        for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
+            service.record(i.to_string().into_bytes()).await.unwrap();
+        }
+
+        let result = loop {
+            match stream.next().await.unwrap() {
+                Ok(_) => continue,
+                Err(err) => break err,
+            }
+        };
+
+        assert!(matches!(result, ChangelogError::Lagged(_)));
     }
 }

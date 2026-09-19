@@ -1,9 +1,9 @@
 use std::{pin::Pin, sync::Arc};
 
-use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
-use super::{ChangelogEntry, Service};
+use super::{ChangelogEntry, ChangelogError, Service};
 
 pub mod proto {
     tonic::include_proto!("changelog");
@@ -47,49 +47,33 @@ impl Changelog for GrpcService {
         }
     }
 
-    /// Streams every entry from `offset` onward, oldest first: replays
-    /// persisted history first, then continues with entries recorded live.
-    /// Subscribes before reading history so nothing recorded during the
-    /// replay is missed, and skips anything already covered by the replay
-    /// once the live tail starts.
+    /// Streams every entry from the requested offset onward. See
+    /// [`Service::consume_since`] for the replay/live-tail semantics.
     async fn consume_since(
         &self,
         request: Request<ConsumeSinceRequest>,
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
         let offset = request.into_inner().offset;
-        if offset < 0 {
-            return Err(Status::invalid_argument("offset must not be negative"));
-        }
 
-        let live = self.service.subscribe();
-
-        let mut history = Vec::new();
-        let mut next = offset;
-        loop {
-            let page = self.service.list_since(next, 0).await.map_err(|err| {
-                tracing::error!("failed to list changelog history: {err}");
-                Status::internal("failed to list changelog history")
-            })?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            next = last.offset + 1;
-            history.extend(page);
-        }
-        let last_history_offset = history.last().map_or(offset - 1, |entry| entry.offset);
-
-        let replay = tokio_stream::iter(history).map(|entry| Ok(ChangelogEvent::from(entry)));
-        let live = BroadcastStream::new(live).filter_map(move |entry| match entry {
-            Ok(entry) if entry.offset > last_history_offset => {
-                Some(Ok(ChangelogEvent::from(entry)))
+        let stream = self.service.consume_since(offset).await.map_err(|err| {
+            if let ChangelogError::NegativeOffset = err {
+                Status::invalid_argument(err.to_string())
+            } else {
+                tracing::error!("failed to consume changelog since {offset}: {err}");
+                Status::internal("failed to consume changelog")
             }
-            Ok(_) => None,
-            Err(err) => Some(Err(Status::data_loss(format!(
-                "subscriber fell behind and missed changelog entries: {err}"
-            )))),
+        })?;
+
+        let events = stream.map(|entry| match entry {
+            Ok(entry) => Ok(ChangelogEvent::from(entry)),
+            Err(ChangelogError::Lagged(message)) => Err(Status::data_loss(message)),
+            Err(err) => {
+                tracing::error!("failed to consume changelog: {err}");
+                Err(Status::internal("failed to consume changelog"))
+            }
         });
 
-        Ok(Response::new(Box::pin(replay.chain(live))))
+        Ok(Response::new(Box::pin(events)))
     }
 }
 

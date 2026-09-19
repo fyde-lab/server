@@ -6,7 +6,10 @@ pub use grpc_handler::server;
 pub use service::DefaultService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
+use std::pin::Pin;
+
 use async_trait::async_trait;
+use tokio_stream::Stream;
 
 /// A single logged, opaque write event. The server never reads
 /// `encrypted_content` — only the client that wrote it and clients
@@ -22,6 +25,10 @@ pub struct ChangelogEntry {
 pub enum ChangelogError {
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("offset must not be negative")]
+    NegativeOffset,
+    #[error("subscriber fell behind and missed changelog entries: {0}")]
+    Lagged(String),
 }
 
 pub type Result<T> = std::result::Result<T, ChangelogError>;
@@ -34,14 +41,13 @@ pub trait Service: Send + Sync {
     /// its assigned offset.
     async fn record(&self, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
-    /// Lists up to `limit` entries with an offset greater than or equal to
-    /// `offset`, oldest first. Used internally by `grpc_handler` to build
-    /// the replay portion of `ConsumeSince`; unlike the old client-facing
-    /// `ListEventsSince` RPC, an `offset` that doesn't (yet) exist is not an
-    /// error, it just yields nothing.
-    async fn list_since(&self, offset: i64, limit: u32) -> Result<Vec<ChangelogEntry>>;
-
-    /// Subscribes to entries as they're recorded, starting from the moment
-    /// of the call (it does not replay past entries).
-    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ChangelogEntry>;
+    /// Streams every entry from `offset` onward, oldest first: replays
+    /// persisted history first, then continues with entries recorded live.
+    /// Subscribes before reading history so nothing recorded during the
+    /// replay is missed, and skips anything already covered by the replay
+    /// once the live tail starts. Rejects a negative `offset`.
+    async fn consume_since(
+        &self,
+        offset: i64,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
 }
