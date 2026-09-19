@@ -10,7 +10,7 @@ pub mod proto {
 }
 
 use proto::{
-    LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, UserCredentials,
+    LoginResponse, LogoutRequest, LogoutResponse, UserCredentials,
     users_server::{Users, UsersServer},
 };
 
@@ -42,6 +42,17 @@ fn bearer_token<T>(request: &Request<T>) -> Result<&str, Status> {
         .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
 }
 
+/// Derives a device name for a new session from `request`'s `user-agent`
+/// metadata, falling back to a placeholder if it's missing or malformed.
+fn device_name<T>(request: &Request<T>) -> String {
+    request
+        .metadata()
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("unknown device")
+        .to_string()
+}
+
 #[tonic::async_trait]
 impl Users for UsersGrpcService {
     /// Creates a new user account, failing with `ALREADY_EXISTS` if the
@@ -68,17 +79,19 @@ impl Users for UsersGrpcService {
     }
 
     /// Verifies a username/password pair and opens a new session linked to
-    /// the authenticated user for the named device, failing with
-    /// `UNAUTHENTICATED` if the credentials are invalid.
+    /// the authenticated user, naming the device from the call's
+    /// `user-agent` metadata, failing with `UNAUTHENTICATED` if the
+    /// credentials are invalid.
     async fn login(
         &self,
-        request: Request<LoginRequest>,
+        request: Request<UserCredentials>,
     ) -> Result<Response<LoginResponse>, Status> {
+        let device_name = device_name(&request);
         let request = request.into_inner();
 
         match self
             .service
-            .login(&request.username, &request.password, &request.device_name)
+            .login(&request.username, &request.password, &device_name)
             .await
         {
             Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
@@ -207,10 +220,9 @@ mod tests {
         .unwrap();
 
         let response = grpc
-            .login(Request::new(LoginRequest {
+            .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
-                device_name: "Pierre's iPhone".to_string(),
             }))
             .await
             .unwrap()
@@ -218,6 +230,59 @@ mod tests {
 
         assert_eq!(response.user.unwrap().username, "alice");
         assert!(!response.session_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn login_names_the_session_from_the_user_agent_metadata() {
+        let grpc = grpc_service().await;
+        grpc.create_user(Request::new(UserCredentials {
+            username: "alice".to_string(),
+            password: "correct horse battery staple".to_string(),
+        }))
+        .await
+        .unwrap();
+
+        let mut request = Request::new(UserCredentials {
+            username: "alice".to_string(),
+            password: "correct horse battery staple".to_string(),
+        });
+        request
+            .metadata_mut()
+            .insert("user-agent", "fyde-cli/1.0".parse().unwrap());
+
+        let token = grpc
+            .login(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .session_token;
+        let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
+
+        assert_eq!(session.name, "fyde-cli/1.0");
+    }
+
+    #[tokio::test]
+    async fn login_falls_back_to_a_placeholder_device_name_without_user_agent() {
+        let grpc = grpc_service().await;
+        grpc.create_user(Request::new(UserCredentials {
+            username: "alice".to_string(),
+            password: "correct horse battery staple".to_string(),
+        }))
+        .await
+        .unwrap();
+
+        let token = grpc
+            .login(Request::new(UserCredentials {
+                username: "alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .session_token;
+        let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
+
+        assert_eq!(session.name, "unknown device");
     }
 
     #[tokio::test]
@@ -231,10 +296,9 @@ mod tests {
         .unwrap();
 
         let err = grpc
-            .login(Request::new(LoginRequest {
+            .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "wrong password".to_string(),
-                device_name: "device".to_string(),
             }))
             .await
             .unwrap_err();
@@ -252,10 +316,9 @@ mod tests {
         .await
         .unwrap();
         let login = grpc
-            .login(Request::new(LoginRequest {
+            .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
-                device_name: "device".to_string(),
             }))
             .await
             .unwrap()
