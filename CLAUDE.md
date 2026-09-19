@@ -40,6 +40,8 @@ Each domain (`src/services/documents/`, `src/services/changelog/`, `src/services
 
 Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`), so services are tested against real SQLite storage in-memory rather than mocks.
 
+This is a simplified hexagonal (ports-and-adapters) architecture, and the boundary is strict: **all business logic — validation, id generation, password hashing, business rules, orchestration — lives in `service.rs` and nowhere else.** `grpc_handler.rs` is a transport adapter: it only translates between proto messages and domain types/errors and wires the service into tonic, no business rules. `storage_sqlite.rs` is a persistence adapter: it only issues SQL and maps rows to/from domain types, no business rules. If you find yourself validating input or making a business decision inside `grpc_handler.rs` or `storage_sqlite.rs`, move it into `service.rs`.
+
 `src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
 
 Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.
