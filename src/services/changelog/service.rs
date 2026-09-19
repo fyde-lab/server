@@ -1,28 +1,24 @@
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
-use super::{ChangelogEntry, EventType, Result, Service, storage_sqlite::ChangelogStorage};
+use super::{ChangelogEntry, Result, Service, storage_sqlite::ChangelogStorage};
 
-/// The maximum number of not-yet-delivered events buffered per subscriber
+/// The maximum number of not-yet-delivered entries buffered per subscriber
 /// before the slowest one starts missing entries.
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 
-/// The page size used by [`Service::list_since`] when the caller
+/// The page size used internally by [`Service::list_since`] when the caller
 /// doesn't specify one.
 const DEFAULT_PAGE_SIZE: u32 = 100;
 
 /// The largest page size [`Service::list_since`] will honor.
 const MAX_PAGE_SIZE: u32 = 1000;
 
-/// The default [`Service`] implementation: generates entry ids and
-/// timestamps, delegating persistence to an injected [`ChangelogStorage`],
-/// and broadcasting each recorded entry to live subscribers.
+/// The default [`Service`] implementation: delegates persistence of opaque
+/// entries to an injected [`ChangelogStorage`], broadcasting each recorded
+/// entry to live subscribers.
 pub struct DefaultService {
     storage: Arc<dyn ChangelogStorage>,
     events: broadcast::Sender<ChangelogEntry>,
@@ -37,22 +33,12 @@ impl DefaultService {
 
 #[async_trait]
 impl Service for DefaultService {
-    async fn record(&self, document_id: Uuid, event_type: EventType) -> Result<ChangelogEntry> {
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is before the unix epoch")
-            .as_secs() as i64;
-
-        let offset = self
-            .storage
-            .insert(document_id, event_type, created_at)
-            .await?;
+    async fn record(&self, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
+        let offset = self.storage.insert(encrypted_content.clone()).await?;
 
         let entry = ChangelogEntry {
             offset,
-            document_id,
-            event_type,
-            created_at,
+            encrypted_content,
         };
 
         // No subscriber is not an error: it just means nobody is watching.
@@ -61,27 +47,13 @@ impl Service for DefaultService {
         Ok(entry)
     }
 
-    async fn list_since(&self, offset: i64, limit: u32) -> Result<Option<Vec<ChangelogEntry>>> {
+    async fn list_since(&self, offset: i64, limit: u32) -> Result<Vec<ChangelogEntry>> {
         let limit = match limit {
             0 => DEFAULT_PAGE_SIZE,
             limit => limit.min(MAX_PAGE_SIZE),
         } as i64;
 
-        if offset == 0 {
-            return Ok(Some(self.storage.list_since(0, limit).await?));
-        }
-
-        // Fetch the page starting at (and including) `offset`, so we can
-        // confirm it really exists before trusting the caller's cursor.
-        let mut page = self.storage.list_since(offset, limit + 1).await?;
-
-        match page.first() {
-            Some(first) if first.offset == offset => {
-                page.remove(0);
-                Ok(Some(page))
-            }
-            _ => Ok(None),
-        }
+        self.storage.list_since(offset, limit).await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ChangelogEntry> {
@@ -93,24 +65,19 @@ impl Service for DefaultService {
 mod tests {
     use super::*;
     use crate::services::changelog::storage_sqlite::SqliteChangelogStorage;
-    use crate::tools::uuid::DefaultUuidProvider;
 
     async fn service() -> DefaultService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteChangelogStorage::new(pool, Arc::new(DefaultUuidProvider));
+        let storage = SqliteChangelogStorage::new(pool);
         DefaultService::new(Arc::new(storage))
     }
 
     #[tokio::test]
     async fn subscribers_receive_newly_recorded_entries() {
         let service = service().await;
-        let document_id = Uuid::new_v4();
         let mut subscriber = service.subscribe();
 
-        let recorded = service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
+        let recorded = service.record(b"event one".to_vec()).await.unwrap();
 
         let received = subscriber.recv().await.unwrap();
 
@@ -120,80 +87,49 @@ mod tests {
     #[tokio::test]
     async fn lists_from_the_beginning_when_offset_is_zero() {
         let service = service().await;
-        let document_id = Uuid::new_v4();
 
-        let first = service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
-        let second = service
-            .record(document_id, EventType::Updated)
-            .await
-            .unwrap();
+        let first = service.record(b"one".to_vec()).await.unwrap();
+        let second = service.record(b"two".to_vec()).await.unwrap();
 
-        let page = service.list_since(0, 10).await.unwrap().unwrap();
+        let page = service.list_since(0, 10).await.unwrap();
 
         assert_eq!(page, vec![first, second]);
     }
 
     #[tokio::test]
-    async fn list_since_excludes_the_requested_offset_and_returns_only_later_entries() {
+    async fn list_since_excludes_entries_before_the_requested_offset() {
         let service = service().await;
-        let document_id = Uuid::new_v4();
 
-        let first = service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
-        let second = service
-            .record(document_id, EventType::Updated)
-            .await
-            .unwrap();
-        let third = service
-            .record(document_id, EventType::Deleted)
-            .await
-            .unwrap();
+        let first = service.record(b"one".to_vec()).await.unwrap();
+        let second = service.record(b"two".to_vec()).await.unwrap();
 
-        let page = service.list_since(first.offset, 10).await.unwrap().unwrap();
+        let page = service.list_since(first.offset, 10).await.unwrap();
 
-        assert_eq!(page, vec![second, third]);
+        assert_eq!(page, vec![first.clone(), second]);
+        assert_eq!(page[0].offset, first.offset);
     }
 
     #[tokio::test]
     async fn list_since_honors_the_page_limit() {
         let service = service().await;
-        let document_id = Uuid::new_v4();
 
-        let first = service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
-        let second = service
-            .record(document_id, EventType::Updated)
-            .await
-            .unwrap();
-        service
-            .record(document_id, EventType::Deleted)
-            .await
-            .unwrap();
+        let first = service.record(b"one".to_vec()).await.unwrap();
+        service.record(b"two".to_vec()).await.unwrap();
+        service.record(b"three".to_vec()).await.unwrap();
 
-        let page = service.list_since(first.offset, 1).await.unwrap().unwrap();
+        let page = service.list_since(first.offset, 1).await.unwrap();
 
-        assert_eq!(page, vec![second]);
+        assert_eq!(page, vec![first]);
     }
 
     #[tokio::test]
-    async fn list_since_returns_none_for_an_offset_that_never_existed() {
+    async fn list_since_returns_empty_for_an_offset_past_the_end() {
         let service = service().await;
-        let document_id = Uuid::new_v4();
 
-        service
-            .record(document_id, EventType::Created)
-            .await
-            .unwrap();
+        service.record(b"one".to_vec()).await.unwrap();
 
         let page = service.list_since(9999, 10).await.unwrap();
 
-        assert_eq!(page, None);
+        assert_eq!(page, Vec::new());
     }
 }

@@ -3,15 +3,14 @@ use std::{pin::Pin, sync::Arc};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use tonic::{Request, Response, Status};
 
-use super::{ChangelogEntry, EventType, Service};
+use super::{ChangelogEntry, Service};
 
 pub mod proto {
     tonic::include_proto!("changelog");
 }
 
 use proto::{
-    ChangelogEvent, EventType as ProtoEventType, ListEventsSinceRequest, ListEventsSinceResponse,
-    WatchEventsRequest,
+    ChangelogEvent, ConsumeSinceRequest, RecordEventRequest, RecordEventResponse,
     changelog_server::{Changelog, ChangelogServer},
 };
 
@@ -27,58 +26,70 @@ struct GrpcService {
 
 #[tonic::async_trait]
 impl Changelog for GrpcService {
-    type WatchEventsStream = Pin<Box<dyn Stream<Item = Result<ChangelogEvent, Status>> + Send>>;
+    type ConsumeSinceStream = Pin<Box<dyn Stream<Item = Result<ChangelogEvent, Status>> + Send>>;
 
-    /// Streams a [`ChangelogEvent`] every time a new entry is recorded,
-    /// starting from the moment the call is made.
-    async fn watch_events(
+    /// Submits a new, already-encrypted event, returning its assigned
+    /// offset. The server never reads `encrypted_content`.
+    async fn record_event(
         &self,
-        _request: Request<WatchEventsRequest>,
-    ) -> Result<Response<Self::WatchEventsStream>, Status> {
-        let events = BroadcastStream::new(self.service.subscribe()).map(|entry| match entry {
-            Ok(entry) => Ok(ChangelogEvent::from(entry)),
-            Err(err) => Err(Status::data_loss(format!(
-                "subscriber fell behind and missed changelog entries: {err}"
-            ))),
-        });
+        request: Request<RecordEventRequest>,
+    ) -> Result<Response<RecordEventResponse>, Status> {
+        let encrypted_content = request.into_inner().encrypted_content;
 
-        Ok(Response::new(Box::pin(events)))
+        match self.service.record(encrypted_content).await {
+            Ok(entry) => Ok(Response::new(RecordEventResponse {
+                offset: entry.offset,
+            })),
+            Err(err) => {
+                tracing::error!("failed to record changelog event: {err}");
+                Err(Status::internal("failed to record changelog event"))
+            }
+        }
     }
 
-    /// Lists entries recorded after `offset`, oldest first, failing with
-    /// `NOT_FOUND` if a nonzero `offset` doesn't correspond to an existing
-    /// entry.
-    async fn list_events_since(
+    /// Streams every entry from `offset` onward, oldest first: replays
+    /// persisted history first, then continues with entries recorded live.
+    /// Subscribes before reading history so nothing recorded during the
+    /// replay is missed, and skips anything already covered by the replay
+    /// once the live tail starts.
+    async fn consume_since(
         &self,
-        request: Request<ListEventsSinceRequest>,
-    ) -> Result<Response<ListEventsSinceResponse>, Status> {
-        let request = request.into_inner();
-
-        if request.offset < 0 {
+        request: Request<ConsumeSinceRequest>,
+    ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
+        let offset = request.into_inner().offset;
+        if offset < 0 {
             return Err(Status::invalid_argument("offset must not be negative"));
         }
-        if request.limit < 0 {
-            return Err(Status::invalid_argument("limit must not be negative"));
-        }
 
-        match self
-            .service
-            .list_since(request.offset, request.limit as u32)
-            .await
-        {
-            Ok(Some(entries)) => {
-                let next_offset = entries.last().map_or(request.offset, |last| last.offset);
-                Ok(Response::new(ListEventsSinceResponse {
-                    events: entries.into_iter().map(Into::into).collect(),
-                    next_offset,
-                }))
-            }
-            Ok(None) => Err(Status::not_found("offset not found in changelog")),
-            Err(err) => {
-                tracing::error!("failed to list changelog events: {err}");
-                Err(Status::internal("failed to list changelog events"))
-            }
+        let live = self.service.subscribe();
+
+        let mut history = Vec::new();
+        let mut next = offset;
+        loop {
+            let page = self.service.list_since(next, 0).await.map_err(|err| {
+                tracing::error!("failed to list changelog history: {err}");
+                Status::internal("failed to list changelog history")
+            })?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            next = last.offset + 1;
+            history.extend(page);
         }
+        let last_history_offset = history.last().map_or(offset - 1, |entry| entry.offset);
+
+        let replay = tokio_stream::iter(history).map(|entry| Ok(ChangelogEvent::from(entry)));
+        let live = BroadcastStream::new(live).filter_map(move |entry| match entry {
+            Ok(entry) if entry.offset > last_history_offset => {
+                Some(Ok(ChangelogEvent::from(entry)))
+            }
+            Ok(_) => None,
+            Err(err) => Some(Err(Status::data_loss(format!(
+                "subscriber fell behind and missed changelog entries: {err}"
+            )))),
+        });
+
+        Ok(Response::new(Box::pin(replay.chain(live))))
     }
 }
 
@@ -86,19 +97,7 @@ impl From<ChangelogEntry> for ChangelogEvent {
     fn from(entry: ChangelogEntry) -> Self {
         Self {
             offset: entry.offset,
-            document_id: entry.document_id.to_string(),
-            event_type: ProtoEventType::from(entry.event_type) as i32,
-            created_at: entry.created_at,
-        }
-    }
-}
-
-impl From<EventType> for ProtoEventType {
-    fn from(event_type: EventType) -> Self {
-        match event_type {
-            EventType::Created => ProtoEventType::Created,
-            EventType::Updated => ProtoEventType::Updated,
-            EventType::Deleted => ProtoEventType::Deleted,
+            encrypted_content: entry.encrypted_content,
         }
     }
 }

@@ -7,24 +7,15 @@ pub use service::DefaultService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
 use async_trait::async_trait;
-use uuid::Uuid;
 
-/// The kind of write operation a [`ChangelogEntry`] records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventType {
-    Created,
-    Updated,
-    Deleted,
-}
-
-/// A single logged write operation on a document.
+/// A single logged, opaque write event. The server never reads
+/// `encrypted_content` — only the client that wrote it and clients
+/// consuming the changelog can decrypt it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangelogEntry {
     /// The entry's auto-incrementing offset in the changelog.
     pub offset: i64,
-    pub document_id: Uuid,
-    pub event_type: EventType,
-    pub created_at: i64,
+    pub encrypted_content: Vec<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -35,19 +26,20 @@ pub enum ChangelogError {
 
 pub type Result<T> = std::result::Result<T, ChangelogError>;
 
-/// Records write operations performed on documents.
+/// Relays opaque, client-encrypted write events. The server has no
+/// visibility into their contents.
 #[async_trait]
 pub trait Service: Send + Sync {
-    /// Logs that `event_type` happened to the document identified by
-    /// `document_id`, and returns the stored entry.
-    async fn record(&self, document_id: Uuid, event_type: EventType) -> Result<ChangelogEntry>;
+    /// Persists `encrypted_content` and returns the stored entry, including
+    /// its assigned offset.
+    async fn record(&self, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
-    /// Lists up to `limit` entries recorded after `offset`, oldest first.
-    ///
-    /// An `offset` of 0 lists from the beginning of the changelog. A nonzero
-    /// `offset` must correspond to an existing entry; if it doesn't, `None`
-    /// is returned.
-    async fn list_since(&self, offset: i64, limit: u32) -> Result<Option<Vec<ChangelogEntry>>>;
+    /// Lists up to `limit` entries with an offset greater than or equal to
+    /// `offset`, oldest first. Used internally by `grpc_handler` to build
+    /// the replay portion of `ConsumeSince`; unlike the old client-facing
+    /// `ListEventsSince` RPC, an `offset` that doesn't (yet) exist is not an
+    /// error, it just yields nothing.
+    async fn list_since(&self, offset: i64, limit: u32) -> Result<Vec<ChangelogEntry>>;
 
     /// Subscribes to entries as they're recorded, starting from the moment
     /// of the call (it does not replay past entries).
