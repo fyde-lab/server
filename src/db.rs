@@ -29,3 +29,37 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
 
     Ok(pool)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_applies_migrations_to_an_in_memory_database() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+
+        // A query against a table only migrations create confirms they
+        // actually ran, rather than merely returning a connected pool.
+        sqlx::query("SELECT * FROM changelog")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        sqlx::query("SELECT * FROM users")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_creates_the_database_file_if_missing() {
+        let path =
+            std::env::temp_dir().join(format!("fyde-server-test-{}.db", uuid::Uuid::new_v4()));
+        let url = format!("sqlite://{}", path.display());
+
+        let pool = connect(&url).await.unwrap();
+        drop(pool);
+
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
+}

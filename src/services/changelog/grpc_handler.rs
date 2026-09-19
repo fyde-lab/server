@@ -101,3 +101,112 @@ impl From<ChangelogEntry> for ChangelogEvent {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio_stream::StreamExt as _;
+
+    use super::*;
+    use crate::services::changelog::{DefaultService, SqliteChangelogStorage};
+
+    async fn grpc_service() -> GrpcService {
+        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let storage = SqliteChangelogStorage::new(pool);
+        let service: Arc<dyn Service> = Arc::new(DefaultService::new(Arc::new(storage)));
+        GrpcService { service }
+    }
+
+    #[tokio::test]
+    async fn record_event_returns_the_assigned_offset() {
+        let grpc = grpc_service().await;
+
+        let first = grpc
+            .record_event(Request::new(RecordEventRequest {
+                encrypted_content: b"one".to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let second = grpc
+            .record_event(Request::new(RecordEventRequest {
+                encrypted_content: b"two".to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(second.offset, first.offset + 1);
+    }
+
+    #[tokio::test]
+    async fn consume_since_rejects_a_negative_offset() {
+        let grpc = grpc_service().await;
+
+        let result = grpc
+            .consume_since(Request::new(ConsumeSinceRequest { offset: -1 }))
+            .await;
+
+        let err = match result {
+            Ok(_) => panic!("a negative offset must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn consume_since_replays_history_oldest_first() {
+        let grpc = grpc_service().await;
+        grpc.service.record(b"one".to_vec()).await.unwrap();
+        grpc.service.record(b"two".to_vec()).await.unwrap();
+
+        let mut stream = grpc
+            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let first = stream.next().await.unwrap().unwrap();
+        let second = stream.next().await.unwrap().unwrap();
+
+        assert_eq!(first.encrypted_content, b"one");
+        assert_eq!(second.encrypted_content, b"two");
+    }
+
+    #[tokio::test]
+    async fn consume_since_excludes_entries_before_the_requested_offset() {
+        let grpc = grpc_service().await;
+        let first = grpc.service.record(b"one".to_vec()).await.unwrap();
+        grpc.service.record(b"two".to_vec()).await.unwrap();
+
+        let mut stream = grpc
+            .consume_since(Request::new(ConsumeSinceRequest {
+                offset: first.offset + 1,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let only = stream.next().await.unwrap().unwrap();
+        assert_eq!(only.encrypted_content, b"two");
+    }
+
+    #[tokio::test]
+    async fn consume_since_continues_with_live_entries_after_the_replay() {
+        let grpc = grpc_service().await;
+        grpc.service.record(b"one".to_vec()).await.unwrap();
+
+        let mut stream = grpc
+            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let replayed = stream.next().await.unwrap().unwrap();
+        assert_eq!(replayed.encrypted_content, b"one");
+
+        grpc.service.record(b"two".to_vec()).await.unwrap();
+
+        let live = stream.next().await.unwrap().unwrap();
+        assert_eq!(live.encrypted_content, b"two");
+    }
+}
