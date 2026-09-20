@@ -76,8 +76,12 @@ impl DefaultUsersService {
 
 #[async_trait]
 impl UsersService for DefaultUsersService {
-    async fn create(&self, user: NewUser) -> Result<User> {
-        let NewUser { username, password } = user;
+    async fn create(&self, user: NewUser) -> Result<LoggedInUser> {
+        let NewUser {
+            username,
+            password,
+            device_name,
+        } = user;
 
         // Argon2id hashing is CPU-intensive by design; run it on a blocking
         // thread so it doesn't stall the async runtime.
@@ -97,7 +101,16 @@ impl UsersService for DefaultUsersService {
 
         self.storage.insert(&user).await?;
 
-        Ok(user)
+        let session = self
+            .sessions
+            .create(NewSession {
+                user_id: user.id,
+                name: device_name,
+            })
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
+
+        Ok(LoggedInUser { user, session })
     }
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
@@ -170,15 +183,34 @@ mod tests {
             .create(NewUser {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "Pierre's iPhone".to_string(),
             })
             .await
             .unwrap();
 
-        assert_ne!(created.password_hash, "correct horse battery staple");
+        assert_ne!(created.user.password_hash, "correct horse battery staple");
 
         let fetched = service.fetch_by_username("alice").await.unwrap();
 
-        assert_eq!(fetched, Some(created));
+        assert_eq!(fetched, Some(created.user));
+    }
+
+    #[tokio::test]
+    async fn creating_a_user_opens_a_session_for_the_given_device() {
+        let service = service().await;
+
+        let created = service
+            .create(NewUser {
+                username: "alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+                device_name: "Pierre's iPhone".to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.session.user_id, created.user.id);
+        assert_eq!(created.session.name, "Pierre's iPhone");
+        assert!(!created.session.token.is_empty());
     }
 
     #[tokio::test]
@@ -198,6 +230,7 @@ mod tests {
             .create(NewUser {
                 username: "alice".to_string(),
                 password: "first-password".to_string(),
+                device_name: "device".to_string(),
             })
             .await
             .unwrap();
@@ -206,6 +239,7 @@ mod tests {
             .create(NewUser {
                 username: "alice".to_string(),
                 password: "second-password".to_string(),
+                device_name: "device".to_string(),
             })
             .await
             .unwrap_err();
@@ -221,6 +255,7 @@ mod tests {
             .create(NewUser {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "device".to_string(),
             })
             .await
             .unwrap();
@@ -230,8 +265,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(logged_in.user, created);
-        assert_eq!(logged_in.session.user_id, created.id);
+        assert_eq!(logged_in.user, created.user);
+        assert_eq!(logged_in.session.user_id, created.user.id);
         assert_eq!(logged_in.session.name, "Pierre's iPhone");
         assert!(!logged_in.session.token.is_empty());
     }
@@ -244,6 +279,7 @@ mod tests {
             .create(NewUser {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "device".to_string(),
             })
             .await
             .unwrap();

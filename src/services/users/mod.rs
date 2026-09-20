@@ -29,6 +29,9 @@ pub struct NewUser {
     /// The user's plaintext password. Hashed before storage and never kept
     /// around otherwise.
     pub password: String,
+    /// Name of the device opening the session created for this new user,
+    /// chosen by the SDK/caller.
+    pub device_name: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,9 +59,10 @@ pub struct LoggedInUser {
 pub trait UsersService: Send + Sync {
     /// Creates a new user, hashing `password` with Argon2id (OWASP's
     /// recommended algorithm and parameters for password storage) before it
-    /// is persisted. Fails with [`UsersError::UsernameTaken`] if the
+    /// is persisted, and opens a new session for the device named
+    /// `user.device_name`. Fails with [`UsersError::UsernameTaken`] if the
     /// username is already in use.
-    async fn create(&self, user: NewUser) -> Result<User>;
+    async fn create(&self, user: NewUser) -> Result<LoggedInUser>;
 
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;

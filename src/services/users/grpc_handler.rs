@@ -42,34 +42,28 @@ fn bearer_token<T>(request: &Request<T>) -> Result<&str, Status> {
         .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
 }
 
-/// Derives a device name for a new session from `request`'s `user-agent`
-/// metadata, falling back to a placeholder if it's missing or malformed.
-fn device_name<T>(request: &Request<T>) -> String {
-    request
-        .metadata()
-        .get("user-agent")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("unknown device")
-        .to_string()
-}
-
 #[tonic::async_trait]
 impl Users for UsersGrpcService {
-    /// Creates a new user account, failing with `ALREADY_EXISTS` if the
+    /// Creates a new user account and opens a new session for it, named
+    /// from `request.device_name`, failing with `ALREADY_EXISTS` if the
     /// username is already taken.
     async fn create_user(
         &self,
         request: Request<UserCredentials>,
-    ) -> Result<Response<proto::User>, Status> {
+    ) -> Result<Response<LoginResponse>, Status> {
         let request = request.into_inner();
 
         let new_user = NewUser {
             username: request.username,
             password: request.password,
+            device_name: request.device_name,
         };
 
         match self.service.create(new_user).await {
-            Ok(user) => Ok(Response::new(user.into())),
+            Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
+                user: Some(user.into()),
+                session_token: session.token,
+            })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
             Err(err) => {
                 tracing::error!("failed to create user: {err}");
@@ -79,19 +73,17 @@ impl Users for UsersGrpcService {
     }
 
     /// Verifies a username/password pair and opens a new session linked to
-    /// the authenticated user, naming the device from the call's
-    /// `user-agent` metadata, failing with `UNAUTHENTICATED` if the
-    /// credentials are invalid.
+    /// the authenticated user, named from `request.device_name`, failing
+    /// with `UNAUTHENTICATED` if the credentials are invalid.
     async fn login(
         &self,
         request: Request<UserCredentials>,
     ) -> Result<Response<LoginResponse>, Status> {
-        let device_name = device_name(&request);
         let request = request.into_inner();
 
         match self
             .service
-            .login(&request.username, &request.password, &device_name)
+            .login(&request.username, &request.password, &request.device_name)
             .await
         {
             Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
@@ -172,20 +164,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_user_returns_the_created_user() {
+    async fn create_user_returns_the_created_user_and_a_session_token() {
         let grpc = grpc_service().await;
 
         let response = grpc
             .create_user(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "Pierre's iPhone".to_string(),
             }))
             .await
             .unwrap()
             .into_inner();
 
-        assert_eq!(response.username, "alice");
-        assert!(uuid::Uuid::parse_str(&response.id).is_ok());
+        let user = response.user.unwrap();
+        assert_eq!(user.username, "alice");
+        assert!(uuid::Uuid::parse_str(&user.id).is_ok());
+        assert!(!response.session_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_user_names_the_session_from_the_device_name_field() {
+        let grpc = grpc_service().await;
+
+        let token = grpc
+            .create_user(Request::new(UserCredentials {
+                username: "alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+                device_name: "Pierre's iPhone".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .session_token;
+        let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
+
+        assert_eq!(session.name, "Pierre's iPhone");
     }
 
     #[tokio::test]
@@ -194,6 +208,7 @@ mod tests {
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
             password: "first-password".to_string(),
+            device_name: "device".to_string(),
         }))
         .await
         .unwrap();
@@ -202,6 +217,7 @@ mod tests {
             .create_user(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "second-password".to_string(),
+                device_name: "device".to_string(),
             }))
             .await
             .unwrap_err();
@@ -215,6 +231,7 @@ mod tests {
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
+            device_name: "device".to_string(),
         }))
         .await
         .unwrap();
@@ -223,6 +240,7 @@ mod tests {
             .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "device".to_string(),
             }))
             .await
             .unwrap()
@@ -233,25 +251,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_names_the_session_from_the_user_agent_metadata() {
+    async fn login_names_the_session_from_the_device_name_field() {
         let grpc = grpc_service().await;
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
+            device_name: "device".to_string(),
         }))
         .await
         .unwrap();
 
-        let mut request = Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-        });
-        request
-            .metadata_mut()
-            .insert("user-agent", "fyde-cli/1.0".parse().unwrap());
-
         let token = grpc
-            .login(request)
+            .login(Request::new(UserCredentials {
+                username: "alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+                device_name: "fyde-cli/1.0".to_string(),
+            }))
             .await
             .unwrap()
             .into_inner()
@@ -262,35 +277,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_falls_back_to_a_placeholder_device_name_without_user_agent() {
-        let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-        }))
-        .await
-        .unwrap();
-
-        let token = grpc
-            .login(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner()
-            .session_token;
-        let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
-
-        assert_eq!(session.name, "unknown device");
-    }
-
-    #[tokio::test]
     async fn login_rejects_incorrect_credentials() {
         let grpc = grpc_service().await;
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
+            device_name: "device".to_string(),
         }))
         .await
         .unwrap();
@@ -299,6 +291,7 @@ mod tests {
             .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "wrong password".to_string(),
+                device_name: "device".to_string(),
             }))
             .await
             .unwrap_err();
@@ -312,6 +305,7 @@ mod tests {
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
+            device_name: "device".to_string(),
         }))
         .await
         .unwrap();
@@ -319,6 +313,7 @@ mod tests {
             .login(Request::new(UserCredentials {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
+                device_name: "device".to_string(),
             }))
             .await
             .unwrap()
