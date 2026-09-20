@@ -109,15 +109,31 @@ mod tests {
     use crate::tools::uuid::DefaultUuidProvider;
     use uuid::Uuid;
 
-    async fn storage() -> SqliteSessionsStorage {
+    async fn storage() -> (SqliteSessionsStorage, SqlitePool) {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        SqliteSessionsStorage::new(pool, Arc::new(DefaultUuidProvider))
+        let storage = SqliteSessionsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+        (storage, pool)
     }
 
-    fn session(token: &str) -> Session {
+    /// Inserts a fixture user row so sessions referencing `id` satisfy the
+    /// `sessions.user_id` foreign key.
+    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(format!("user-{id}"))
+        .bind("hash")
+        .bind(1_700_000_000_i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn session(token: &str, user_id: Uuid) -> Session {
         Session {
             id: Uuid::new_v4(),
-            user_id: Uuid::new_v4(),
+            user_id,
             name: "Pierre's iPhone".to_string(),
             token: token.to_string(),
             created_at: 1_700_000_000,
@@ -126,8 +142,10 @@ mod tests {
 
     #[tokio::test]
     async fn inserts_and_fetches_a_session_by_token() {
-        let storage = storage().await;
-        let session = session("a-token");
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        let session = session("a-token", user_id);
 
         storage.insert(&session).await.unwrap();
 
@@ -138,7 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_token_returns_none() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let fetched = storage.fetch_by_token("nope").await.unwrap();
 
@@ -147,8 +165,10 @@ mod tests {
 
     #[tokio::test]
     async fn deletes_a_session_by_token() {
-        let storage = storage().await;
-        storage.insert(&session("a-token")).await.unwrap();
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        storage.insert(&session("a-token", user_id)).await.unwrap();
 
         let deleted = storage.delete_by_token("a-token").await.unwrap();
 
@@ -158,7 +178,7 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_an_unknown_token_returns_false() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let deleted = storage.delete_by_token("nope").await.unwrap();
 

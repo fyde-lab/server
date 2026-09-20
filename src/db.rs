@@ -13,7 +13,9 @@ use sqlx::{
 /// or `sqlite::memory:`. The returned pool is meant to be shared by every
 /// storage that persists to this database.
 pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
+    let options = SqliteConnectOptions::from_str(url)?
+        .create_if_missing(true)
+        .foreign_keys(true);
 
     // SQLite only supports a single writer at a time, so a single pooled
     // connection avoids lock-contention errors under concurrent writes.
