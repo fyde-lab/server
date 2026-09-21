@@ -117,8 +117,8 @@ impl Changelog for GrpcService {
 impl From<ChangelogEntry> for ChangelogEvent {
     fn from(entry: ChangelogEntry) -> Self {
         Self {
-            offset: entry.offset,
-            encrypted_content: entry.encrypted_content,
+            offset: entry.offset(),
+            encrypted_content: entry.encrypted_content().to_vec(),
         }
     }
 }
@@ -187,7 +187,7 @@ mod tests {
         let mut request = Request::new(message);
         request.metadata_mut().insert(
             "authorization",
-            format!("Bearer {}", session.token).parse().unwrap(),
+            format!("Bearer {}", session.token()).parse().unwrap(),
         );
         request
     }

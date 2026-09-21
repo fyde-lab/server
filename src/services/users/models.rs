@@ -5,12 +5,26 @@ use crate::services::sessions::Session;
 /// A user account managed by the users service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
-    pub id: Uuid,
-    pub username: String,
+    pub(super) id: Uuid,
+    pub(super) username: String,
     /// An Argon2id hash of the user's password (see OWASP's Password
     /// Storage Cheat Sheet). Never exposed by the API.
-    pub password_hash: String,
-    pub created_at: i64,
+    pub(super) password_hash: String,
+    pub(super) created_at: i64,
+}
+
+impl User {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn created_at(&self) -> i64 {
+        self.created_at
+    }
 }
 
 /// A new user to be created by the users service.
@@ -29,8 +43,18 @@ pub struct NewUser {
 /// session opened for their device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggedInUser {
-    pub user: User,
-    pub session: Session,
+    pub(super) user: User,
+    pub(super) session: Session,
+}
+
+impl LoggedInUser {
+    pub fn user(&self) -> &User {
+        &self.user
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
 }
 
 /// A plausible-looking (but fake) Argon2id hash string, in the same
@@ -113,7 +137,14 @@ impl FakeLoggedInUser {
     /// Replaces the user, and re-syncs `session.user_id` to the new user's
     /// id so the pair stays coherent.
     pub(crate) fn with_user(mut self, user: User) -> Self {
-        self.logged_in_user.session.user_id = user.id;
+        let session = self.logged_in_user.session;
+        self.logged_in_user.session = crate::services::sessions::FakeSession::new()
+            .with_id(session.id())
+            .with_user_id(user.id)
+            .with_name(session.name().to_string())
+            .with_token(session.token().to_string())
+            .with_created_at(session.created_at())
+            .build();
         self.logged_in_user.user = user;
         self
     }
@@ -162,7 +193,7 @@ mod tests {
     fn fake_logged_in_user_keeps_the_session_user_id_in_sync_by_default() {
         let logged_in_user = FakeLoggedInUser::new().build();
 
-        assert_eq!(logged_in_user.session.user_id, logged_in_user.user.id);
+        assert_eq!(logged_in_user.session.user_id(), logged_in_user.user.id);
     }
 
     #[test]
@@ -172,7 +203,7 @@ mod tests {
         let logged_in_user = FakeLoggedInUser::new().with_user(user.clone()).build();
 
         assert_eq!(logged_in_user.user, user);
-        assert_eq!(logged_in_user.session.user_id, user.id);
+        assert_eq!(logged_in_user.session.user_id(), user.id);
     }
 
     #[test]

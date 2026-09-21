@@ -62,7 +62,7 @@ impl Users for UsersGrpcService {
         match self.service.create(new_user).await {
             Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
                 user: Some(user.into()),
-                session_token: session.token,
+                session_token: session.token().to_string(),
             })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
             Err(err) => {
@@ -88,7 +88,7 @@ impl Users for UsersGrpcService {
         {
             Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
                 user: Some(user.into()),
-                session_token: session.token,
+                session_token: session.token().to_string(),
             })),
             Err(UsersError::InvalidCredentials) => {
                 Err(Status::unauthenticated("invalid credentials"))
@@ -125,9 +125,9 @@ impl Users for UsersGrpcService {
 impl From<User> for proto::User {
     fn from(user: User) -> Self {
         Self {
-            id: user.id.to_string(),
-            username: user.username,
-            created_at: user.created_at,
+            id: user.id().to_string(),
+            username: user.username().to_string(),
+            created_at: user.created_at(),
         }
     }
 }
@@ -199,7 +199,7 @@ mod tests {
             .session_token;
         let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
 
-        assert_eq!(session.name, "Pierre's iPhone");
+        assert_eq!(session.name(), "Pierre's iPhone");
     }
 
     #[tokio::test]
@@ -273,7 +273,7 @@ mod tests {
             .session_token;
         let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
 
-        assert_eq!(session.name, "fyde-cli/1.0");
+        assert_eq!(session.name(), "fyde-cli/1.0");
     }
 
     #[tokio::test]

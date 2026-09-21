@@ -157,10 +157,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use uuid::Uuid;
-
     use super::*;
-    use crate::services::sessions::{MockSessionsService, Session};
+    use crate::services::sessions::{FakeSession, MockSessionsService};
     use crate::services::users::storage_sqlite::MockUsersStorage;
     use crate::tools::uuid::DefaultUuidProvider;
 
@@ -198,13 +196,10 @@ mod tests {
     fn mock_sessions() -> MockSessionsService {
         let mut sessions = MockSessionsService::new();
         sessions.expect_create().returning(|new_session| {
-            Ok(Session {
-                id: Uuid::new_v4(),
-                user_id: new_session.user_id,
-                name: new_session.name,
-                token: Uuid::new_v4().to_string(),
-                created_at: 1_700_000_000,
-            })
+            Ok(FakeSession::new()
+                .with_user_id(new_session.user_id)
+                .with_name(new_session.name)
+                .build())
         });
         sessions
     }
@@ -251,9 +246,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(created.session.user_id, created.user.id);
-        assert_eq!(created.session.name, "Pierre's iPhone");
-        assert!(!created.session.token.is_empty());
+        assert_eq!(created.session.user_id(), created.user.id);
+        assert_eq!(created.session.name(), "Pierre's iPhone");
+        assert!(!created.session.token().is_empty());
     }
 
     #[tokio::test]
@@ -309,9 +304,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(logged_in.user, created.user);
-        assert_eq!(logged_in.session.user_id, created.user.id);
-        assert_eq!(logged_in.session.name, "Pierre's iPhone");
-        assert!(!logged_in.session.token.is_empty());
+        assert_eq!(logged_in.session.user_id(), created.user.id);
+        assert_eq!(logged_in.session.name(), "Pierre's iPhone");
+        assert!(!logged_in.session.token().is_empty());
     }
 
     #[tokio::test]

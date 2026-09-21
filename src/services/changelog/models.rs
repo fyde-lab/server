@@ -4,8 +4,18 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangelogEntry {
     /// The entry's auto-incrementing offset in the changelog.
-    pub offset: i64,
-    pub encrypted_content: Vec<u8>,
+    pub(super) offset: i64,
+    pub(super) encrypted_content: Vec<u8>,
+}
+
+impl ChangelogEntry {
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    pub fn encrypted_content(&self) -> &[u8] {
+        &self.encrypted_content
+    }
 }
 
 /// Builds a [`ChangelogEntry`] filled with random-but-plausible data,

@@ -5,12 +5,34 @@ use uuid::Uuid;
 /// its username/password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
-    pub id: Uuid,
-    pub user_id: Uuid,
+    pub(super) id: Uuid,
+    pub(super) user_id: Uuid,
     /// A user-facing label for the device, e.g. "Pierre's iPhone".
-    pub name: String,
-    pub token: String,
-    pub created_at: i64,
+    pub(super) name: String,
+    pub(super) token: String,
+    pub(super) created_at: i64,
+}
+
+impl Session {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn created_at(&self) -> i64 {
+        self.created_at
+    }
 }
 
 /// A new session to be created by the sessions service.
