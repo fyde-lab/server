@@ -13,7 +13,7 @@ pub(crate) use models::FakeUser;
 
 use async_trait::async_trait;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Clone)]
 pub enum UsersError {
     #[error("storage error: {0}")]
     Storage(String),
