@@ -160,9 +160,23 @@ mod tests {
     use super::*;
     use crate::services::sessions::{FakeSession, MockSessionsService};
     use crate::services::users::storage_sqlite::MockUsersStorage;
-    use crate::tools::clock::DefaultClockProvider;
-    use crate::tools::password::DefaultPasswordHasher;
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::clock::MockClockProvider;
+    use crate::tools::password::MockPasswordHasher;
+    use crate::tools::uuid::MockUuidProvider;
+
+    /// Sets up `hash`/`verify` so they behave consistently with each other
+    /// without running real Argon2: `hash` tags the password, `verify`
+    /// checks a password/hash pair against that same tag.
+    fn fake_password_hasher() -> MockPasswordHasher {
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+        password_hasher
+            .expect_verify()
+            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+        password_hasher
+    }
 
     /// Fixed `id`/`token`/`created_at` used by tests that assert the whole
     /// session a mocked `SessionsService::create` hands back.
@@ -196,10 +210,10 @@ mod tests {
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         let created = service
@@ -236,10 +250,10 @@ mod tests {
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         let created = service
@@ -268,15 +282,15 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         storage.expect_fetch_by_username().returning(|_| Ok(None));
 
-        // `fetch_by_username` never touches sessions: no `expect_create()`
-        // set up, so the mock panics if it's called, which is how this
-        // test proves it isn't.
+        // `fetch_by_username` never touches sessions or the password
+        // hasher: no expectations set up on either mock, so they panic if
+        // called, which is how this test proves they aren't.
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(MockSessionsService::new()),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(MockPasswordHasher::new()),
         );
 
         let fetched = service.fetch_by_username("nobody").await.unwrap();
@@ -310,10 +324,10 @@ mod tests {
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         service
@@ -364,10 +378,10 @@ mod tests {
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         let created = service
@@ -421,10 +435,10 @@ mod tests {
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         service
@@ -454,10 +468,10 @@ mod tests {
         // which is how this test proves it isn't.
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(DefaultUuidProvider),
+            Arc::new(MockUuidProvider::default()),
             Arc::new(MockSessionsService::new()),
-            Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            Arc::new(MockClockProvider::default()),
+            Arc::new(fake_password_hasher()),
         );
 
         let err = service
