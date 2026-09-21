@@ -69,7 +69,12 @@ mod tests {
             .with_encrypted_content(vec![1, 2, 3])
             .build();
 
-        assert_eq!(entry.offset, 42);
-        assert_eq!(entry.encrypted_content, vec![1, 2, 3]);
+        assert_eq!(
+            entry,
+            ChangelogEntry {
+                offset: 42,
+                encrypted_content: vec![1, 2, 3],
+            }
+        );
     }
 }

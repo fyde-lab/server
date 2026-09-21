@@ -183,10 +183,15 @@ mod tests {
             .with_created_at(1_700_000_000)
             .build();
 
-        assert_eq!(user.id, id);
-        assert_eq!(user.username, "pierre");
-        assert_eq!(user.password_hash, "hash");
-        assert_eq!(user.created_at, 1_700_000_000);
+        assert_eq!(
+            user,
+            User {
+                id,
+                username: "pierre".to_string(),
+                password_hash: "hash".to_string(),
+                created_at: 1_700_000_000,
+            }
+        );
     }
 
     #[test]

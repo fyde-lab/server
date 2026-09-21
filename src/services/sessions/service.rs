@@ -1,11 +1,8 @@
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::UNIX_EPOCH};
 
 use async_trait::async_trait;
 
-use crate::tools::{token::TokenProvider, uuid::UuidProvider};
+use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
     NewSession, Result, Session, SessionsError, SessionsService, storage_sqlite::SessionsStorage,
@@ -18,6 +15,7 @@ pub struct DefaultSessionsService {
     storage: Arc<dyn SessionsStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     token_provider: Arc<dyn TokenProvider>,
+    clock_provider: Arc<dyn ClockProvider>,
 }
 
 impl DefaultSessionsService {
@@ -25,11 +23,13 @@ impl DefaultSessionsService {
         storage: Arc<dyn SessionsStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         token_provider: Arc<dyn TokenProvider>,
+        clock_provider: Arc<dyn ClockProvider>,
     ) -> Self {
         Self {
             storage,
             uuid_provider,
             token_provider,
+            clock_provider,
         }
     }
 }
@@ -44,7 +44,9 @@ impl SessionsService for DefaultSessionsService {
             user_id,
             name,
             token: self.token_provider.generate(),
-            created_at: SystemTime::now()
+            created_at: self
+                .clock_provider
+                .now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock is before the unix epoch")
                 .as_secs() as i64,
@@ -75,8 +77,9 @@ mod tests {
 
     use super::*;
     use crate::services::sessions::storage_sqlite::MockSessionsStorage;
-    use crate::tools::token::DefaultTokenProvider;
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::clock::{DefaultClockProvider, MockClockProvider};
+    use crate::tools::token::{DefaultTokenProvider, MockTokenProvider};
+    use crate::tools::uuid::{DefaultUuidProvider, MockUuidProvider};
     use uuid::Uuid;
 
     /// Builds a [`MockSessionsStorage`] backed by an in-memory map keyed by
@@ -116,12 +119,22 @@ mod tests {
             Arc::new(mock_storage()),
             uuid_provider,
             Arc::new(DefaultTokenProvider),
+            Arc::new(DefaultClockProvider),
         )
     }
 
     #[tokio::test]
     async fn creates_a_session_linked_to_a_user_with_a_generated_token() {
-        let service = service();
+        let session_id = Uuid::new_v4();
+        let token = "generated-token".to_string();
+        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(MockUuidProvider::new(session_id));
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let service = DefaultSessionsService::new(
+            Arc::new(mock_storage()),
+            uuid_provider,
+            Arc::new(MockTokenProvider::new(token.clone())),
+            Arc::new(MockClockProvider::new(now)),
+        );
         let user_id = Uuid::new_v4();
 
         let created = service
@@ -132,9 +145,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(created.user_id, user_id);
-        assert_eq!(created.name, "Pierre's iPhone");
-        assert!(!created.token.is_empty());
+        assert_eq!(
+            created,
+            Session {
+                id: session_id,
+                user_id,
+                name: "Pierre's iPhone".to_string(),
+                token,
+                created_at: 1_700_000_000,
+            }
+        );
     }
 
     #[tokio::test]

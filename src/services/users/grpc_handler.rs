@@ -139,6 +139,7 @@ mod tests {
     use super::*;
     use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
     use crate::services::users::{DefaultUsersService, SqliteUsersStorage};
+    use crate::tools::clock::DefaultClockProvider;
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -151,6 +152,7 @@ mod tests {
             Arc::new(sessions_storage),
             uuid_provider.clone(),
             Arc::new(DefaultTokenProvider),
+            Arc::new(DefaultClockProvider),
         ));
 
         let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
@@ -158,6 +160,7 @@ mod tests {
             Arc::new(users_storage),
             uuid_provider,
             sessions.clone(),
+            Arc::new(DefaultClockProvider),
         ));
 
         UsersGrpcService { service, sessions }

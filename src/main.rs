@@ -13,6 +13,7 @@ use services::changelog::{
 };
 use services::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
 use services::users::{self, DefaultUsersService, SqliteUsersStorage};
+use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::token::{DefaultTokenProvider, TokenProvider};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -31,6 +32,7 @@ async fn main() {
 
     let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
     let token_provider: Arc<dyn TokenProvider> = Arc::new(DefaultTokenProvider);
+    let clock_provider: Arc<dyn ClockProvider> = Arc::new(DefaultClockProvider);
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
     let changelog_service: Arc<dyn changelog::Service> =
@@ -42,6 +44,7 @@ async fn main() {
             Arc::new(sessions_storage),
             uuid_provider.clone(),
             token_provider,
+            clock_provider.clone(),
         ));
 
     let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
@@ -49,6 +52,7 @@ async fn main() {
         Arc::new(users_storage),
         uuid_provider,
         sessions_service.clone(),
+        clock_provider,
     ));
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();

@@ -118,10 +118,15 @@ mod tests {
             .with_created_at(1_700_000_000)
             .build();
 
-        assert_eq!(session.id, id);
-        assert_eq!(session.user_id, user_id);
-        assert_eq!(session.name, "Pierre's iPhone");
-        assert_eq!(session.token, "deadbeef");
-        assert_eq!(session.created_at, 1_700_000_000);
+        assert_eq!(
+            session,
+            Session {
+                id,
+                user_id,
+                name: "Pierre's iPhone".to_string(),
+                token: "deadbeef".to_string(),
+                created_at: 1_700_000_000,
+            }
+        );
     }
 }

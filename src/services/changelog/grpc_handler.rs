@@ -130,6 +130,7 @@ mod tests {
     use super::*;
     use crate::services::changelog::{DefaultService, SqliteChangelogStorage};
     use crate::services::sessions::{DefaultSessionsService, NewSession, SqliteSessionsStorage};
+    use crate::tools::clock::DefaultClockProvider;
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -145,6 +146,7 @@ mod tests {
             Arc::new(sessions_storage),
             uuid_provider,
             Arc::new(DefaultTokenProvider),
+            Arc::new(DefaultClockProvider),
         ));
 
         (GrpcService { service, sessions }, pool)

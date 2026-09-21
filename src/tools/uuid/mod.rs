@@ -2,6 +2,8 @@
 mod mock;
 mod service;
 
+#[cfg(test)]
+pub(crate) use mock::MockUuidProvider;
 pub use service::DefaultUuidProvider;
 
 use uuid::Uuid;

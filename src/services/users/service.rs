@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
 use argon2::{
@@ -10,6 +10,7 @@ use argon2::{
 use async_trait::async_trait;
 
 use crate::services::sessions::{NewSession, SessionsService};
+use crate::tools::clock::ClockProvider;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
@@ -58,6 +59,7 @@ pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     sessions: Arc<dyn SessionsService>,
+    clock_provider: Arc<dyn ClockProvider>,
 }
 
 impl DefaultUsersService {
@@ -65,11 +67,13 @@ impl DefaultUsersService {
         storage: Arc<dyn UsersStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         sessions: Arc<dyn SessionsService>,
+        clock_provider: Arc<dyn ClockProvider>,
     ) -> Self {
         Self {
             storage,
             uuid_provider,
             sessions,
+            clock_provider,
         }
     }
 }
@@ -93,7 +97,9 @@ impl UsersService for DefaultUsersService {
             id: self.uuid_provider.generate(),
             username,
             password_hash,
-            created_at: SystemTime::now()
+            created_at: self
+                .clock_provider
+                .now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock is before the unix epoch")
                 .as_secs() as i64,
@@ -154,46 +160,38 @@ impl UsersService for DefaultUsersService {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Mutex;
+
+    use uuid::Uuid;
 
     use super::*;
     use crate::services::sessions::{FakeSession, MockSessionsService};
     use crate::services::users::storage_sqlite::MockUsersStorage;
+    use crate::tools::clock::DefaultClockProvider;
     use crate::tools::uuid::DefaultUuidProvider;
 
-    /// Builds a [`MockUsersStorage`] backed by an in-memory map keyed by
-    /// username, faking the real SQLite storage's insert/fetch semantics
-    /// (including the unique-username constraint) so
-    /// [`DefaultUsersService`]'s business logic (password hashing, id
-    /// generation, ...) can be exercised without touching real storage.
-    fn mock_storage() -> MockUsersStorage {
-        let users: Arc<Mutex<HashMap<String, User>>> = Arc::new(Mutex::new(HashMap::new()));
-        let mut storage = MockUsersStorage::new();
+    /// Fixed `id`/`token`/`created_at` used by tests that assert the whole
+    /// session a mocked `SessionsService::create` hands back.
+    const MOCK_SESSION_TOKEN: &str = "mock-session-token";
+    const MOCK_SESSION_CREATED_AT: i64 = 1_700_000_000;
 
-        let insert_users = users.clone();
+    #[tokio::test]
+    async fn creates_and_fetches_a_user() {
+        // Captures what `insert` is called with so `fetch_by_username` can
+        // hand it back, faking real storage's persistence without a
+        // generic backing store.
+        let inserted: Arc<Mutex<Option<User>>> = Arc::new(Mutex::new(None));
+
+        let mut storage = MockUsersStorage::new();
+        let insert_capture = inserted.clone();
         storage.expect_insert().returning(move |user| {
-            let mut users = insert_users.lock().unwrap();
-            if users.contains_key(&user.username) {
-                return Err(UsersError::UsernameTaken);
-            }
-            users.insert(user.username.clone(), user.clone());
+            *insert_capture.lock().unwrap() = Some(user.clone());
             Ok(())
         });
-
-        let fetch_users = users.clone();
         storage
             .expect_fetch_by_username()
-            .returning(move |username| Ok(fetch_users.lock().unwrap().get(username).cloned()));
+            .returning(move |_| Ok(inserted.lock().unwrap().clone()));
 
-        storage
-    }
-
-    /// Builds a [`MockSessionsService`] that opens a fresh, distinct
-    /// session for every call, faking a real `SessionsService` so
-    /// [`DefaultUsersService`]'s tests don't depend on the real sessions
-    /// domain (and, transitively, real storage).
-    fn mock_sessions() -> MockSessionsService {
         let mut sessions = MockSessionsService::new();
         sessions.expect_create().returning(|new_session| {
             Ok(FakeSession::new()
@@ -201,21 +199,13 @@ mod tests {
                 .with_name(new_session.name)
                 .build())
         });
-        sessions
-    }
 
-    fn service() -> DefaultUsersService {
-        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
-        DefaultUsersService::new(
-            Arc::new(mock_storage()),
-            uuid_provider,
-            Arc::new(mock_sessions()),
-        )
-    }
-
-    #[tokio::test]
-    async fn creates_and_fetches_a_user() {
-        let service = service();
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(sessions),
+            Arc::new(DefaultClockProvider),
+        );
 
         let created = service
             .create(NewUser {
@@ -235,7 +225,26 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_user_opens_a_session_for_the_given_device() {
-        let service = service();
+        let mut storage = MockUsersStorage::new();
+        storage.expect_insert().returning(|_| Ok(()));
+
+        let mut sessions = MockSessionsService::new();
+        sessions.expect_create().returning(|new_session| {
+            Ok(FakeSession::new()
+                .with_id(Uuid::nil())
+                .with_user_id(new_session.user_id)
+                .with_name(new_session.name)
+                .with_token(MOCK_SESSION_TOKEN)
+                .with_created_at(MOCK_SESSION_CREATED_AT)
+                .build())
+        });
+
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(sessions),
+            Arc::new(DefaultClockProvider),
+        );
 
         let created = service
             .create(NewUser {
@@ -246,14 +255,32 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(created.session.user_id(), created.user.id);
-        assert_eq!(created.session.name(), "Pierre's iPhone");
-        assert!(!created.session.token().is_empty());
+        assert_eq!(
+            created.session,
+            FakeSession::new()
+                .with_id(Uuid::nil())
+                .with_user_id(created.user.id)
+                .with_name("Pierre's iPhone")
+                .with_token(MOCK_SESSION_TOKEN)
+                .with_created_at(MOCK_SESSION_CREATED_AT)
+                .build()
+        );
     }
 
     #[tokio::test]
     async fn fetching_an_unknown_username_returns_none() {
-        let service = service();
+        let mut storage = MockUsersStorage::new();
+        storage.expect_fetch_by_username().returning(|_| Ok(None));
+
+        // `fetch_by_username` never touches sessions: no `expect_create()`
+        // set up, so the mock panics if it's called, which is how this
+        // test proves it isn't.
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(MockSessionsService::new()),
+            Arc::new(DefaultClockProvider),
+        );
 
         let fetched = service.fetch_by_username("nobody").await.unwrap();
 
@@ -262,7 +289,34 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_duplicate_username() {
-        let service = service();
+        // Tracks the one username inserted so far, faking real storage's
+        // unique-username constraint without a generic backing store.
+        let existing_username: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let mut storage = MockUsersStorage::new();
+        storage.expect_insert().returning(move |user| {
+            let mut existing = existing_username.lock().unwrap();
+            if existing.as_deref() == Some(user.username.as_str()) {
+                return Err(UsersError::UsernameTaken);
+            }
+            *existing = Some(user.username.clone());
+            Ok(())
+        });
+
+        let mut sessions = MockSessionsService::new();
+        sessions.expect_create().returning(|new_session| {
+            Ok(FakeSession::new()
+                .with_user_id(new_session.user_id)
+                .with_name(new_session.name)
+                .build())
+        });
+
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(sessions),
+            Arc::new(DefaultClockProvider),
+        );
 
         service
             .create(NewUser {
@@ -287,7 +341,35 @@ mod tests {
 
     #[tokio::test]
     async fn logs_in_with_a_correct_password_and_opens_a_session() {
-        let service = service();
+        let inserted: Arc<Mutex<Option<User>>> = Arc::new(Mutex::new(None));
+
+        let mut storage = MockUsersStorage::new();
+        let insert_capture = inserted.clone();
+        storage.expect_insert().returning(move |user| {
+            *insert_capture.lock().unwrap() = Some(user.clone());
+            Ok(())
+        });
+        storage
+            .expect_fetch_by_username()
+            .returning(move |_| Ok(inserted.lock().unwrap().clone()));
+
+        let mut sessions = MockSessionsService::new();
+        sessions.expect_create().returning(|new_session| {
+            Ok(FakeSession::new()
+                .with_id(Uuid::nil())
+                .with_user_id(new_session.user_id)
+                .with_name(new_session.name)
+                .with_token(MOCK_SESSION_TOKEN)
+                .with_created_at(MOCK_SESSION_CREATED_AT)
+                .build())
+        });
+
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(sessions),
+            Arc::new(DefaultClockProvider),
+        );
 
         let created = service
             .create(NewUser {
@@ -304,14 +386,46 @@ mod tests {
             .unwrap();
 
         assert_eq!(logged_in.user, created.user);
-        assert_eq!(logged_in.session.user_id(), created.user.id);
-        assert_eq!(logged_in.session.name(), "Pierre's iPhone");
-        assert!(!logged_in.session.token().is_empty());
+        assert_eq!(
+            logged_in.session,
+            FakeSession::new()
+                .with_id(Uuid::nil())
+                .with_user_id(created.user.id)
+                .with_name("Pierre's iPhone")
+                .with_token(MOCK_SESSION_TOKEN)
+                .with_created_at(MOCK_SESSION_CREATED_AT)
+                .build()
+        );
     }
 
     #[tokio::test]
     async fn rejects_an_incorrect_password() {
-        let service = service();
+        let inserted: Arc<Mutex<Option<User>>> = Arc::new(Mutex::new(None));
+
+        let mut storage = MockUsersStorage::new();
+        let insert_capture = inserted.clone();
+        storage.expect_insert().returning(move |user| {
+            *insert_capture.lock().unwrap() = Some(user.clone());
+            Ok(())
+        });
+        storage
+            .expect_fetch_by_username()
+            .returning(move |_| Ok(inserted.lock().unwrap().clone()));
+
+        let mut sessions = MockSessionsService::new();
+        sessions.expect_create().returning(|new_session| {
+            Ok(FakeSession::new()
+                .with_user_id(new_session.user_id)
+                .with_name(new_session.name)
+                .build())
+        });
+
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(sessions),
+            Arc::new(DefaultClockProvider),
+        );
 
         service
             .create(NewUser {
@@ -332,7 +446,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_password_for_an_unknown_username() {
-        let service = service();
+        let mut storage = MockUsersStorage::new();
+        storage.expect_fetch_by_username().returning(|_| Ok(None));
+
+        // No user found, so login never reaches sessions: no
+        // `expect_create()` set up, so the mock panics if it's called,
+        // which is how this test proves it isn't.
+        let service = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(MockSessionsService::new()),
+            Arc::new(DefaultClockProvider),
+        );
 
         let err = service
             .login("nobody", "whatever", "device")

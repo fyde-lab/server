@@ -2,6 +2,8 @@
 mod mock;
 mod service;
 
+#[cfg(test)]
+pub(crate) use mock::MockTokenProvider;
 pub use service::DefaultTokenProvider;
 
 /// Generates opaque, unpredictable authentication tokens (e.g. for session
