@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::UNIX_EPOCH};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -44,12 +44,7 @@ impl SessionsService for DefaultSessionsService {
             user_id,
             name,
             token: self.token_provider.generate(),
-            created_at: self
-                .clock_provider
-                .now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is before the unix epoch")
-                .as_secs() as i64,
+            created_at: self.clock_provider.now(),
         };
 
         self.storage.insert(&session).await?;
@@ -131,7 +126,7 @@ mod tests {
         uuid_provider.expect_generate().return_const(session_id);
         let mut token_provider = MockTokenProvider::new();
         token_provider.expect_generate().return_const(token.clone());
-        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let mut clock_provider = MockClockProvider::new();
         clock_provider.expect_now().return_const(now);
         let service = DefaultSessionsService::new(
@@ -157,7 +152,7 @@ mod tests {
                 user_id,
                 name: "Pierre's iPhone".to_string(),
                 token,
-                created_at: 1_700_000_000,
+                created_at: now,
             }
         );
     }

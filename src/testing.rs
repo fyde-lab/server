@@ -4,7 +4,7 @@
 //! rather than pulling in a dedicated `rand`-style crate just for test
 //! fixtures.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use uuid::Uuid;
 
@@ -70,12 +70,8 @@ pub(crate) fn random_username() -> String {
     format!("{}_{}", pick(WORDS), random_hex(3))
 }
 
-/// A random Unix timestamp within the last 30 days, so fixtures never
-/// carry a future `created_at`.
-pub(crate) fn random_past_timestamp() -> i64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock is before the Unix epoch")
-        .as_secs() as i64;
-    now - random_u64(30 * 24 * 60 * 60) as i64
+/// A random point in time within the last 30 days, so fixtures never carry
+/// a future `created_at`.
+pub(crate) fn random_past_time() -> SystemTime {
+    SystemTime::now() - std::time::Duration::from_secs(random_u64(30 * 24 * 60 * 60))
 }

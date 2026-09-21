@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 #[cfg(test)]
@@ -11,6 +12,20 @@ use super::{Result, Session, SessionsError};
 
 fn storage_err(err: impl std::fmt::Display) -> SessionsError {
     SessionsError::Storage(err.to_string())
+}
+
+/// Converts a [`SystemTime`] to the Unix-seconds representation stored in
+/// the `created_at` column.
+fn to_unix_secs(time: SystemTime) -> Result<i64> {
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(storage_err)?
+        .as_secs() as i64)
+}
+
+/// Converts a `created_at` column value back into a [`SystemTime`].
+fn from_unix_secs(secs: i64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
 }
 
 /// Low-level persistence operations for sessions, independent of any
@@ -57,7 +72,7 @@ impl SessionsStorage for SqliteSessionsStorage {
         .bind(session.user_id.to_string())
         .bind(&session.name)
         .bind(&session.token)
-        .bind(session.created_at)
+        .bind(to_unix_secs(session.created_at)?)
         .execute(&self.pool)
         .await
         .map_err(storage_err)?;
@@ -101,7 +116,7 @@ impl SqliteSessionsStorage {
             user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
             name: row.try_get("name").map_err(storage_err)?,
             token: row.try_get("token").map_err(storage_err)?,
-            created_at: row.try_get("created_at").map_err(storage_err)?,
+            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         })
     }
 }
@@ -139,7 +154,7 @@ mod tests {
             user_id,
             name: "Pierre's iPhone".to_string(),
             token: token.to_string(),
-            created_at: 1_700_000_000,
+            created_at: from_unix_secs(1_700_000_000),
         }
     }
 

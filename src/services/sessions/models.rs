@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use uuid::Uuid;
 
 /// A device's authenticated connection to a user account, identified by an
@@ -10,7 +12,7 @@ pub struct Session {
     /// A user-facing label for the device, e.g. "Pierre's iPhone".
     pub(super) name: String,
     pub(super) token: String,
-    pub(super) created_at: i64,
+    pub(super) created_at: SystemTime,
 }
 
 impl Session {
@@ -30,7 +32,7 @@ impl Session {
         &self.token
     }
 
-    pub fn created_at(&self) -> i64 {
+    pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
 }
@@ -58,7 +60,7 @@ impl FakeSession {
                 user_id: Uuid::new_v4(),
                 name: crate::testing::random_device_name(),
                 token: crate::testing::random_hex(32),
-                created_at: crate::testing::random_past_timestamp(),
+                created_at: crate::testing::random_past_time(),
             },
         }
     }
@@ -83,7 +85,7 @@ impl FakeSession {
         self
     }
 
-    pub(crate) fn with_created_at(mut self, created_at: i64) -> Self {
+    pub(crate) fn with_created_at(mut self, created_at: SystemTime) -> Self {
         self.session.created_at = created_at;
         self
     }
@@ -109,13 +111,14 @@ mod tests {
     fn with_methods_override_defaults() {
         let id = Uuid::new_v4();
         let user_id = Uuid::new_v4();
+        let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let session = FakeSession::new()
             .with_id(id)
             .with_user_id(user_id)
             .with_name("Pierre's iPhone")
             .with_token("deadbeef")
-            .with_created_at(1_700_000_000)
+            .with_created_at(created_at)
             .build();
 
         assert_eq!(
@@ -125,7 +128,7 @@ mod tests {
                 user_id,
                 name: "Pierre's iPhone".to_string(),
                 token: "deadbeef".to_string(),
-                created_at: 1_700_000_000,
+                created_at,
             }
         );
     }

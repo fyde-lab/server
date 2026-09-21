@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use uuid::Uuid;
 
 use crate::services::sessions::Session;
@@ -10,7 +12,7 @@ pub struct User {
     /// An Argon2id hash of the user's password (see OWASP's Password
     /// Storage Cheat Sheet). Never exposed by the API.
     pub(super) password_hash: String,
-    pub(super) created_at: i64,
+    pub(super) created_at: SystemTime,
 }
 
 impl User {
@@ -22,7 +24,7 @@ impl User {
         &self.username
     }
 
-    pub fn created_at(&self) -> i64 {
+    pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
 }
@@ -83,7 +85,7 @@ impl FakeUser {
                 id: Uuid::new_v4(),
                 username: crate::testing::random_username(),
                 password_hash: fake_password_hash(),
-                created_at: crate::testing::random_past_timestamp(),
+                created_at: crate::testing::random_past_time(),
             },
         }
     }
@@ -103,7 +105,7 @@ impl FakeUser {
         self
     }
 
-    pub fn with_created_at(mut self, created_at: i64) -> Self {
+    pub fn with_created_at(mut self, created_at: SystemTime) -> Self {
         self.user.created_at = created_at;
         self
     }
@@ -175,12 +177,13 @@ mod tests {
     #[test]
     fn fake_user_with_methods_override_defaults() {
         let id = Uuid::new_v4();
+        let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let user = FakeUser::new()
             .with_id(id)
             .with_username("pierre")
             .with_password_hash("hash")
-            .with_created_at(1_700_000_000)
+            .with_created_at(created_at)
             .build();
 
         assert_eq!(
@@ -189,7 +192,7 @@ mod tests {
                 id,
                 username: "pierre".to_string(),
                 password_hash: "hash".to_string(),
-                created_at: 1_700_000_000,
+                created_at,
             }
         );
     }

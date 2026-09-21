@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, OnceLock},
-    time::UNIX_EPOCH,
-};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 
@@ -84,12 +81,7 @@ impl UsersService for DefaultUsersService {
             id: self.uuid_provider.generate(),
             username,
             password_hash,
-            created_at: self
-                .clock_provider
-                .now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is before the unix epoch")
-                .as_secs() as i64,
+            created_at: self.clock_provider.now(),
         };
 
         self.storage.insert(&user).await?;
@@ -191,7 +183,7 @@ mod tests {
         clock_provider
             .expect_now()
             .times(1)
-            .return_const(UNIX_EPOCH + std::time::Duration::from_secs(user.created_at() as u64));
+            .return_const(user.created_at());
         storage
             .expect_insert()
             .with(eq(user.clone()))
@@ -288,7 +280,7 @@ mod tests {
         clock_provider
             .expect_now()
             .times(1)
-            .return_const(UNIX_EPOCH + std::time::Duration::from_secs(user.created_at() as u64));
+            .return_const(user.created_at());
 
         storage
             .expect_insert()

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 #[cfg(test)]
@@ -11,6 +12,20 @@ use super::{Result, User, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
+}
+
+/// Converts a [`SystemTime`] to the Unix-seconds representation stored in
+/// the `created_at` column.
+fn to_unix_secs(time: SystemTime) -> Result<i64> {
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(storage_err)?
+        .as_secs() as i64)
+}
+
+/// Converts a `created_at` column value back into a [`SystemTime`].
+fn from_unix_secs(secs: i64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -60,7 +75,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(user.id.to_string())
         .bind(&user.username)
         .bind(&user.password_hash)
-        .bind(user.created_at)
+        .bind(to_unix_secs(user.created_at)?)
         .execute(&self.pool)
         .await
         .map_err(|err| {
@@ -92,7 +107,7 @@ impl UsersStorage for SqliteUsersStorage {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
             password_hash: row.try_get("password_hash").map_err(storage_err)?,
-            created_at: row.try_get("created_at").map_err(storage_err)?,
+            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
     }
 }
@@ -113,7 +128,7 @@ mod tests {
             id: Uuid::new_v4(),
             username: username.to_string(),
             password_hash: "hashed-password".to_string(),
-            created_at: 1_700_000_000,
+            created_at: from_unix_secs(1_700_000_000),
         }
     }
 
