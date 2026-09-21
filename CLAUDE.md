@@ -38,13 +38,17 @@ Each domain (`src/services/documents/`, `src/services/changelog/`, `src/services
 - **`storage_sqlite.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a SQLite implementation. Schema is not created here; it comes from the `migrations/` directory (see below).
 - **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module.
 
-Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`), so services are tested against real SQLite storage in-memory rather than mocks.
+Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`).
 
 This is a simplified hexagonal (ports-and-adapters) architecture, and the boundary is strict: **all business logic — validation, id generation, password hashing, business rules, orchestration — lives in `service.rs` and nowhere else.** `grpc_handler.rs` is a transport adapter: it only translates between proto messages and domain types/errors and wires the service into tonic, no business rules. `storage_sqlite.rs` is a persistence adapter: it only issues SQL and maps rows to/from domain types, no business rules. If you find yourself validating input or making a business decision inside `grpc_handler.rs` or `storage_sqlite.rs`, move it into `service.rs`.
 
 `src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
 
 Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.
+
+### Testing: `service.rs` tests use `mockall`, not real storage
+
+**`service.rs` business logic must be tested only against `mockall`-generated mocks of its dependency traits, never against a real storage/service implementation.** Every domain's `*Storage` trait (`ChangelogStorage`, `UsersStorage`, `SessionsStorage`) is `#[async_trait]` plus `#[cfg_attr(test, mockall::automock)]`, and `service.rs` tests build the service under test from the generated `Mock*Storage` type instead of a real `Sqlite*Storage` — see `sessions/storage_sqlite.rs` + `sessions/service.rs` for the reference pattern (a `Mutex`-backed map/list captured by the mock's `.returning()` closures fakes the real storage's persistence semantics). `SessionsService` itself is also `automock`-able, since `users/service.rs` depends on it as a cross-domain dependency and going through a real `DefaultSessionsService` would transitively hit real `SqliteSessionsStorage`. `storage_sqlite.rs` files are the exception: their own tests exercise the real SQLite adapter, which is correct there — never in `service.rs`.
 
 ### Errors
 

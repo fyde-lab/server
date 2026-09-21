@@ -154,30 +154,73 @@ impl UsersService for DefaultUsersService {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use uuid::Uuid;
+
     use super::*;
-    use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
-    use crate::services::users::storage_sqlite::SqliteUsersStorage;
-    use crate::tools::token::DefaultTokenProvider;
+    use crate::services::sessions::{MockSessionsService, Session};
+    use crate::services::users::storage_sqlite::MockUsersStorage;
     use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn service() -> DefaultUsersService {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+    /// Builds a [`MockUsersStorage`] backed by an in-memory map keyed by
+    /// username, faking the real SQLite storage's insert/fetch semantics
+    /// (including the unique-username constraint) so
+    /// [`DefaultUsersService`]'s business logic (password hashing, id
+    /// generation, ...) can be exercised without touching real storage.
+    fn mock_storage() -> MockUsersStorage {
+        let users: Arc<Mutex<HashMap<String, User>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut storage = MockUsersStorage::new();
+
+        let insert_users = users.clone();
+        storage.expect_insert().returning(move |user| {
+            let mut users = insert_users.lock().unwrap();
+            if users.contains_key(&user.username) {
+                return Err(UsersError::UsernameTaken);
+            }
+            users.insert(user.username.clone(), user.clone());
+            Ok(())
+        });
+
+        let fetch_users = users.clone();
+        storage
+            .expect_fetch_by_username()
+            .returning(move |username| Ok(fetch_users.lock().unwrap().get(username).cloned()));
+
+        storage
+    }
+
+    /// Builds a [`MockSessionsService`] that opens a fresh, distinct
+    /// session for every call, faking a real `SessionsService` so
+    /// [`DefaultUsersService`]'s tests don't depend on the real sessions
+    /// domain (and, transitively, real storage).
+    fn mock_sessions() -> MockSessionsService {
+        let mut sessions = MockSessionsService::new();
+        sessions.expect_create().returning(|new_session| {
+            Ok(Session {
+                id: Uuid::new_v4(),
+                user_id: new_session.user_id,
+                name: new_session.name,
+                token: Uuid::new_v4().to_string(),
+                created_at: 1_700_000_000,
+            })
+        });
+        sessions
+    }
+
+    fn service() -> DefaultUsersService {
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
-        let storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
-
-        let sessions_storage = SqliteSessionsStorage::new(pool, uuid_provider.clone());
-        let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
-            Arc::new(sessions_storage),
-            uuid_provider.clone(),
-            Arc::new(DefaultTokenProvider),
-        ));
-
-        DefaultUsersService::new(Arc::new(storage), uuid_provider, sessions)
+        DefaultUsersService::new(
+            Arc::new(mock_storage()),
+            uuid_provider,
+            Arc::new(mock_sessions()),
+        )
     }
 
     #[tokio::test]
     async fn creates_and_fetches_a_user() {
-        let service = service().await;
+        let service = service();
 
         let created = service
             .create(NewUser {
@@ -197,7 +240,7 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_user_opens_a_session_for_the_given_device() {
-        let service = service().await;
+        let service = service();
 
         let created = service
             .create(NewUser {
@@ -215,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_username_returns_none() {
-        let service = service().await;
+        let service = service();
 
         let fetched = service.fetch_by_username("nobody").await.unwrap();
 
@@ -224,7 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_duplicate_username() {
-        let service = service().await;
+        let service = service();
 
         service
             .create(NewUser {
@@ -249,7 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn logs_in_with_a_correct_password_and_opens_a_session() {
-        let service = service().await;
+        let service = service();
 
         let created = service
             .create(NewUser {
@@ -273,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_an_incorrect_password() {
-        let service = service().await;
+        let service = service();
 
         service
             .create(NewUser {
@@ -294,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_password_for_an_unknown_username() {
-        let service = service().await;
+        let service = service();
 
         let err = service
             .login("nobody", "whatever", "device")

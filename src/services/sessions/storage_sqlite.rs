@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
 use sqlx::{Row, SqlitePool};
 
 use crate::tools::uuid::UuidProvider;
@@ -13,6 +15,7 @@ fn storage_err(err: impl std::fmt::Display) -> SessionsError {
 
 /// Low-level persistence operations for sessions, independent of any
 /// business logic (token/id generation, ...).
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait SessionsStorage: Send + Sync {
     /// Persists a fully-formed session.

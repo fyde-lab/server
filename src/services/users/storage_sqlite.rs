@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
 use sqlx::{Row, SqlitePool};
 
 use crate::tools::uuid::UuidProvider;
@@ -20,6 +22,7 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 
 /// Low-level persistence operations for users, independent of any business
 /// logic (password hashing, id/timestamp generation, ...).
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait UsersStorage: Send + Sync {
     /// Persists a fully-formed user. Fails with

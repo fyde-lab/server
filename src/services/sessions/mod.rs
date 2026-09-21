@@ -5,6 +5,8 @@ pub use service::DefaultSessionsService;
 pub use storage_sqlite::SqliteSessionsStorage;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
 use uuid::Uuid;
 
 /// A device's authenticated connection to a user account, identified by an
@@ -45,6 +47,7 @@ pub type Result<T> = std::result::Result<T, SessionsError>;
 /// proving their identity first. Instead, other domains (e.g. `users` at
 /// login, `changelog` to authenticate a call) depend on this trait
 /// in-process.
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait SessionsService: Send + Sync {
     /// Creates a new session for `session.user_id` on the named device,

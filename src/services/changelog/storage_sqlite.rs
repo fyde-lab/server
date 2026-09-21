@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
 use sqlx::{Row, SqlitePool};
 
 use super::{ChangelogEntry, ChangelogError, Result};
@@ -10,6 +12,7 @@ fn storage_err(err: impl std::fmt::Display) -> ChangelogError {
 /// Low-level persistence operations for the changelog, independent of any
 /// business logic. Entries are opaque blobs; this layer never inspects
 /// `encrypted_content`.
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ChangelogStorage: Send + Sync {
     /// Persists an entry and returns its auto-assigned offset.

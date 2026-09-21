@@ -98,13 +98,47 @@ impl Service for DefaultService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
-    use crate::services::changelog::storage_sqlite::SqliteChangelogStorage;
+    use crate::services::changelog::storage_sqlite::MockChangelogStorage;
+
+    /// Builds a [`MockChangelogStorage`] that fakes the real SQLite
+    /// storage's auto-incrementing offset and offset-filtered listing
+    /// semantics against an in-memory `Vec`, so [`DefaultService`]'s
+    /// business logic (broadcasting, replay-then-live ordering, ...) can be
+    /// exercised without touching real storage.
+    fn mock_storage() -> MockChangelogStorage {
+        let entries: Arc<Mutex<Vec<ChangelogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut storage = MockChangelogStorage::new();
+
+        let insert_entries = entries.clone();
+        storage.expect_insert().returning(move |encrypted_content| {
+            let mut entries = insert_entries.lock().unwrap();
+            let offset = entries.len() as i64 + 1;
+            entries.push(ChangelogEntry {
+                offset,
+                encrypted_content,
+            });
+            Ok(offset)
+        });
+
+        storage.expect_list_since().returning(move |offset, limit| {
+            Ok(entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.offset >= offset)
+                .take(limit as usize)
+                .cloned()
+                .collect())
+        });
+
+        storage
+    }
 
     async fn service() -> DefaultService {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
-        let storage = SqliteChangelogStorage::new(pool);
-        DefaultService::new(Arc::new(storage))
+        DefaultService::new(Arc::new(mock_storage()))
     }
 
     #[tokio::test]
