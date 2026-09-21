@@ -164,20 +164,6 @@ mod tests {
     use crate::tools::password::MockPasswordHasher;
     use crate::tools::uuid::MockUuidProvider;
 
-    /// Sets up `hash`/`verify` so they behave consistently with each other
-    /// without running real Argon2: `hash` tags the password, `verify`
-    /// checks a password/hash pair against that same tag.
-    fn fake_password_hasher() -> MockPasswordHasher {
-        let mut password_hasher = MockPasswordHasher::new();
-        password_hasher
-            .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
-        password_hasher
-            .expect_verify()
-            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
-        password_hasher
-    }
-
     /// Fixed `id`/`token`/`created_at` used by tests that assert the whole
     /// session a mocked `SessionsService::create` hands back.
     const MOCK_SESSION_TOKEN: &str = "mock-session-token";
@@ -208,12 +194,17 @@ mod tests {
                 .build())
         });
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         let created = service
@@ -248,12 +239,17 @@ mod tests {
                 .build())
         });
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         let created = service
@@ -322,12 +318,17 @@ mod tests {
                 .build())
         });
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         service
@@ -376,12 +377,20 @@ mod tests {
                 .build())
         });
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+        password_hasher
+            .expect_verify()
+            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         let created = service
@@ -433,12 +442,20 @@ mod tests {
                 .build())
         });
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+        password_hasher
+            .expect_verify()
+            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::default()),
             Arc::new(sessions),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         service
@@ -463,6 +480,14 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         storage.expect_fetch_by_username().returning(|_| Ok(None));
 
+        let mut password_hasher = MockPasswordHasher::new();
+        password_hasher
+            .expect_hash()
+            .returning(|password| Ok(format!("hashed:{password}")));
+        password_hasher
+            .expect_verify()
+            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+
         // No user found, so login never reaches sessions: no
         // `expect_create()` set up, so the mock panics if it's called,
         // which is how this test proves it isn't.
@@ -471,7 +496,7 @@ mod tests {
             Arc::new(MockUuidProvider::default()),
             Arc::new(MockSessionsService::new()),
             Arc::new(MockClockProvider::default()),
-            Arc::new(fake_password_hasher()),
+            Arc::new(password_hasher),
         );
 
         let err = service
