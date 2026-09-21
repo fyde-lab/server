@@ -1,8 +1,10 @@
 mod grpc_handler;
+mod models;
 mod service;
 mod storage_sqlite;
 
 pub use grpc_handler::server;
+pub use models::ChangelogEntry;
 pub use service::DefaultService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
@@ -10,16 +12,6 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use tokio_stream::Stream;
-
-/// A single logged, opaque write event. The server never reads
-/// `encrypted_content` — only the client that wrote it and clients
-/// consuming the changelog can decrypt it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangelogEntry {
-    /// The entry's auto-incrementing offset in the changelog.
-    pub offset: i64,
-    pub encrypted_content: Vec<u8>,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChangelogError {

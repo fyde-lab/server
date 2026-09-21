@@ -29,22 +29,23 @@ The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`,
 
 ## Architecture
 
-Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `services::documents::grpc_handler::proto`).
+Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `services::changelog::grpc_handler::proto`).
 
-Each domain (`src/services/documents/`, `src/services/changelog/`, `src/services/users/`) is a self-contained module following the same three-layer split.
+Each domain (`src/services/changelog/`, `src/services/sessions/`, `src/services/users/`) is a self-contained module following the same four-layer split.
 
-- **`mod.rs`** — the public domain types (e.g. `Document`, `NewDocument`), the domain error enum, and a `Service` trait (`DocumentsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
+- **`models.rs`** — the domain-specific structs (e.g. `ChangelogEntry`, `Session`/`NewSession`, `User`/`NewUser`/`LoggedInUser`) with no logic beyond field definitions and derives. The domain error enum and `Result` alias stay in `mod.rs`, not `models.rs`.
+- **`mod.rs`** — re-exports the domain types from `models.rs`, plus the domain error enum, `Result` alias, and a `Service` trait (`changelog::Service`, `SessionsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
 - **`service.rs`** — the concrete `Default*Service` implementing the trait: business logic (id generation, password hashing, validation) that is storage-agnostic and depends only on a `Storage` trait object.
 - **`storage_sqlite.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a SQLite implementation. Schema is not created here; it comes from the `migrations/` directory (see below).
-- **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module.
+- **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module. `sessions` has no `grpc_handler.rs`: it's not exposed as its own gRPC service (see the doc comment on `SessionsService`), only depended on in-process by `changelog` and `users`.
 
 Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`).
 
 This is a simplified hexagonal (ports-and-adapters) architecture, and the boundary is strict: **all business logic — validation, id generation, password hashing, business rules, orchestration — lives in `service.rs` and nowhere else.** `grpc_handler.rs` is a transport adapter: it only translates between proto messages and domain types/errors and wires the service into tonic, no business rules. `storage_sqlite.rs` is a persistence adapter: it only issues SQL and maps rows to/from domain types, no business rules. If you find yourself validating input or making a business decision inside `grpc_handler.rs` or `storage_sqlite.rs`, move it into `service.rs`.
 
-`src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by both the documents and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
+`src/db.rs` provides a single shared `SqlitePool`, capped at `max_connections(1)` (SQLite allows only one writer at a time), used by the changelog, sessions, and users storages — see `main.rs` for how the pool and services are assembled and registered with the tonic server. `db::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the in-memory `sqlite::memory:` databases used by tests — before any storage touches it.
 
-Documents and their metadata are stored as encrypted opaque blobs (`content`, `dek`, `metadatas`); the server has no visibility into plaintext content — encryption/decryption happens client-side.
+The server has no documents domain of its own: it only relays opaque, client-encrypted changelog entries (`encrypted_content`) via `changelog`. Document content and metadata are assembled, encrypted, and decrypted entirely client-side, in `../sdk`'s `documents` module.
 
 ### Testing: `service.rs` tests use `mockall`, not real storage
 
@@ -52,6 +53,6 @@ Documents and their metadata are stored as encrypted opaque blobs (`content`, `d
 
 ### Errors
 
-Each domain's `mod.rs` defines its own `thiserror` enum (`DocumentsError`, `ChangelogError`, `UsersError`, plus `UuidError` in `src/tools/uuid/`), each with a `Storage(String)` variant covering persistence failures.
+Each domain's `mod.rs` defines its own `thiserror` enum (`ChangelogError`, `SessionsError`, `UsersError`, plus `UuidError` in `src/tools/uuid/`), each with a `Storage(String)` variant covering persistence failures.
 
-**Every error must be wrapped with a context message before it's returned** — not a bare `err.to_string()`. The `storage_err` helpers in `storage_sqlite.rs` currently do just that (e.g. `documents/storage_sqlite.rs:12`, `changelog/storage_sqlite.rs:12`); that's a known gap, not a pattern to copy. Prefer `DocumentsError::Storage(format!("failed to insert document: {err}"))` over `DocumentsError::Storage(err.to_string())`. See `../sdk/CLAUDE.md`'s Errors section for an `ErrorContext`/`.context()` helper worth mirroring here.
+**Every error must be wrapped with a context message before it's returned** — not a bare `err.to_string()`. The `storage_err` helpers in `storage_sqlite.rs` currently do just that (e.g. `sessions/storage_sqlite.rs:12`, `changelog/storage_sqlite.rs:12`); that's a known gap, not a pattern to copy. Prefer `UsersError::Storage(format!("failed to insert user: {err}"))` over `UsersError::Storage(err.to_string())`. See `../sdk/CLAUDE.md`'s Errors section for an `ErrorContext`/`.context()` helper worth mirroring here.
