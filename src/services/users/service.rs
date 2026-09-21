@@ -169,6 +169,11 @@ mod tests {
     const MOCK_SESSION_TOKEN: &str = "mock-session-token";
     const MOCK_SESSION_CREATED_AT: i64 = 1_700_000_000;
 
+    /// Fixed hash returned by mocked `PasswordHasher::hash` calls, checked
+    /// back against the `hash` argument mocked `PasswordHasher::verify`
+    /// calls are expected to receive.
+    const FAKE_HASH: &str = "hashed-password";
+
     #[tokio::test]
     async fn creates_and_fetches_a_user() {
         // Captures what `insert` is called with so `fetch_by_username` can
@@ -178,26 +183,34 @@ mod tests {
 
         let mut storage = MockUsersStorage::new();
         let insert_capture = inserted.clone();
-        storage.expect_insert().returning(move |user| {
-            *insert_capture.lock().unwrap() = Some(user.clone());
-            Ok(())
-        });
+        storage
+            .expect_insert()
+            .withf(|user| user.username == "alice")
+            .returning(move |user| {
+                *insert_capture.lock().unwrap() = Some(user.clone());
+                Ok(())
+            });
         storage
             .expect_fetch_by_username()
+            .withf(|username| username == "alice")
             .returning(move |_| Ok(inserted.lock().unwrap().clone()));
 
         let mut sessions = MockSessionsService::new();
-        sessions.expect_create().returning(|new_session| {
-            Ok(FakeSession::new()
-                .with_user_id(new_session.user_id)
-                .with_name(new_session.name)
-                .build())
-        });
+        sessions
+            .expect_create()
+            .withf(|new_session| new_session.name == "Pierre's iPhone")
+            .returning(|new_session| {
+                Ok(FakeSession::new()
+                    .with_user_id(new_session.user_id)
+                    .with_name(new_session.name)
+                    .build())
+            });
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == "correct horse battery staple")
+            .returning(|_| Ok(FAKE_HASH.to_string()));
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
@@ -216,7 +229,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_ne!(created.user.password_hash, "correct horse battery staple");
+        assert_eq!(created.user.password_hash, FAKE_HASH);
 
         let fetched = service.fetch_by_username("alice").await.unwrap();
 
@@ -226,23 +239,30 @@ mod tests {
     #[tokio::test]
     async fn creating_a_user_opens_a_session_for_the_given_device() {
         let mut storage = MockUsersStorage::new();
-        storage.expect_insert().returning(|_| Ok(()));
+        storage
+            .expect_insert()
+            .withf(|user| user.username == "alice")
+            .returning(|_| Ok(()));
 
         let mut sessions = MockSessionsService::new();
-        sessions.expect_create().returning(|new_session| {
-            Ok(FakeSession::new()
-                .with_id(Uuid::nil())
-                .with_user_id(new_session.user_id)
-                .with_name(new_session.name)
-                .with_token(MOCK_SESSION_TOKEN)
-                .with_created_at(MOCK_SESSION_CREATED_AT)
-                .build())
-        });
+        sessions
+            .expect_create()
+            .withf(|new_session| new_session.name == "Pierre's iPhone")
+            .returning(|new_session| {
+                Ok(FakeSession::new()
+                    .with_id(Uuid::nil())
+                    .with_user_id(new_session.user_id)
+                    .with_name(new_session.name)
+                    .with_token(MOCK_SESSION_TOKEN)
+                    .with_created_at(MOCK_SESSION_CREATED_AT)
+                    .build())
+            });
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == "correct horse battery staple")
+            .returning(|_| Ok(FAKE_HASH.to_string()));
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
@@ -276,7 +296,10 @@ mod tests {
     #[tokio::test]
     async fn fetching_an_unknown_username_returns_none() {
         let mut storage = MockUsersStorage::new();
-        storage.expect_fetch_by_username().returning(|_| Ok(None));
+        storage
+            .expect_fetch_by_username()
+            .withf(|username| username == "nobody")
+            .returning(|_| Ok(None));
 
         // `fetch_by_username` never touches sessions or the password
         // hasher: no expectations set up on either mock, so they panic if
@@ -301,27 +324,34 @@ mod tests {
         let existing_username: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let mut storage = MockUsersStorage::new();
-        storage.expect_insert().returning(move |user| {
-            let mut existing = existing_username.lock().unwrap();
-            if existing.as_deref() == Some(user.username.as_str()) {
-                return Err(UsersError::UsernameTaken);
-            }
-            *existing = Some(user.username.clone());
-            Ok(())
-        });
+        storage
+            .expect_insert()
+            .withf(|user| user.username == "alice")
+            .returning(move |user| {
+                let mut existing = existing_username.lock().unwrap();
+                if existing.as_deref() == Some(user.username.as_str()) {
+                    return Err(UsersError::UsernameTaken);
+                }
+                *existing = Some(user.username.clone());
+                Ok(())
+            });
 
         let mut sessions = MockSessionsService::new();
-        sessions.expect_create().returning(|new_session| {
-            Ok(FakeSession::new()
-                .with_user_id(new_session.user_id)
-                .with_name(new_session.name)
-                .build())
-        });
+        sessions
+            .expect_create()
+            .withf(|new_session| new_session.name == "device")
+            .returning(|new_session| {
+                Ok(FakeSession::new()
+                    .with_user_id(new_session.user_id)
+                    .with_name(new_session.name)
+                    .build())
+            });
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == "first-password" || password == "second-password")
+            .returning(|_| Ok(FAKE_HASH.to_string()));
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
@@ -358,32 +388,43 @@ mod tests {
 
         let mut storage = MockUsersStorage::new();
         let insert_capture = inserted.clone();
-        storage.expect_insert().returning(move |user| {
-            *insert_capture.lock().unwrap() = Some(user.clone());
-            Ok(())
-        });
+        storage
+            .expect_insert()
+            .withf(|user| user.username == "alice")
+            .returning(move |user| {
+                *insert_capture.lock().unwrap() = Some(user.clone());
+                Ok(())
+            });
         storage
             .expect_fetch_by_username()
+            .withf(|username| username == "alice")
             .returning(move |_| Ok(inserted.lock().unwrap().clone()));
 
         let mut sessions = MockSessionsService::new();
-        sessions.expect_create().returning(|new_session| {
-            Ok(FakeSession::new()
-                .with_id(Uuid::nil())
-                .with_user_id(new_session.user_id)
-                .with_name(new_session.name)
-                .with_token(MOCK_SESSION_TOKEN)
-                .with_created_at(MOCK_SESSION_CREATED_AT)
-                .build())
-        });
+        sessions
+            .expect_create()
+            .withf(|new_session| {
+                new_session.name == "device" || new_session.name == "Pierre's iPhone"
+            })
+            .returning(|new_session| {
+                Ok(FakeSession::new()
+                    .with_id(Uuid::nil())
+                    .with_user_id(new_session.user_id)
+                    .with_name(new_session.name)
+                    .with_token(MOCK_SESSION_TOKEN)
+                    .with_created_at(MOCK_SESSION_CREATED_AT)
+                    .build())
+            });
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == "correct horse battery staple")
+            .returning(|_| Ok(FAKE_HASH.to_string()));
         password_hasher
             .expect_verify()
-            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+            .withf(|password, hash| password == "correct horse battery staple" && hash == FAKE_HASH)
+            .returning(|_, _| Ok(true));
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
@@ -426,29 +467,38 @@ mod tests {
 
         let mut storage = MockUsersStorage::new();
         let insert_capture = inserted.clone();
-        storage.expect_insert().returning(move |user| {
-            *insert_capture.lock().unwrap() = Some(user.clone());
-            Ok(())
-        });
+        storage
+            .expect_insert()
+            .withf(|user| user.username == "alice")
+            .returning(move |user| {
+                *insert_capture.lock().unwrap() = Some(user.clone());
+                Ok(())
+            });
         storage
             .expect_fetch_by_username()
+            .withf(|username| username == "alice")
             .returning(move |_| Ok(inserted.lock().unwrap().clone()));
 
         let mut sessions = MockSessionsService::new();
-        sessions.expect_create().returning(|new_session| {
-            Ok(FakeSession::new()
-                .with_user_id(new_session.user_id)
-                .with_name(new_session.name)
-                .build())
-        });
+        sessions
+            .expect_create()
+            .withf(|new_session| new_session.name == "device")
+            .returning(|new_session| {
+                Ok(FakeSession::new()
+                    .with_user_id(new_session.user_id)
+                    .with_name(new_session.name)
+                    .build())
+            });
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == "correct horse battery staple")
+            .returning(|_| Ok(FAKE_HASH.to_string()));
         password_hasher
             .expect_verify()
-            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+            .withf(|password, hash| password == "wrong password" && hash == FAKE_HASH)
+            .returning(|_, _| Ok(false));
 
         let service = DefaultUsersService::new(
             Arc::new(storage),
@@ -478,15 +528,23 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_password_for_an_unknown_username() {
         let mut storage = MockUsersStorage::new();
-        storage.expect_fetch_by_username().returning(|_| Ok(None));
+        storage
+            .expect_fetch_by_username()
+            .withf(|username| username == "nobody")
+            .returning(|_| Ok(None));
 
         let mut password_hasher = MockPasswordHasher::new();
         password_hasher
             .expect_hash()
-            .returning(|password| Ok(format!("hashed:{password}")));
+            .withf(|password| password == DUMMY_LOGIN_PASSWORD)
+            .returning(|_| Ok(FAKE_HASH.to_string()));
+        // Its return value doesn't matter: `login` rejects an unknown
+        // username unconditionally, without even looking at it (see
+        // `_ => return Err(...)` above). Returning `true` here proves that.
         password_hasher
             .expect_verify()
-            .returning(|password, hash| Ok(hash == format!("hashed:{password}")));
+            .withf(|password, hash| password == "whatever" && hash == FAKE_HASH)
+            .returning(|_, _| Ok(true));
 
         // No user found, so login never reaches sessions: no
         // `expect_create()` set up, so the mock panics if it's called,
