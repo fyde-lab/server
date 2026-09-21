@@ -32,3 +32,157 @@ pub struct LoggedInUser {
     pub user: User,
     pub session: Session,
 }
+
+/// A plausible-looking (but fake) Argon2id hash string, in the same
+/// `$argon2id$v=19$...` shape [`argon2`] produces.
+#[cfg(test)]
+fn fake_password_hash() -> String {
+    format!(
+        "$argon2id$v=19$m=19456,t=2,p=1${}${}",
+        crate::testing::random_hex(16),
+        crate::testing::random_hex(32)
+    )
+}
+
+/// Builds a [`User`] filled with random-but-plausible data, overridable
+/// field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeUser {
+    user: User,
+}
+
+#[cfg(test)]
+impl FakeUser {
+    pub(crate) fn new() -> Self {
+        Self {
+            user: User {
+                id: Uuid::new_v4(),
+                username: crate::testing::random_username(),
+                password_hash: fake_password_hash(),
+                created_at: crate::testing::random_past_timestamp(),
+            },
+        }
+    }
+
+    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+        self.user.id = id;
+        self
+    }
+
+    pub(crate) fn with_username(mut self, username: impl Into<String>) -> Self {
+        self.user.username = username.into();
+        self
+    }
+
+    pub(crate) fn with_password_hash(mut self, password_hash: impl Into<String>) -> Self {
+        self.user.password_hash = password_hash.into();
+        self
+    }
+
+    pub(crate) fn with_created_at(mut self, created_at: i64) -> Self {
+        self.user.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn build(self) -> User {
+        self.user
+    }
+}
+
+/// Builds a [`LoggedInUser`] filled with random-but-plausible data, keeping
+/// `session.user_id` in sync with `user.id` by default so the pair stays
+/// coherent, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeLoggedInUser {
+    logged_in_user: LoggedInUser,
+}
+
+#[cfg(test)]
+impl FakeLoggedInUser {
+    pub(crate) fn new() -> Self {
+        let user = FakeUser::new().build();
+        let session = crate::services::sessions::FakeSession::new()
+            .with_user_id(user.id)
+            .build();
+
+        Self {
+            logged_in_user: LoggedInUser { user, session },
+        }
+    }
+
+    /// Replaces the user, and re-syncs `session.user_id` to the new user's
+    /// id so the pair stays coherent.
+    pub(crate) fn with_user(mut self, user: User) -> Self {
+        self.logged_in_user.session.user_id = user.id;
+        self.logged_in_user.user = user;
+        self
+    }
+
+    pub(crate) fn with_session(mut self, session: Session) -> Self {
+        self.logged_in_user.session = session;
+        self
+    }
+
+    pub(crate) fn build(self) -> LoggedInUser {
+        self.logged_in_user
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::sessions::FakeSession;
+
+    #[test]
+    fn fake_user_builds_with_plausible_defaults() {
+        let user = FakeUser::new().build();
+
+        assert!(!user.username.is_empty());
+        assert!(user.password_hash.starts_with("$argon2id$"));
+    }
+
+    #[test]
+    fn fake_user_with_methods_override_defaults() {
+        let id = Uuid::new_v4();
+
+        let user = FakeUser::new()
+            .with_id(id)
+            .with_username("pierre")
+            .with_password_hash("hash")
+            .with_created_at(1_700_000_000)
+            .build();
+
+        assert_eq!(user.id, id);
+        assert_eq!(user.username, "pierre");
+        assert_eq!(user.password_hash, "hash");
+        assert_eq!(user.created_at, 1_700_000_000);
+    }
+
+    #[test]
+    fn fake_logged_in_user_keeps_the_session_user_id_in_sync_by_default() {
+        let logged_in_user = FakeLoggedInUser::new().build();
+
+        assert_eq!(logged_in_user.session.user_id, logged_in_user.user.id);
+    }
+
+    #[test]
+    fn with_user_resyncs_the_session_user_id() {
+        let user = FakeUser::new().build();
+
+        let logged_in_user = FakeLoggedInUser::new().with_user(user.clone()).build();
+
+        assert_eq!(logged_in_user.user, user);
+        assert_eq!(logged_in_user.session.user_id, user.id);
+    }
+
+    #[test]
+    fn with_session_overrides_the_default_session() {
+        let session = FakeSession::new().build();
+
+        let logged_in_user = FakeLoggedInUser::new()
+            .with_session(session.clone())
+            .build();
+
+        assert_eq!(logged_in_user.session, session);
+    }
+}

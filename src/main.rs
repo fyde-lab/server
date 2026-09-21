@@ -1,5 +1,7 @@
 mod db;
 mod services;
+#[cfg(test)]
+mod testing;
 mod tools;
 
 use std::sync::Arc;

@@ -2,6 +2,8 @@ mod models;
 mod service;
 mod storage_sqlite;
 
+#[cfg(test)]
+pub(crate) use models::FakeSession;
 pub use models::{NewSession, Session};
 pub use service::DefaultSessionsService;
 pub use storage_sqlite::SqliteSessionsStorage;

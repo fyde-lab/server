@@ -19,3 +19,87 @@ pub struct NewSession {
     pub user_id: Uuid,
     pub name: String,
 }
+
+/// Builds a [`Session`] filled with random-but-plausible data, overridable
+/// field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeSession {
+    session: Session,
+}
+
+#[cfg(test)]
+impl FakeSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            session: Session {
+                id: Uuid::new_v4(),
+                user_id: Uuid::new_v4(),
+                name: crate::testing::random_device_name(),
+                token: crate::testing::random_hex(32),
+                created_at: crate::testing::random_past_timestamp(),
+            },
+        }
+    }
+
+    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+        self.session.id = id;
+        self
+    }
+
+    pub(crate) fn with_user_id(mut self, user_id: Uuid) -> Self {
+        self.session.user_id = user_id;
+        self
+    }
+
+    pub(crate) fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.session.name = name.into();
+        self
+    }
+
+    pub(crate) fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.session.token = token.into();
+        self
+    }
+
+    pub(crate) fn with_created_at(mut self, created_at: i64) -> Self {
+        self.session.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn build(self) -> Session {
+        self.session
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_session_builds_with_plausible_defaults() {
+        let session = FakeSession::new().build();
+
+        assert_eq!(session.token.len(), 64);
+        assert!(!session.name.is_empty());
+    }
+
+    #[test]
+    fn with_methods_override_defaults() {
+        let id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+
+        let session = FakeSession::new()
+            .with_id(id)
+            .with_user_id(user_id)
+            .with_name("Pierre's iPhone")
+            .with_token("deadbeef")
+            .with_created_at(1_700_000_000)
+            .build();
+
+        assert_eq!(session.id, id);
+        assert_eq!(session.user_id, user_id);
+        assert_eq!(session.name, "Pierre's iPhone");
+        assert_eq!(session.token, "deadbeef");
+        assert_eq!(session.created_at, 1_700_000_000);
+    }
+}
