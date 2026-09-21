@@ -4,6 +4,7 @@ use tonic::{Request, Response, Status};
 
 use super::{LoggedInUser, NewUser, User, UsersError, UsersService};
 use crate::services::sessions::{SessionsError, SessionsService};
+use crate::tools::auth;
 
 pub mod proto {
     tonic::include_proto!("users");
@@ -17,6 +18,14 @@ use proto::{
 /// Builds the gRPC server for the users API. `service` is the sole
 /// business-logic dependency; `sessions` opens a session at login and
 /// closes it at logout.
+///
+/// `create_user` and `login` are exempt from the `tools::auth::AuthLayer`
+/// middleware wired into the transport server in `main.rs` (see that
+/// module's `authenticate` for the exception itself): they're how a caller
+/// establishes a session in the first place, so requiring one would be
+/// circular. `logout` still reads the bearer token via
+/// [`auth::bearer_token`], but only to know which session to revoke — by
+/// the time it runs, the middleware has already authenticated the call.
 pub fn server(
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
@@ -27,19 +36,6 @@ pub fn server(
 struct UsersGrpcService {
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
-}
-
-/// Extracts the bearer token carried by `request`'s `authorization`
-/// metadata, failing with `UNAUTHENTICATED` if it's missing or malformed.
-fn bearer_token<T>(request: &Request<T>) -> Result<&str, Status> {
-    request
-        .metadata()
-        .get("authorization")
-        .ok_or_else(|| Status::unauthenticated("missing authorization token"))?
-        .to_str()
-        .map_err(|_| Status::unauthenticated("malformed authorization token"))?
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
 }
 
 #[tonic::async_trait]
@@ -107,7 +103,7 @@ impl Users for UsersGrpcService {
         &self,
         request: Request<LogoutRequest>,
     ) -> Result<Response<LogoutResponse>, Status> {
-        let token = bearer_token(&request)?;
+        let token = auth::bearer_token(&request)?;
 
         match self.sessions.revoke(token).await {
             Ok(()) => Ok(Response::new(LogoutResponse {})),

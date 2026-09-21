@@ -523,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "http",
  "mockall",
  "prost",
  "rand_core 0.6.4",
@@ -533,6 +534,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",

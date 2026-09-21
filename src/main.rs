@@ -13,6 +13,7 @@ use services::changelog::{
 };
 use services::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
 use services::users::{self, DefaultUsersService, SqliteUsersStorage};
+use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::password::{DefaultPasswordHasher, PasswordHasher};
 use tools::token::{DefaultTokenProvider, TokenProvider};
@@ -60,8 +61,9 @@ async fn main() {
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
     let grpc_server = tonic::transport::Server::builder()
-        .add_service(users::server(users_service, sessions_service.clone()))
-        .add_service(changelog::server(changelog_service, sessions_service))
+        .layer(AuthLayer::new(sessions_service.clone()))
+        .add_service(users::server(users_service, sessions_service))
+        .add_service(changelog::server(changelog_service))
         .serve(grpc_addr);
 
     tracing::info!("gRPC listening on {grpc_addr}");
