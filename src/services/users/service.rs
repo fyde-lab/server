@@ -3,14 +3,11 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use argon2::{
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
-};
 use async_trait::async_trait;
 
 use crate::services::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
+use crate::tools::password::PasswordHasher;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
@@ -21,36 +18,13 @@ fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
 }
 
-// OWASP-recommended Argon2id parameters (`Argon2::default()`: 19 MiB
-// memory, 2 iterations, 1 degree of parallelism) with a fresh random salt
-// per password.
-fn hash_password(password: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(storage_err)
-}
-
-fn verify_password_hash(password: &str, hash: &str) -> Result<bool> {
-    let parsed_hash = PasswordHash::new(hash).map_err(storage_err)?;
-    Ok(Argon2::default()
-        .verify_password(password.as_bytes(), &parsed_hash)
-        .is_ok())
-}
-
-// A hash of a fixed, unguessable-by-configuration password, computed once
-// and reused as the verification target for unknown usernames. This keeps
-// the Argon2 work (and thus the response time) for a login attempt the same
-// whether or not the username exists, closing a timing side channel that
-// would otherwise let an attacker enumerate registered usernames.
-fn dummy_password_hash() -> &'static str {
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| {
-        hash_password("fyde-login-timing-mitigation-dummy-password")
-            .expect("hashing the static dummy password cannot fail")
-    })
-}
+// A fixed, unguessable-by-configuration password whose hash is computed
+// once per service instance and reused as the verification target for
+// unknown usernames. This keeps the hashing work (and thus the response
+// time) for a login attempt the same whether or not the username exists,
+// closing a timing side channel that would otherwise let an attacker
+// enumerate registered usernames.
+const DUMMY_LOGIN_PASSWORD: &str = "fyde-login-timing-mitigation-dummy-password";
 
 /// The default [`UsersService`] implementation: hashes and verifies
 /// passwords and generates user ids, delegating persistence to an injected
@@ -60,6 +34,8 @@ pub struct DefaultUsersService {
     uuid_provider: Arc<dyn UuidProvider>,
     sessions: Arc<dyn SessionsService>,
     clock_provider: Arc<dyn ClockProvider>,
+    password_hasher: Arc<dyn PasswordHasher>,
+    dummy_password_hash: OnceLock<String>,
 }
 
 impl DefaultUsersService {
@@ -68,13 +44,26 @@ impl DefaultUsersService {
         uuid_provider: Arc<dyn UuidProvider>,
         sessions: Arc<dyn SessionsService>,
         clock_provider: Arc<dyn ClockProvider>,
+        password_hasher: Arc<dyn PasswordHasher>,
     ) -> Self {
         Self {
             storage,
             uuid_provider,
             sessions,
             clock_provider,
+            password_hasher,
+            dummy_password_hash: OnceLock::new(),
         }
+    }
+
+    fn dummy_password_hash(&self) -> String {
+        self.dummy_password_hash
+            .get_or_init(|| {
+                self.password_hasher
+                    .hash(DUMMY_LOGIN_PASSWORD)
+                    .expect("hashing the static dummy password cannot fail")
+            })
+            .clone()
     }
 }
 
@@ -87,11 +76,13 @@ impl UsersService for DefaultUsersService {
             device_name,
         } = user;
 
-        // Argon2id hashing is CPU-intensive by design; run it on a blocking
+        // Password hashing is CPU-intensive by design; run it on a blocking
         // thread so it doesn't stall the async runtime.
-        let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        let password_hasher = self.password_hasher.clone();
+        let password_hash = tokio::task::spawn_blocking(move || password_hasher.hash(&password))
             .await
-            .map_err(storage_err)??;
+            .map_err(storage_err)?
+            .map_err(|err| UsersError::Storage(format!("failed to hash password: {err}")))?;
 
         let user = User {
             id: self.uuid_provider.generate(),
@@ -135,10 +126,12 @@ impl UsersService for DefaultUsersService {
         let hash = user
             .as_ref()
             .map(|user| user.password_hash.clone())
-            .unwrap_or_else(|| dummy_password_hash().to_string());
-        let valid = tokio::task::spawn_blocking(move || verify_password_hash(&password, &hash))
+            .unwrap_or_else(|| self.dummy_password_hash());
+        let password_hasher = self.password_hasher.clone();
+        let valid = tokio::task::spawn_blocking(move || password_hasher.verify(&password, &hash))
             .await
-            .map_err(storage_err)??;
+            .map_err(storage_err)?
+            .map_err(|err| UsersError::Storage(format!("failed to verify password: {err}")))?;
 
         let user = match user {
             Some(user) if valid => user,
@@ -168,6 +161,7 @@ mod tests {
     use crate::services::sessions::{FakeSession, MockSessionsService};
     use crate::services::users::storage_sqlite::MockUsersStorage;
     use crate::tools::clock::DefaultClockProvider;
+    use crate::tools::password::DefaultPasswordHasher;
     use crate::tools::uuid::DefaultUuidProvider;
 
     /// Fixed `id`/`token`/`created_at` used by tests that assert the whole
@@ -205,6 +199,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(sessions),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         let created = service
@@ -244,6 +239,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(sessions),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         let created = service
@@ -280,6 +276,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(MockSessionsService::new()),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         let fetched = service.fetch_by_username("nobody").await.unwrap();
@@ -316,6 +313,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(sessions),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         service
@@ -369,6 +367,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(sessions),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         let created = service
@@ -425,6 +424,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(sessions),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         service
@@ -457,6 +457,7 @@ mod tests {
             Arc::new(DefaultUuidProvider),
             Arc::new(MockSessionsService::new()),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         );
 
         let err = service

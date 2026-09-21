@@ -140,6 +140,7 @@ mod tests {
     use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
     use crate::services::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
+    use crate::tools::password::DefaultPasswordHasher;
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -161,6 +162,7 @@ mod tests {
             uuid_provider,
             sessions.clone(),
             Arc::new(DefaultClockProvider),
+            Arc::new(DefaultPasswordHasher),
         ));
 
         UsersGrpcService { service, sessions }
