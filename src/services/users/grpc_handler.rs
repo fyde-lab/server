@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use super::{LoggedInUser, NewUser, User, UsersError, UsersService};
+use super::{LoggedInUser, NewUser, UsersError, UsersService};
 use crate::services::sessions::{SessionsError, SessionsService};
 use crate::tools::auth;
 
@@ -56,8 +56,7 @@ impl Users for UsersGrpcService {
         };
 
         match self.service.create(new_user).await {
-            Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
-                user: Some(user.into()),
+            Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
                 session_token: session.token().to_string(),
             })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
@@ -82,8 +81,7 @@ impl Users for UsersGrpcService {
             .login(&request.username, &request.password, &request.device_name)
             .await
         {
-            Ok(LoggedInUser { user, session }) => Ok(Response::new(LoginResponse {
-                user: Some(user.into()),
+            Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
                 session_token: session.token().to_string(),
             })),
             Err(UsersError::InvalidCredentials) => {
@@ -114,16 +112,6 @@ impl Users for UsersGrpcService {
                 tracing::error!("failed to close session: {err}");
                 Err(Status::internal("failed to close session"))
             }
-        }
-    }
-}
-
-impl From<User> for proto::User {
-    fn from(user: User) -> Self {
-        Self {
-            id: user.id().to_string(),
-            username: user.username().to_string(),
-            created_at: user.created_at(),
         }
     }
 }
@@ -165,7 +153,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_user_returns_the_created_user_and_a_session_token() {
+    async fn create_user_returns_a_session_token() {
         let grpc = grpc_service().await;
 
         let response = grpc
@@ -178,9 +166,6 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        let user = response.user.unwrap();
-        assert_eq!(user.username, "alice");
-        assert!(uuid::Uuid::parse_str(&user.id).is_ok());
         assert!(!response.session_token.is_empty());
     }
 
@@ -227,7 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_returns_the_user_and_a_session_token_on_correct_credentials() {
+    async fn login_returns_a_session_token_on_correct_credentials() {
         let grpc = grpc_service().await;
         grpc.create_user(Request::new(UserCredentials {
             username: "alice".to_string(),
@@ -247,7 +232,6 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert_eq!(response.user.unwrap().username, "alice");
         assert!(!response.session_token.is_empty());
     }
 
@@ -359,21 +343,5 @@ mod tests {
         let err = grpc.logout(request).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[test]
-    fn user_conversion_preserves_id_username_and_created_at() {
-        let user = User {
-            id: uuid::Uuid::new_v4(),
-            username: "alice".to_string(),
-            password_hash: "should-not-be-exposed".to_string(),
-            created_at: 1_700_000_000,
-        };
-
-        let proto: proto::User = user.clone().into();
-
-        assert_eq!(proto.id, user.id.to_string());
-        assert_eq!(proto.username, user.username);
-        assert_eq!(proto.created_at, user.created_at);
     }
 }
