@@ -127,13 +127,18 @@ mod tests {
     async fn creates_a_session_linked_to_a_user_with_a_generated_token() {
         let session_id = Uuid::new_v4();
         let token = "generated-token".to_string();
-        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(MockUuidProvider::new(session_id));
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(session_id);
+        let mut token_provider = MockTokenProvider::new();
+        token_provider.expect_generate().return_const(token.clone());
         let now = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider.expect_now().return_const(now);
         let service = DefaultSessionsService::new(
             Arc::new(mock_storage()),
-            uuid_provider,
-            Arc::new(MockTokenProvider::new(token.clone())),
-            Arc::new(MockClockProvider::new(now)),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
         );
         let user_id = Uuid::new_v4();
 

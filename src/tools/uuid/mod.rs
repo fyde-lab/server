@@ -1,9 +1,7 @@
-#[cfg(test)]
-mod mock;
 mod service;
 
 #[cfg(test)]
-pub(crate) use mock::MockUuidProvider;
+use mockall::automock;
 pub use service::DefaultUuidProvider;
 
 use uuid::Uuid;
@@ -18,6 +16,7 @@ pub type Result<T> = std::result::Result<T, UuidError>;
 
 /// Generates and parses UUIDs, abstracted so callers can substitute a
 /// deterministic test double instead of depending on `uuid::Uuid` directly.
+#[cfg_attr(test, automock)]
 pub trait UuidProvider: Send + Sync {
     /// Generates a new, random UUID.
     fn generate(&self) -> Uuid;

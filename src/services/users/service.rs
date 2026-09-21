@@ -159,10 +159,12 @@ mod tests {
 
     use super::*;
     use crate::services::sessions::{FakeSession, MockSessionsService};
+    use crate::services::users::FakeUser;
     use crate::services::users::storage_sqlite::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::password::MockPasswordHasher;
     use crate::tools::uuid::MockUuidProvider;
+    use mockall::predicate::*;
 
     /// Fixed `id`/`token`/`created_at` used by tests that assert the whole
     /// session a mocked `SessionsService::create` hands back.
@@ -175,65 +177,70 @@ mod tests {
     const FAKE_HASH: &str = "hashed-password";
 
     #[tokio::test]
-    async fn creates_and_fetches_a_user() {
-        // Captures what `insert` is called with so `fetch_by_username` can
-        // hand it back, faking real storage's persistence without a
-        // generic backing store.
-        let inserted: Arc<Mutex<Option<User>>> = Arc::new(Mutex::new(None));
-
+    async fn creates_a_user_successfully() {
+        // Init
         let mut storage = MockUsersStorage::new();
-        let insert_capture = inserted.clone();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut clock_provider = MockClockProvider::new();
+        let mut password_hasher = MockPasswordHasher::new();
+
+        // Variables
+        let user_clear_password = "correct horse battery staple".to_string();
+        let user = FakeUser::new().build();
+        let session = FakeSession::new().with_user_id(user.id()).build();
+
+        // Mocks
         storage
             .expect_insert()
-            .withf(|user| user.username == "alice")
-            .returning(move |user| {
-                *insert_capture.lock().unwrap() = Some(user.clone());
-                Ok(())
-            });
+            .with(eq(user.clone()))
+            .return_once(|_| Ok(()));
+
+        let username = user.username.clone();
+        let fetched_user = user.clone();
         storage
             .expect_fetch_by_username()
-            .withf(|username| username == "alice")
-            .returning(move |_| Ok(inserted.lock().unwrap().clone()));
+            .with(eq(username))
+            .return_once(move |_| Ok(Some(fetched_user)));
 
-        let mut sessions = MockSessionsService::new();
+        let created_session = session.clone();
         sessions
             .expect_create()
-            .withf(|new_session| new_session.name == "Pierre's iPhone")
-            .returning(|new_session| {
-                Ok(FakeSession::new()
-                    .with_user_id(new_session.user_id)
-                    .with_name(new_session.name)
-                    .build())
-            });
+            .with(eq(NewSession {
+                user_id: user.id(),
+                name: session.name().to_string(),
+            }))
+            .return_once(move |_| Ok(created_session));
 
-        let mut password_hasher = MockPasswordHasher::new();
+        let password_hash = user.password_hash.clone();
         password_hasher
             .expect_hash()
-            .withf(|password| password == "correct horse battery staple")
-            .returning(|_| Ok(FAKE_HASH.to_string()));
+            .with(eq(user_clear_password.clone()))
+            .return_once(move |_| Ok(password_hash.clone()));
 
-        let service = DefaultUsersService::new(
+        uuid_provider.expect_generate().return_const(user.id());
+        clock_provider
+            .expect_now()
+            .return_const(UNIX_EPOCH + std::time::Duration::from_secs(user.created_at() as u64));
+
+
+        // Run
+        let created = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(sessions),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
-        );
-
-        let created = service
-            .create(NewUser {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "Pierre's iPhone".to_string(),
+        ) .create(NewUser {
+                username: user.username().to_string(),
+                password: user_clear_password,
+                device_name: session.name().to_string(),
             })
             .await
             .unwrap();
 
-        assert_eq!(created.user.password_hash, FAKE_HASH);
-
-        let fetched = service.fetch_by_username("alice").await.unwrap();
-
-        assert_eq!(fetched, Some(created.user));
+        // Asserts
+        assert_eq!(created.user, user);
     }
 
     #[tokio::test]
@@ -264,11 +271,18 @@ mod tests {
             .withf(|password| password == "correct horse battery staple")
             .returning(|_| Ok(FAKE_HASH.to_string()));
 
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(sessions),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
         );
 
@@ -304,11 +318,18 @@ mod tests {
         // `fetch_by_username` never touches sessions or the password
         // hasher: no expectations set up on either mock, so they panic if
         // called, which is how this test proves they aren't.
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(MockSessionsService::new()),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(MockPasswordHasher::new()),
         );
 
@@ -353,11 +374,18 @@ mod tests {
             .withf(|password| password == "first-password" || password == "second-password")
             .returning(|_| Ok(FAKE_HASH.to_string()));
 
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(sessions),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
         );
 
@@ -426,11 +454,18 @@ mod tests {
             .withf(|password, hash| password == "correct horse battery staple" && hash == FAKE_HASH)
             .returning(|_, _| Ok(true));
 
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(sessions),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
         );
 
@@ -500,11 +535,18 @@ mod tests {
             .withf(|password, hash| password == "wrong password" && hash == FAKE_HASH)
             .returning(|_, _| Ok(false));
 
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(sessions),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
         );
 
@@ -549,11 +591,18 @@ mod tests {
         // No user found, so login never reaches sessions: no
         // `expect_create()` set up, so the mock panics if it's called,
         // which is how this test proves it isn't.
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::new_v4());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(std::time::SystemTime::now());
+
         let service = DefaultUsersService::new(
             Arc::new(storage),
-            Arc::new(MockUuidProvider::default()),
+            Arc::new(uuid_provider),
             Arc::new(MockSessionsService::new()),
-            Arc::new(MockClockProvider::default()),
+            Arc::new(clock_provider),
             Arc::new(password_hasher),
         );
 

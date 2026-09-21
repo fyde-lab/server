@@ -71,13 +71,13 @@ fn fake_password_hash() -> String {
 /// Builds a [`User`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
-pub(crate) struct FakeUser {
+pub struct FakeUser {
     user: User,
 }
 
 #[cfg(test)]
 impl FakeUser {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             user: User {
                 id: Uuid::new_v4(),
@@ -88,27 +88,27 @@ impl FakeUser {
         }
     }
 
-    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+    pub fn with_id(mut self, id: Uuid) -> Self {
         self.user.id = id;
         self
     }
 
-    pub(crate) fn with_username(mut self, username: impl Into<String>) -> Self {
+    pub fn with_username(mut self, username: impl Into<String>) -> Self {
         self.user.username = username.into();
         self
     }
 
-    pub(crate) fn with_password_hash(mut self, password_hash: impl Into<String>) -> Self {
+    pub fn with_password_hash(mut self, password_hash: impl Into<String>) -> Self {
         self.user.password_hash = password_hash.into();
         self
     }
 
-    pub(crate) fn with_created_at(mut self, created_at: i64) -> Self {
+    pub fn with_created_at(mut self, created_at: i64) -> Self {
         self.user.created_at = created_at;
         self
     }
 
-    pub(crate) fn build(self) -> User {
+    pub fn build(self) -> User {
         self.user
     }
 }

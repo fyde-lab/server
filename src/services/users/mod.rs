@@ -8,6 +8,9 @@ pub use models::{LoggedInUser, NewUser, User};
 pub use service::DefaultUsersService;
 pub use storage_sqlite::SqliteUsersStorage;
 
+#[cfg(test)]
+pub(crate) use models::FakeUser;
+
 use async_trait::async_trait;
 
 #[derive(Debug, thiserror::Error)]
