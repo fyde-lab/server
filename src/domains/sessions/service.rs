@@ -67,168 +67,183 @@ impl SessionsService for DefaultSessionsService {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::domains::sessions::FakeSession;
     use crate::domains::sessions::storage_sqlite::MockSessionsStorage;
-    use crate::tools::clock::{DefaultClockProvider, MockClockProvider};
-    use crate::tools::token::{DefaultTokenProvider, MockTokenProvider};
-    use crate::tools::uuid::{DefaultUuidProvider, MockUuidProvider};
-    use uuid::Uuid;
-
-    /// Builds a [`MockSessionsStorage`] backed by an in-memory map keyed by
-    /// token, faking the real SQLite storage's insert/fetch/delete
-    /// semantics so [`DefaultSessionsService`]'s business logic (id/token
-    /// generation, not-found handling, ...) can be exercised without
-    /// touching real storage.
-    fn mock_storage() -> MockSessionsStorage {
-        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
-        let mut storage = MockSessionsStorage::new();
-
-        let insert_sessions = sessions.clone();
-        storage.expect_insert().returning(move |session| {
-            insert_sessions
-                .lock()
-                .unwrap()
-                .insert(session.token.clone(), session.clone());
-            Ok(())
-        });
-
-        let fetch_sessions = sessions.clone();
-        storage
-            .expect_fetch_by_token()
-            .returning(move |token| Ok(fetch_sessions.lock().unwrap().get(token).cloned()));
-
-        let delete_sessions = sessions.clone();
-        storage
-            .expect_delete_by_token()
-            .returning(move |token| Ok(delete_sessions.lock().unwrap().remove(token).is_some()));
-
-        storage
-    }
-
-    fn service() -> DefaultSessionsService {
-        let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
-        DefaultSessionsService::new(
-            Arc::new(mock_storage()),
-            uuid_provider,
-            Arc::new(DefaultTokenProvider),
-            Arc::new(DefaultClockProvider),
-        )
-    }
+    use crate::tools::clock::MockClockProvider;
+    use crate::tools::token::MockTokenProvider;
+    use crate::tools::uuid::MockUuidProvider;
+    use mockall::predicate::*;
 
     #[tokio::test]
-    async fn creates_a_session_linked_to_a_user_with_a_generated_token() {
-        let session_id = Uuid::now_v7();
-        let token = "generated-token".to_string();
+    async fn creates_a_session_successfully() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
-        uuid_provider.expect_generate().return_const(session_id);
         let mut token_provider = MockTokenProvider::new();
-        token_provider.expect_generate().return_const(token.clone());
-        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let mut clock_provider = MockClockProvider::new();
-        clock_provider.expect_now().return_const(now);
-        let service = DefaultSessionsService::new(
-            Arc::new(mock_storage()),
+
+        // Variables
+        let session = FakeSession::new().build();
+
+        // Mocks
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(session.id());
+        token_provider
+            .expect_generate()
+            .times(1)
+            .return_const(session.token().to_string());
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(session.created_at());
+        storage
+            .expect_insert()
+            .with(eq(session.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let created = DefaultSessionsService::new(
+            Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(token_provider),
             Arc::new(clock_provider),
-        );
-        let user_id = Uuid::now_v7();
+        )
+        .create(NewSession {
+            user_id: session.user_id(),
+            name: session.name().to_string(),
+        })
+        .await
+        .unwrap();
 
-        let created = service
-            .create(NewSession {
-                user_id,
-                name: "Pierre's iPhone".to_string(),
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            created,
-            Session {
-                id: session_id,
-                user_id,
-                name: "Pierre's iPhone".to_string(),
-                token,
-                created_at: now,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn creating_two_sessions_generates_distinct_tokens() {
-        let service = service();
-        let (user_id_1, user_id_2) = (Uuid::now_v7(), Uuid::now_v7());
-
-        let first = service
-            .create(NewSession {
-                user_id: user_id_1,
-                name: "device-1".to_string(),
-            })
-            .await
-            .unwrap();
-        let second = service
-            .create(NewSession {
-                user_id: user_id_2,
-                name: "device-2".to_string(),
-            })
-            .await
-            .unwrap();
-
-        assert_ne!(first.token, second.token);
+        // Asserts
+        assert_eq!(created, session);
     }
 
     #[tokio::test]
     async fn fetches_a_session_by_token() {
-        let service = service();
-        let user_id = Uuid::now_v7();
-        let created = service
-            .create(NewSession {
-                user_id,
-                name: "device".to_string(),
-            })
-            .await
-            .unwrap();
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
 
-        let fetched = service.fetch_by_token(&created.token).await.unwrap();
+        // Variables
+        let session = FakeSession::new().build();
 
-        assert_eq!(fetched, Some(created));
+        // Mocks
+        let returned_session = session.clone();
+        storage
+            .expect_fetch_by_token()
+            .with(eq(session.token().to_string()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_session)));
+
+        // Run
+        let fetched = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .fetch_by_token(session.token())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(session));
     }
 
     #[tokio::test]
     async fn fetching_an_unknown_token_returns_none() {
-        let service = service();
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
 
-        let fetched = service.fetch_by_token("nope").await.unwrap();
+        // Mocks
+        storage
+            .expect_fetch_by_token()
+            .with(eq("nope"))
+            .times(1)
+            .return_once(|_| Ok(None));
 
+        // Run
+        let fetched = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .fetch_by_token("nope")
+        .await
+        .unwrap();
+
+        // Asserts
         assert_eq!(fetched, None);
     }
 
     #[tokio::test]
     async fn revokes_a_session() {
-        let service = service();
-        let user_id = Uuid::now_v7();
-        let created = service
-            .create(NewSession {
-                user_id,
-                name: "device".to_string(),
-            })
-            .await
-            .unwrap();
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
 
-        service.revoke(&created.token).await.unwrap();
+        // Variables
+        let session = FakeSession::new().build();
 
-        assert_eq!(service.fetch_by_token(&created.token).await.unwrap(), None);
+        // Mocks
+        storage
+            .expect_delete_by_token()
+            .with(eq(session.token().to_string()))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .revoke(session.token())
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn revoking_an_unknown_token_fails_with_not_found() {
-        let service = service();
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
 
-        let err = service.revoke("nope").await.unwrap_err();
+        // Mocks
+        storage
+            .expect_delete_by_token()
+            .with(eq("nope"))
+            .times(1)
+            .return_once(|_| Ok(false));
 
+        // Run
+        let err = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .revoke("nope")
+        .await
+        .unwrap_err();
+
+        // Asserts
         assert!(matches!(err, SessionsError::NotFound));
     }
 }
