@@ -101,7 +101,9 @@ mod tests {
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> GrpcService {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+            .await
+            .unwrap();
 
         let storage = SqliteChangelogStorage::new(pool.clone());
         let service: Arc<dyn Service> = Arc::new(DefaultService::new(

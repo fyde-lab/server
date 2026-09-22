@@ -32,7 +32,7 @@ pub struct SqliteChangelogStorage {
 
 impl SqliteChangelogStorage {
     /// `pool` is expected to already have the `changelog` table migrated
-    /// onto it (see [`crate::db::connect`]), and to be shared with the
+    /// onto it (see [`crate::tools::sqlite::connect`]), and to be shared with the
     /// other storages persisting to the same SQLite database.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -80,7 +80,9 @@ mod tests {
     use super::*;
 
     async fn storage() -> SqliteChangelogStorage {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+            .await
+            .unwrap();
         SqliteChangelogStorage::new(pool)
     }
 

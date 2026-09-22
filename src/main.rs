@@ -1,4 +1,3 @@
-mod db;
 mod domains;
 #[cfg(test)]
 mod testing;
@@ -8,14 +7,13 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use domains::changelog::{
-    self, DefaultService as DefaultChangelogService, SqliteChangelogStorage,
-};
+use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
 use domains::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
 use domains::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::password::{DefaultPasswordHasher, PasswordHasher};
+use tools::sqlite;
 use tools::token::{DefaultTokenProvider, TokenProvider};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -28,7 +26,7 @@ async fn main() {
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://fyde.db".to_string());
 
-    let pool = db::connect(&database_url)
+    let pool = sqlite::connect(&database_url)
         .await
         .expect("failed to connect to the database");
 

@@ -56,7 +56,7 @@ pub struct SqliteUsersStorage {
 
 impl SqliteUsersStorage {
     /// `pool` is expected to already have the `users` table migrated onto it
-    /// (see [`crate::db::connect`]), and to be shared with the other
+    /// (see [`crate::tools::sqlite::connect`]), and to be shared with the other
     /// storages persisting to the same SQLite database.
     pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
         Self {
@@ -119,7 +119,9 @@ mod tests {
     use uuid::Uuid;
 
     async fn storage() -> SqliteUsersStorage {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+            .await
+            .unwrap();
         SqliteUsersStorage::new(pool, Arc::new(DefaultUuidProvider))
     }
 

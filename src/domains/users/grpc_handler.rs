@@ -129,7 +129,9 @@ mod tests {
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
     async fn grpc_service() -> UsersGrpcService {
-        let pool = crate::db::connect("sqlite::memory:").await.unwrap();
+        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+            .await
+            .unwrap();
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
 
         let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
