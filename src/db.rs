@@ -55,7 +55,7 @@ mod tests {
     #[tokio::test]
     async fn connect_creates_the_database_file_if_missing() {
         let path =
-            std::env::temp_dir().join(format!("fyde-server-test-{}.db", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("fyde-server-test-{}.db", uuid::Uuid::now_v7()));
         let url = format!("sqlite://{}", path.display());
 
         let pool = connect(&url).await.unwrap();

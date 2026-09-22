@@ -8,7 +8,7 @@ pub struct DefaultUuidProvider;
 
 impl UuidProvider for DefaultUuidProvider {
     fn generate(&self) -> Uuid {
-        Uuid::new_v4()
+        Uuid::now_v7()
     }
 
     fn parse(&self, value: &str) -> Result<Uuid> {
@@ -33,7 +33,7 @@ mod tests {
     #[test]
     fn parses_a_valid_uuid() {
         let provider = DefaultUuidProvider;
-        let id = Uuid::new_v4();
+        let id = Uuid::now_v7();
 
         let parsed = provider.parse(&id.to_string()).unwrap();
 

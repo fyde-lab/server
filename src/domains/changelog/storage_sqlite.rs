@@ -2,6 +2,7 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
 
 use super::{ChangelogEntry, ChangelogError, Result};
 
@@ -15,12 +16,13 @@ fn storage_err(err: impl std::fmt::Display) -> ChangelogError {
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ChangelogStorage: Send + Sync {
-    /// Persists an entry and returns its auto-assigned offset.
-    async fn insert(&self, encrypted_content: Vec<u8>) -> Result<i64>;
+    /// Persists a fully-formed entry. Its id is assigned before this is
+    /// called — see [`ChangelogEntry::id`] for why it must be a UUIDv7.
+    async fn insert(&self, entry: &ChangelogEntry) -> Result<()>;
 
-    /// Lists up to `limit` entries with an offset greater than or equal to
-    /// `offset`, oldest first.
-    async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>>;
+    /// Lists up to `limit` entries with an id greater than or equal to
+    /// `id`, oldest first.
+    async fn list_since(&self, id: Uuid, limit: i64) -> Result<Vec<ChangelogEntry>>;
 }
 
 /// A [`ChangelogStorage`] backed by a SQLite database.
@@ -39,22 +41,23 @@ impl SqliteChangelogStorage {
 
 #[async_trait]
 impl ChangelogStorage for SqliteChangelogStorage {
-    async fn insert(&self, encrypted_content: Vec<u8>) -> Result<i64> {
-        let result = sqlx::query("INSERT INTO changelog (encrypted_content) VALUES (?)")
-            .bind(encrypted_content)
+    async fn insert(&self, entry: &ChangelogEntry) -> Result<()> {
+        sqlx::query("INSERT INTO changelog (id, encrypted_content) VALUES (?, ?)")
+            .bind(entry.id.to_string())
+            .bind(&entry.encrypted_content)
             .execute(&self.pool)
             .await
             .map_err(storage_err)?;
 
-        Ok(result.last_insert_rowid())
+        Ok(())
     }
 
-    async fn list_since(&self, offset: i64, limit: i64) -> Result<Vec<ChangelogEntry>> {
+    async fn list_since(&self, id: Uuid, limit: i64) -> Result<Vec<ChangelogEntry>> {
         let rows = sqlx::query(
-            "SELECT offset, encrypted_content FROM changelog
-             WHERE offset >= ? ORDER BY offset ASC LIMIT ?",
+            "SELECT id, encrypted_content FROM changelog
+             WHERE id >= ? ORDER BY id ASC LIMIT ?",
         )
-        .bind(offset)
+        .bind(id.to_string())
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -62,8 +65,9 @@ impl ChangelogStorage for SqliteChangelogStorage {
 
         rows.into_iter()
             .map(|row| {
+                let id: String = row.try_get("id").map_err(storage_err)?;
                 Ok(ChangelogEntry {
-                    offset: row.try_get("offset").map_err(storage_err)?,
+                    id: Uuid::parse_str(&id).map_err(storage_err)?,
                     encrypted_content: row.try_get("encrypted_content").map_err(storage_err)?,
                 })
             })
@@ -80,45 +84,50 @@ mod tests {
         SqliteChangelogStorage::new(pool)
     }
 
-    #[tokio::test]
-    async fn inserts_and_lists_entries() {
-        let storage = storage().await;
-
-        let offset = storage.insert(b"hello".to_vec()).await.unwrap();
-
-        let page = storage.list_since(0, 10).await.unwrap();
-
-        assert_eq!(
-            page,
-            vec![ChangelogEntry {
-                offset,
-                encrypted_content: b"hello".to_vec(),
-            }]
-        );
+    fn entry(id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
+        ChangelogEntry {
+            id,
+            encrypted_content: encrypted_content.to_vec(),
+        }
     }
 
     #[tokio::test]
-    async fn list_since_excludes_entries_before_the_requested_offset() {
+    async fn inserts_and_lists_entries() {
         let storage = storage().await;
+        let inserted = entry(Uuid::now_v7(), b"hello");
 
-        let first_offset = storage.insert(b"one".to_vec()).await.unwrap();
-        storage.insert(b"two".to_vec()).await.unwrap();
+        storage.insert(&inserted).await.unwrap();
 
-        let page = storage.list_since(first_offset + 1, 10).await.unwrap();
+        let page = storage.list_since(Uuid::nil(), 10).await.unwrap();
 
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].encrypted_content, b"two");
+        assert_eq!(page, vec![inserted]);
+    }
+
+    #[tokio::test]
+    async fn list_since_excludes_entries_before_the_requested_id() {
+        let storage = storage().await;
+        let first = entry(Uuid::now_v7(), b"one");
+        storage.insert(&first).await.unwrap();
+        let second = entry(Uuid::from_u128(first.id.as_u128() + 1), b"two");
+        storage.insert(&second).await.unwrap();
+
+        let page = storage.list_since(second.id, 10).await.unwrap();
+
+        assert_eq!(page, vec![second]);
     }
 
     #[tokio::test]
     async fn list_since_honors_the_limit() {
         let storage = storage().await;
+        let base = Uuid::now_v7().as_u128();
+        for (offset, content) in [(0, "one"), (1, "two"), (2, "three")] {
+            storage
+                .insert(&entry(Uuid::from_u128(base + offset), content.as_bytes()))
+                .await
+                .unwrap();
+        }
 
-        storage.insert(b"one".to_vec()).await.unwrap();
-        storage.insert(b"two".to_vec()).await.unwrap();
-        storage.insert(b"three".to_vec()).await.unwrap();
-
-        let page = storage.list_since(0, 2).await.unwrap();
+        let page = storage.list_since(Uuid::from_u128(base), 2).await.unwrap();
 
         assert_eq!(page.len(), 2);
     }

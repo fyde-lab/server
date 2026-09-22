@@ -38,8 +38,10 @@ async fn main() {
     let password_hasher: Arc<dyn PasswordHasher> = Arc::new(DefaultPasswordHasher);
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
-    let changelog_service: Arc<dyn changelog::Service> =
-        Arc::new(DefaultChangelogService::new(Arc::new(changelog_storage)));
+    let changelog_service: Arc<dyn changelog::Service> = Arc::new(DefaultChangelogService::new(
+        Arc::new(changelog_storage),
+        uuid_provider.clone(),
+    ));
 
     let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
     let sessions_service: Arc<dyn sessions::SessionsService> =

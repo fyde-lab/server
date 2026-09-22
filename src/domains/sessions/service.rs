@@ -120,7 +120,7 @@ mod tests {
 
     #[tokio::test]
     async fn creates_a_session_linked_to_a_user_with_a_generated_token() {
-        let session_id = Uuid::new_v4();
+        let session_id = Uuid::now_v7();
         let token = "generated-token".to_string();
         let mut uuid_provider = MockUuidProvider::new();
         uuid_provider.expect_generate().return_const(session_id);
@@ -135,7 +135,7 @@ mod tests {
             Arc::new(token_provider),
             Arc::new(clock_provider),
         );
-        let user_id = Uuid::new_v4();
+        let user_id = Uuid::now_v7();
 
         let created = service
             .create(NewSession {
@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn creating_two_sessions_generates_distinct_tokens() {
         let service = service();
-        let (user_id_1, user_id_2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (user_id_1, user_id_2) = (Uuid::now_v7(), Uuid::now_v7());
 
         let first = service
             .create(NewSession {
@@ -183,7 +183,7 @@ mod tests {
     #[tokio::test]
     async fn fetches_a_session_by_token() {
         let service = service();
-        let user_id = Uuid::new_v4();
+        let user_id = Uuid::now_v7();
         let created = service
             .create(NewSession {
                 user_id,
@@ -209,7 +209,7 @@ mod tests {
     #[tokio::test]
     async fn revokes_a_session() {
         let service = service();
-        let user_id = Uuid::new_v4();
+        let user_id = Uuid::now_v7();
         let created = service
             .create(NewSession {
                 user_id,

@@ -2,6 +2,7 @@ use std::{pin::Pin, sync::Arc};
 
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use super::{ChangelogEntry, ChangelogError, Service};
 
@@ -30,8 +31,8 @@ struct GrpcService {
 impl Changelog for GrpcService {
     type ConsumeSinceStream = Pin<Box<dyn Stream<Item = Result<ChangelogEvent, Status>> + Send>>;
 
-    /// Submits a new, already-encrypted event, returning its assigned
-    /// offset. The server never reads `encrypted_content`.
+    /// Submits a new, already-encrypted event, returning its assigned id.
+    /// The server never reads `encrypted_content`.
     async fn record_event(
         &self,
         request: Request<RecordEventRequest>,
@@ -40,7 +41,7 @@ impl Changelog for GrpcService {
 
         match self.service.record(encrypted_content).await {
             Ok(entry) => Ok(Response::new(RecordEventResponse {
-                offset: entry.offset,
+                id: entry.id().to_string(),
             })),
             Err(err) => {
                 tracing::error!("failed to record changelog event: {err}");
@@ -49,21 +50,24 @@ impl Changelog for GrpcService {
         }
     }
 
-    /// Streams every entry from the requested offset onward. See
-    /// [`Service::consume_since`] for the replay/live-tail semantics.
+    /// Streams every entry from the requested id onward. See
+    /// [`Service::consume_since`] for the replay/live-tail semantics. An
+    /// empty `id` means "from the beginning".
     async fn consume_since(
         &self,
         request: Request<ConsumeSinceRequest>,
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
-        let offset = request.into_inner().offset;
+        let id = request.into_inner().id;
+        let id = if id.is_empty() {
+            Uuid::nil()
+        } else {
+            Uuid::parse_str(&id)
+                .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))?
+        };
 
-        let stream = self.service.consume_since(offset).await.map_err(|err| {
-            if let ChangelogError::NegativeOffset = err {
-                Status::invalid_argument(err.to_string())
-            } else {
-                tracing::error!("failed to consume changelog since {offset}: {err}");
-                Status::internal("failed to consume changelog")
-            }
+        let stream = self.service.consume_since(id).await.map_err(|err| {
+            tracing::error!("failed to consume changelog since {id}: {err}");
+            Status::internal("failed to consume changelog")
         })?;
 
         let events = stream.map(|entry| match entry {
@@ -82,7 +86,7 @@ impl Changelog for GrpcService {
 impl From<ChangelogEntry> for ChangelogEvent {
     fn from(entry: ChangelogEntry) -> Self {
         Self {
-            offset: entry.offset(),
+            id: entry.id().to_string(),
             encrypted_content: entry.encrypted_content().to_vec(),
         }
     }
@@ -94,18 +98,22 @@ mod tests {
 
     use super::*;
     use crate::domains::changelog::{DefaultService, SqliteChangelogStorage};
+    use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> GrpcService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();
 
         let storage = SqliteChangelogStorage::new(pool.clone());
-        let service: Arc<dyn Service> = Arc::new(DefaultService::new(Arc::new(storage)));
+        let service: Arc<dyn Service> = Arc::new(DefaultService::new(
+            Arc::new(storage),
+            Arc::new(DefaultUuidProvider),
+        ));
 
         GrpcService { service }
     }
 
     #[tokio::test]
-    async fn record_event_returns_the_assigned_offset() {
+    async fn record_event_returns_a_uuidv7_id() {
         let grpc = grpc_service().await;
 
         let first = grpc
@@ -123,19 +131,25 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert_eq!(second.offset, first.offset + 1);
+        let first_id = Uuid::parse_str(&first.id).unwrap();
+        let second_id = Uuid::parse_str(&second.id).unwrap();
+
+        assert_eq!(first_id.get_version_num(), 7);
+        assert!(second_id > first_id);
     }
 
     #[tokio::test]
-    async fn consume_since_rejects_a_negative_offset() {
+    async fn consume_since_rejects_a_malformed_id() {
         let grpc = grpc_service().await;
 
         let result = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: -1 }))
+            .consume_since(Request::new(ConsumeSinceRequest {
+                id: "not-a-uuid".to_string(),
+            }))
             .await;
 
         let err = match result {
-            Ok(_) => panic!("a negative offset must be rejected"),
+            Ok(_) => panic!("a malformed id must be rejected"),
             Err(err) => err,
         };
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -148,7 +162,7 @@ mod tests {
         grpc.service.record(b"two".to_vec()).await.unwrap();
 
         let mut stream = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .consume_since(Request::new(ConsumeSinceRequest { id: String::new() }))
             .await
             .unwrap()
             .into_inner();
@@ -161,14 +175,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_since_excludes_entries_before_the_requested_offset() {
+    async fn consume_since_excludes_entries_before_the_requested_id() {
         let grpc = grpc_service().await;
         let first = grpc.service.record(b"one".to_vec()).await.unwrap();
         grpc.service.record(b"two".to_vec()).await.unwrap();
 
+        let next = Uuid::from_u128(first.id().as_u128().wrapping_add(1));
         let mut stream = grpc
             .consume_since(Request::new(ConsumeSinceRequest {
-                offset: first.offset + 1,
+                id: next.to_string(),
             }))
             .await
             .unwrap()
@@ -184,7 +199,7 @@ mod tests {
         grpc.service.record(b"one".to_vec()).await.unwrap();
 
         let mut stream = grpc
-            .consume_since(Request::new(ConsumeSinceRequest { offset: 0 }))
+            .consume_since(Request::new(ConsumeSinceRequest { id: String::new() }))
             .await
             .unwrap()
             .into_inner();

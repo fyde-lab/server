@@ -125,7 +125,7 @@ mod tests {
 
     fn user(username: &str) -> User {
         User {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             username: username.to_string(),
             password_hash: "hashed-password".to_string(),
             created_at: from_unix_secs(1_700_000_000),

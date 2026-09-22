@@ -56,8 +56,8 @@ impl FakeSession {
     pub(crate) fn new() -> Self {
         Self {
             session: Session {
-                id: Uuid::new_v4(),
-                user_id: Uuid::new_v4(),
+                id: Uuid::now_v7(),
+                user_id: Uuid::now_v7(),
                 name: crate::testing::random_device_name(),
                 token: crate::testing::random_hex(32),
                 created_at: crate::testing::random_past_time(),
@@ -109,8 +109,8 @@ mod tests {
 
     #[test]
     fn with_methods_override_defaults() {
-        let id = Uuid::new_v4();
-        let user_id = Uuid::new_v4();
+        let id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
         let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let session = FakeSession::new()

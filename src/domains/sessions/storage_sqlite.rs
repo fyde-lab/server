@@ -150,7 +150,7 @@ mod tests {
 
     fn session(token: &str, user_id: Uuid) -> Session {
         Session {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             user_id,
             name: "Pierre's iPhone".to_string(),
             token: token.to_string(),
@@ -161,7 +161,7 @@ mod tests {
     #[tokio::test]
     async fn inserts_and_fetches_a_session_by_token() {
         let (storage, pool) = storage().await;
-        let user_id = Uuid::new_v4();
+        let user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
         let session = session("a-token", user_id);
 
@@ -184,7 +184,7 @@ mod tests {
     #[tokio::test]
     async fn deletes_a_session_by_token() {
         let (storage, pool) = storage().await;
-        let user_id = Uuid::new_v4();
+        let user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
         storage.insert(&session("a-token", user_id)).await.unwrap();
 

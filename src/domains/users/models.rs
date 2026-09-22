@@ -82,7 +82,7 @@ impl FakeUser {
     pub fn new() -> Self {
         Self {
             user: User {
-                id: Uuid::new_v4(),
+                id: Uuid::now_v7(),
                 username: crate::testing::random_username(),
                 password_hash: fake_password_hash(),
                 created_at: crate::testing::random_past_time(),
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn fake_user_with_methods_override_defaults() {
-        let id = Uuid::new_v4();
+        let id = Uuid::now_v7();
         let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let user = FakeUser::new()
