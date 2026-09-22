@@ -65,6 +65,10 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        let sessions = self.sessions.clone();
+        let mut inner = self.inner.clone();
+
+        Box::pin(async move {
             match authenticate(&sessions, request.uri().path(), request.headers()).await {
                 Ok(Some(session)) => {
                     request.extensions_mut().insert(session);
@@ -73,6 +77,7 @@ where
                 Ok(None) => inner.call(request).await,
                 Err(status) => Ok(status.into_http()),
             }
+        })
     }
 }
 
