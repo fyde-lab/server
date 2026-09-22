@@ -2,7 +2,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
-use crate::services::sessions::Session;
+use crate::domains::sessions::Session;
 
 /// A user account managed by the users service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +127,7 @@ pub(crate) struct FakeLoggedInUser {
 impl FakeLoggedInUser {
     pub(crate) fn new() -> Self {
         let user = FakeUser::new().build();
-        let session = crate::services::sessions::FakeSession::new()
+        let session = crate::domains::sessions::FakeSession::new()
             .with_user_id(user.id)
             .build();
 
@@ -140,7 +140,7 @@ impl FakeLoggedInUser {
     /// id so the pair stays coherent.
     pub(crate) fn with_user(mut self, user: User) -> Self {
         let session = self.logged_in_user.session;
-        self.logged_in_user.session = crate::services::sessions::FakeSession::new()
+        self.logged_in_user.session = crate::domains::sessions::FakeSession::new()
             .with_id(session.id())
             .with_user_id(user.id)
             .with_name(session.name().to_string())
@@ -164,7 +164,7 @@ impl FakeLoggedInUser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::sessions::FakeSession;
+    use crate::domains::sessions::FakeSession;
 
     #[test]
     fn fake_user_builds_with_plausible_defaults() {

@@ -101,7 +101,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::services::changelog::storage_sqlite::MockChangelogStorage;
+    use crate::domains::changelog::storage_sqlite::MockChangelogStorage;
 
     /// Builds a [`MockChangelogStorage`] that fakes the real SQLite
     /// storage's auto-incrementing offset and offset-filtered listing

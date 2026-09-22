@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 use super::{LoggedInUser, NewUser, UsersError, UsersService};
-use crate::services::sessions::{SessionsError, SessionsService};
+use crate::domains::sessions::{SessionsError, SessionsService};
 use crate::tools::auth;
 
 pub mod proto {
@@ -121,8 +121,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::services::sessions::{DefaultSessionsService, SqliteSessionsStorage};
-    use crate::services::users::{DefaultUsersService, SqliteUsersStorage};
+    use crate::domains::sessions::{DefaultSessionsService, SqliteSessionsStorage};
+    use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::password::DefaultPasswordHasher;
     use crate::tools::token::DefaultTokenProvider;

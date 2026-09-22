@@ -8,7 +8,7 @@ use tonic::Status;
 use tonic::body::Body;
 use tower::{Layer, Service};
 
-use crate::services::sessions::SessionsService;
+use crate::domains::sessions::SessionsService;
 
 /// gRPC method paths exempt from authentication: `create_user` and `login`
 /// are how a caller establishes a session in the first place, so requiring
@@ -141,7 +141,7 @@ pub fn bearer_token<T>(request: &tonic::Request<T>) -> Result<&str, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::sessions::{FakeSession, MockSessionsService};
 
     fn headers_with_token(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();

@@ -71,7 +71,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::services::sessions::storage_sqlite::MockSessionsStorage;
+    use crate::domains::sessions::storage_sqlite::MockSessionsStorage;
     use crate::tools::clock::{DefaultClockProvider, MockClockProvider};
     use crate::tools::token::{DefaultTokenProvider, MockTokenProvider};
     use crate::tools::uuid::{DefaultUuidProvider, MockUuidProvider};

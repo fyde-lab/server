@@ -1,5 +1,5 @@
 mod db;
-mod services;
+mod domains;
 #[cfg(test)]
 mod testing;
 mod tools;
@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use services::changelog::{
+use domains::changelog::{
     self, DefaultService as DefaultChangelogService, SqliteChangelogStorage,
 };
-use services::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
-use services::users::{self, DefaultUsersService, SqliteUsersStorage};
+use domains::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
+use domains::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::password::{DefaultPasswordHasher, PasswordHasher};

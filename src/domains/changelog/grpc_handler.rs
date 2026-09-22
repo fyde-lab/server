@@ -93,7 +93,7 @@ mod tests {
     use tokio_stream::StreamExt as _;
 
     use super::*;
-    use crate::services::changelog::{DefaultService, SqliteChangelogStorage};
+    use crate::domains::changelog::{DefaultService, SqliteChangelogStorage};
 
     async fn grpc_service() -> GrpcService {
         let pool = crate::db::connect("sqlite::memory:").await.unwrap();

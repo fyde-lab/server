@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 
-use crate::services::sessions::{NewSession, SessionsService};
+use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
 use crate::tools::password::PasswordHasher;
 use crate::tools::uuid::UuidProvider;
@@ -146,9 +146,9 @@ impl UsersService for DefaultUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::sessions::{FakeSession, MockSessionsService};
-    use crate::services::users::FakeUser;
-    use crate::services::users::storage_sqlite::MockUsersStorage;
+    use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::users::FakeUser;
+    use crate::domains::users::storage_sqlite::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::password::MockPasswordHasher;
     use crate::tools::uuid::MockUuidProvider;

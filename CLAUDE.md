@@ -29,9 +29,9 @@ The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`,
 
 ## Architecture
 
-Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `services::changelog::grpc_handler::proto`).
+Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
-Each domain (`src/services/changelog/`, `src/services/sessions/`, `src/services/users/`) is a self-contained module following the same four-layer split.
+Each domain (`src/domains/changelog/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
 - **`models.rs`** — the domain-specific structs (e.g. `ChangelogEntry`, `Session`/`NewSession`, `User`/`NewUser`/`LoggedInUser`) with no logic beyond field definitions and derives. The domain error enum and `Result` alias stay in `mod.rs`, not `models.rs`.
 - **`mod.rs`** — re-exports the domain types from `models.rs`, plus the domain error enum, `Result` alias, and a `Service` trait (`changelog::Service`, `SessionsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
