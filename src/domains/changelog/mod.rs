@@ -8,6 +8,9 @@ pub use models::ChangelogEntry;
 pub use service::DefaultService;
 pub use storage_sqlite::SqliteChangelogStorage;
 
+#[cfg(test)]
+pub(crate) use models::FakeChangelogEntry;
+
 use std::pin::Pin;
 
 use async_trait::async_trait;

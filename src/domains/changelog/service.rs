@@ -117,182 +117,279 @@ impl Service for DefaultService {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    };
-
     use super::*;
+    use crate::domains::changelog::FakeChangelogEntry;
     use crate::domains::changelog::storage_sqlite::MockChangelogStorage;
     use crate::tools::uuid::MockUuidProvider;
+    use mockall::predicate::*;
 
-    /// Builds a [`MockUuidProvider`] that hands out strictly increasing,
-    /// deterministic ids instead of real (random-looking, wall-clock-based)
-    /// UUIDv7s, so ordering-sensitive assertions don't depend on timing.
-    fn mock_uuid_provider() -> MockUuidProvider {
-        let next = AtomicU64::new(1);
-        let mut provider = MockUuidProvider::new();
-        provider
-            .expect_generate()
-            .returning(move || Uuid::from_u128(next.fetch_add(1, Ordering::SeqCst) as u128));
-        provider
-    }
-
-    /// Builds a [`MockChangelogStorage`] that fakes the real SQLite
-    /// storage's id-filtered listing semantics against an in-memory `Vec`,
-    /// so [`DefaultService`]'s business logic (broadcasting,
-    /// replay-then-live ordering, ...) can be exercised without touching
-    /// real storage.
-    fn mock_storage() -> MockChangelogStorage {
-        let entries: Arc<Mutex<Vec<ChangelogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    #[tokio::test]
+    async fn records_an_entry_successfully() {
+        // Init
         let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
 
-        let insert_entries = entries.clone();
-        storage.expect_insert().returning(move |entry| {
-            insert_entries.lock().unwrap().push(entry.clone());
-            Ok(())
-        });
+        // Variables
+        let entry = FakeChangelogEntry::new().build();
 
-        storage.expect_list_since().returning(move |id, limit| {
-            Ok(entries
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|entry| entry.id >= id)
-                .take(limit as usize)
-                .cloned()
-                .collect())
-        });
-
+        // Mocks
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(entry.id());
         storage
-    }
+            .expect_insert()
+            .with(eq(entry.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
 
-    async fn service() -> DefaultService {
-        DefaultService::new(Arc::new(mock_storage()), Arc::new(mock_uuid_provider()))
+        // Run
+        let recorded = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
+            .record(entry.encrypted_content().to_vec())
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(recorded, entry);
     }
 
     #[tokio::test]
-    async fn record_assigns_ids_from_the_uuid_provider() {
-        let service = service().await;
+    async fn broadcasts_recorded_entries_to_subscribers() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
 
-        let first = service.record(b"one".to_vec()).await.unwrap();
-        let second = service.record(b"two".to_vec()).await.unwrap();
+        // Variables
+        let entry = FakeChangelogEntry::new().build();
 
-        assert_eq!(first.id, Uuid::from_u128(1));
-        assert_eq!(second.id, Uuid::from_u128(2));
-    }
+        // Mocks
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(entry.id());
+        storage
+            .expect_insert()
+            .with(eq(entry.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
 
-    #[tokio::test]
-    async fn subscribers_receive_newly_recorded_entries() {
-        let service = service().await;
+        // Run
+        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
         let mut subscriber = service.events.subscribe();
-
-        let recorded = service.record(b"event one".to_vec()).await.unwrap();
-
+        let recorded = service
+            .record(entry.encrypted_content().to_vec())
+            .await
+            .unwrap();
         let received = subscriber.recv().await.unwrap();
 
+        // Asserts
         assert_eq!(received, recorded);
     }
 
     #[tokio::test]
-    async fn lists_from_the_beginning_when_id_is_nil() {
-        let service = service().await;
+    async fn list_since_forwards_the_id_and_limit_to_storage() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let uuid_provider = MockUuidProvider::new();
 
-        let first = service.record(b"one".to_vec()).await.unwrap();
-        let second = service.record(b"two".to_vec()).await.unwrap();
+        // Variables
+        let id = Uuid::now_v7();
+        let entries = vec![
+            FakeChangelogEntry::new().build(),
+            FakeChangelogEntry::new().build(),
+        ];
 
-        let page = service.list_since(Uuid::nil(), 10).await.unwrap();
+        // Mocks
+        let returned_entries = entries.clone();
+        storage
+            .expect_list_since()
+            .with(eq(id), eq(10i64))
+            .times(1)
+            .return_once(move |_, _| Ok(returned_entries));
 
-        assert_eq!(page, vec![first, second]);
-    }
-
-    #[tokio::test]
-    async fn list_since_excludes_entries_before_the_requested_id() {
-        let service = service().await;
-
-        let first = service.record(b"one".to_vec()).await.unwrap();
-        let second = service.record(b"two".to_vec()).await.unwrap();
-
-        let page = service.list_since(first.id, 10).await.unwrap();
-
-        assert_eq!(page, vec![first.clone(), second]);
-        assert_eq!(page[0].id, first.id);
-    }
-
-    #[tokio::test]
-    async fn list_since_honors_the_page_limit() {
-        let service = service().await;
-
-        let first = service.record(b"one".to_vec()).await.unwrap();
-        service.record(b"two".to_vec()).await.unwrap();
-        service.record(b"three".to_vec()).await.unwrap();
-
-        let page = service.list_since(first.id, 1).await.unwrap();
-
-        assert_eq!(page, vec![first]);
-    }
-
-    #[tokio::test]
-    async fn list_since_returns_empty_for_an_id_past_the_end() {
-        let service = service().await;
-
-        service.record(b"one".to_vec()).await.unwrap();
-
-        let page = service
-            .list_since(Uuid::from_u128(u128::MAX), 10)
+        // Run
+        let page = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
+            .list_since(id, 10)
             .await
             .unwrap();
 
-        assert_eq!(page, Vec::new());
+        // Asserts
+        assert_eq!(page, entries);
     }
 
     #[tokio::test]
-    async fn consume_since_replays_history_oldest_first() {
-        let service = service().await;
-        service.record(b"one".to_vec()).await.unwrap();
-        service.record(b"two".to_vec()).await.unwrap();
+    async fn list_since_defaults_the_limit_when_zero() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let uuid_provider = MockUuidProvider::new();
 
-        let mut stream = service.consume_since(Uuid::nil()).await.unwrap();
+        // Variables
+        let id = Uuid::now_v7();
 
-        let first = stream.next().await.unwrap().unwrap();
-        let second = stream.next().await.unwrap().unwrap();
+        // Mocks
+        storage
+            .expect_list_since()
+            .with(eq(id), eq(DEFAULT_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(|_, _| Ok(Vec::new()));
 
-        assert_eq!(first.encrypted_content, b"one");
-        assert_eq!(second.encrypted_content, b"two");
+        // Run
+        DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
+            .list_since(id, 0)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn consume_since_excludes_entries_before_the_requested_id() {
-        let service = service().await;
-        let first = service.record(b"one".to_vec()).await.unwrap();
-        service.record(b"two".to_vec()).await.unwrap();
+    async fn list_since_caps_the_limit_at_the_maximum() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let uuid_provider = MockUuidProvider::new();
 
-        let next = Uuid::from_u128(first.id.as_u128().wrapping_add(1));
-        let mut stream = service.consume_since(next).await.unwrap();
+        // Variables
+        let id = Uuid::now_v7();
 
-        let only = stream.next().await.unwrap().unwrap();
-        assert_eq!(only.encrypted_content, b"two");
+        // Mocks
+        storage
+            .expect_list_since()
+            .with(eq(id), eq(MAX_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(|_, _| Ok(Vec::new()));
+
+        // Run
+        DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
+            .list_since(id, MAX_PAGE_SIZE + 500)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn consume_since_replays_history_across_multiple_pages_oldest_first() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+
+        // Variables
+        let first = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(1))
+            .build();
+        let second = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(2))
+            .build();
+        let third = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(3))
+            .build();
+
+        // Mocks
+        let (page_one_first, page_one_second) = (first.clone(), second.clone());
+        storage
+            .expect_list_since()
+            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(move |_, _| Ok(vec![page_one_first, page_one_second]));
+
+        let page_two_entry = third.clone();
+        storage
+            .expect_list_since()
+            .with(eq(third.id()), eq(DEFAULT_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(move |_, _| Ok(vec![page_two_entry]));
+
+        storage
+            .expect_list_since()
+            .with(
+                eq(Uuid::from_u128(third.id().as_u128() + 1)),
+                eq(DEFAULT_PAGE_SIZE as i64),
+            )
+            .times(1)
+            .return_once(|_, _| Ok(Vec::new()));
+
+        // Run
+        let mut stream = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
+            .consume_since(Uuid::nil())
+            .await
+            .unwrap();
+        let replayed_first = stream.next().await.unwrap().unwrap();
+        let replayed_second = stream.next().await.unwrap().unwrap();
+        let replayed_third = stream.next().await.unwrap().unwrap();
+
+        // Asserts
+        assert_eq!(replayed_first, first);
+        assert_eq!(replayed_second, second);
+        assert_eq!(replayed_third, third);
     }
 
     #[tokio::test]
     async fn consume_since_continues_with_live_entries_after_the_replay() {
-        let service = service().await;
-        service.record(b"one".to_vec()).await.unwrap();
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
 
+        // Variables
+        let replayed_entry = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(1))
+            .build();
+        let live_entry = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(2))
+            .build();
+
+        // Mocks
+        let history_entry = replayed_entry.clone();
+        storage
+            .expect_list_since()
+            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(move |_, _| Ok(vec![history_entry]));
+        storage
+            .expect_list_since()
+            .with(
+                eq(Uuid::from_u128(replayed_entry.id().as_u128() + 1)),
+                eq(DEFAULT_PAGE_SIZE as i64),
+            )
+            .times(1)
+            .return_once(|_, _| Ok(Vec::new()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(live_entry.id());
+        storage
+            .expect_insert()
+            .with(eq(live_entry.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
         let mut stream = service.consume_since(Uuid::nil()).await.unwrap();
-
         let replayed = stream.next().await.unwrap().unwrap();
-        assert_eq!(replayed.encrypted_content, b"one");
-
-        service.record(b"two".to_vec()).await.unwrap();
-
+        service
+            .record(live_entry.encrypted_content().to_vec())
+            .await
+            .unwrap();
         let live = stream.next().await.unwrap().unwrap();
-        assert_eq!(live.encrypted_content, b"two");
+
+        // Asserts
+        assert_eq!(replayed, replayed_entry);
+        assert_eq!(live, live_entry);
     }
 
     #[tokio::test]
     async fn consume_since_reports_an_error_when_the_subscriber_falls_behind() {
-        let service = service().await;
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+
+        // Mocks
+        storage
+            .expect_list_since()
+            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .times(1)
+            .return_once(|_, _| Ok(Vec::new()));
+        storage.expect_insert().returning(|_| Ok(()));
+        uuid_provider.expect_generate().returning(Uuid::now_v7);
+
+        // Run
+        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
         let mut stream = service.consume_since(Uuid::nil()).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
@@ -306,6 +403,7 @@ mod tests {
             }
         };
 
+        // Asserts
         assert!(matches!(result, ChangelogError::Lagged(_)));
     }
 }
