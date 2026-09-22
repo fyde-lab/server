@@ -23,9 +23,9 @@ use proto::{
 /// middleware wired into the transport server in `main.rs` (see that
 /// module's `authenticate` for the exception itself): they're how a caller
 /// establishes a session in the first place, so requiring one would be
-/// circular. `logout` still reads the bearer token via
-/// [`auth::bearer_token`], but only to know which session to revoke — by
-/// the time it runs, the middleware has already authenticated the call.
+/// circular. `logout` reads the session the middleware already authenticated
+/// and stashed on the request via [`auth::session`], only to know which one
+/// to revoke.
 pub fn server(
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
@@ -94,14 +94,14 @@ impl Users for UsersGrpcService {
         }
     }
 
-    /// Closes the session identified by the bearer token carried in the
-    /// call's `authorization` metadata, failing with `UNAUTHENTICATED` if
-    /// it doesn't match an active session.
+    /// Closes the session [`AuthMiddleware`][crate::tools::auth::AuthMiddleware]
+    /// already authenticated this call against, failing with
+    /// `UNAUTHENTICATED` if it's somehow gone by the time this runs.
     async fn logout(
         &self,
         request: Request<LogoutRequest>,
     ) -> Result<Response<LogoutResponse>, Status> {
-        let token = auth::bearer_token(&request)?;
+        let token = auth::session(&request)?.token();
 
         match self.sessions.revoke(token).await {
             Ok(()) => Ok(Response::new(LogoutResponse {})),
@@ -121,7 +121,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::domains::sessions::{DefaultSessionsService, SqliteSessionsStorage};
+    use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
     use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::password::DefaultPasswordHasher;
@@ -305,9 +305,10 @@ mod tests {
             .into_inner();
 
         let mut request = Request::new(LogoutRequest {});
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", login.session_token).parse().unwrap(),
+        request.extensions_mut().insert(
+            FakeSession::new()
+                .with_token(login.session_token.clone())
+                .build(),
         );
         grpc.logout(request).await.unwrap();
 
@@ -337,8 +338,8 @@ mod tests {
 
         let mut request = Request::new(LogoutRequest {});
         request
-            .metadata_mut()
-            .insert("authorization", "Bearer not-a-real-token".parse().unwrap());
+            .extensions_mut()
+            .insert(FakeSession::new().with_token("not-a-real-token").build());
 
         let err = grpc.logout(request).await.unwrap_err();
 

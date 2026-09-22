@@ -8,7 +8,7 @@ use tonic::Status;
 use tonic::body::Body;
 use tower::{Layer, Service};
 
-use crate::domains::sessions::SessionsService;
+use crate::domains::sessions::{Session, SessionsService};
 
 /// gRPC method paths exempt from authentication: `create_user` and `login`
 /// are how a caller establishes a session in the first place, so requiring
@@ -64,20 +64,15 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let sessions = self.sessions.clone();
-        // Standard tower "clone and swap" pattern: `self.inner` may not be
-        // ready yet, so the actual call is made on a freshly cloned handle
-        // rather than risking a `poll_ready`-less call on `self.inner`.
-        let mut inner = self.inner.clone();
-        std::mem::swap(&mut self.inner, &mut inner);
-
-        Box::pin(async move {
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
             match authenticate(&sessions, request.uri().path(), request.headers()).await {
-                Ok(()) => inner.call(request).await,
+                Ok(Some(session)) => {
+                    request.extensions_mut().insert(session);
+                    inner.call(request).await
+                }
+                Ok(None) => inner.call(request).await,
                 Err(status) => Ok(status.into_http()),
             }
-        })
     }
 }
 
@@ -88,20 +83,22 @@ where
 ///
 /// This is where the login/register exception lives: `path` is checked
 /// against [`UNAUTHENTICATED_PATHS`] first, and only RPCs outside that list
-/// go on to require a valid token.
+/// go on to require a valid token. Returns the authenticated [`Session`] so
+/// [`AuthMiddleware::call`] can stash it in the request's extensions for
+/// handlers to read (see [`session`]); exempt paths return `None`.
 async fn authenticate(
     sessions: &Arc<dyn SessionsService>,
     path: &str,
     headers: &HeaderMap,
-) -> Result<(), Status> {
+) -> Result<Option<Session>, Status> {
     if UNAUTHENTICATED_PATHS.contains(&path) {
-        return Ok(());
+        return Ok(None);
     }
 
     let token = header_bearer_token(headers)?;
 
     match sessions.fetch_by_token(token).await {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(session)) => Ok(Some(session)),
         Ok(None) => Err(Status::unauthenticated("invalid authorization token")),
         Err(err) => {
             tracing::error!("failed to authenticate request: {err}");
@@ -120,22 +117,15 @@ fn header_bearer_token(headers: &HeaderMap) -> Result<&str, Status> {
         .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
 }
 
-/// Extracts the bearer token carried by `request`'s `authorization`
-/// metadata, failing with `UNAUTHENTICATED` if it's missing or malformed.
-///
-/// Unlike [`authenticate`], this doesn't check the token against a session:
-/// by the time a handler runs, [`AuthMiddleware`] has already done that (or
-/// the RPC is exempt). It's for handlers, like `Users::logout`, that need
-/// the token's value itself rather than just proof it's valid.
-pub fn bearer_token<T>(request: &tonic::Request<T>) -> Result<&str, Status> {
+/// Retrieves the [`Session`] [`AuthMiddleware`] authenticated `request`
+/// against, failing with `UNAUTHENTICATED` if it's missing — which only
+/// happens for a handler on one of [`UNAUTHENTICATED_PATHS`], since every
+/// other RPC is guaranteed a session by the time it runs.
+pub fn session<T>(request: &tonic::Request<T>) -> Result<&Session, Status> {
     request
-        .metadata()
-        .get("authorization")
-        .ok_or_else(|| Status::unauthenticated("missing authorization token"))?
-        .to_str()
-        .map_err(|_| Status::unauthenticated("malformed authorization token"))?
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| Status::unauthenticated("malformed authorization token"))
+        .extensions()
+        .get::<Session>()
+        .ok_or_else(|| Status::unauthenticated("missing authorization token"))
 }
 
 #[cfg(test)]
@@ -151,11 +141,15 @@ mod tests {
 
     #[tokio::test]
     async fn authenticate_accepts_a_request_with_a_valid_token() {
+        let session = FakeSession::new().with_token("valid-token").build();
         let mut sessions = MockSessionsService::new();
         sessions
             .expect_fetch_by_token()
             .withf(|token| token == "valid-token")
-            .returning(|_| Ok(Some(FakeSession::new().build())));
+            .returning({
+                let session = session.clone();
+                move |_| Ok(Some(session.clone()))
+            });
         let sessions: Arc<dyn SessionsService> = Arc::new(sessions);
 
         let result = authenticate(
@@ -165,7 +159,7 @@ mod tests {
         )
         .await;
 
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some(session));
     }
 
     #[tokio::test]
@@ -206,7 +200,7 @@ mod tests {
 
         let result = authenticate(&sessions, "/users.Users/CreateUser", &HeaderMap::new()).await;
 
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None);
     }
 
     #[tokio::test]
@@ -215,6 +209,6 @@ mod tests {
 
         let result = authenticate(&sessions, "/users.Users/Login", &HeaderMap::new()).await;
 
-        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None);
     }
 }
