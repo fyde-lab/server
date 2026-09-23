@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
 use domains::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
+use domains::status;
 use domains::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
@@ -64,6 +65,7 @@ async fn main() {
         .layer(AuthLayer::new(sessions_service.clone()))
         .add_service(users::server(users_service, sessions_service))
         .add_service(changelog::server(changelog_service))
+        .add_service(status::server())
         .serve(grpc_addr);
 
     tracing::info!("gRPC listening on {grpc_addr}");

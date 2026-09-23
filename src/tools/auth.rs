@@ -12,9 +12,17 @@ use crate::domains::sessions::{Session, SessionsService};
 
 /// gRPC method paths exempt from authentication: `create_user` and `login`
 /// are how a caller establishes a session in the first place, so requiring
-/// one first would be circular. Every other RPC, in every domain, must
+/// one first would be circular, and the standard gRPC health checking
+/// protocol (`grpc.health.v1.Health`, served by `domains::status`) must be
+/// reachable before a session exists at all, to let a caller test
+/// reachability up front. Every other RPC, in every domain, must
 /// authenticate.
-const UNAUTHENTICATED_PATHS: [&str; 2] = ["/users.Users/CreateUser", "/users.Users/Login"];
+const UNAUTHENTICATED_PATHS: [&str; 4] = [
+    "/users.Users/CreateUser",
+    "/users.Users/Login",
+    "/grpc.health.v1.Health/Check",
+    "/grpc.health.v1.Health/Watch",
+];
 
 /// Authenticates every gRPC call against an active session before it
 /// reaches its handler. Wired into the server once, in `main.rs`, via
