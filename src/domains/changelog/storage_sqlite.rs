@@ -21,8 +21,9 @@ pub trait ChangelogStorage: Send + Sync {
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()>;
 
     /// Lists up to `limit` entries with an id greater than or equal to
-    /// `id`, oldest first.
-    async fn list_since(&self, id: Uuid, limit: i64) -> Result<Vec<ChangelogEntry>>;
+    /// `id`, oldest first. `None` lists from the beginning of the
+    /// changelog.
+    async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>>;
 }
 
 /// A [`ChangelogStorage`] backed by a SQLite database.
@@ -52,12 +53,12 @@ impl ChangelogStorage for SqliteChangelogStorage {
         Ok(())
     }
 
-    async fn list_since(&self, id: Uuid, limit: i64) -> Result<Vec<ChangelogEntry>> {
+    async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>> {
         let rows = sqlx::query(
             "SELECT id, encrypted_content FROM changelog
              WHERE id >= ? ORDER BY id ASC LIMIT ?",
         )
-        .bind(id.to_string())
+        .bind(id.unwrap_or(Uuid::nil()).to_string())
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -100,7 +101,7 @@ mod tests {
 
         storage.insert(&inserted).await.unwrap();
 
-        let page = storage.list_since(Uuid::nil(), 10).await.unwrap();
+        let page = storage.list_since(None, 10).await.unwrap();
 
         assert_eq!(page, vec![inserted]);
     }
@@ -113,7 +114,7 @@ mod tests {
         let second = entry(Uuid::from_u128(first.id.as_u128() + 1), b"two");
         storage.insert(&second).await.unwrap();
 
-        let page = storage.list_since(second.id, 10).await.unwrap();
+        let page = storage.list_since(Some(second.id), 10).await.unwrap();
 
         assert_eq!(page, vec![second]);
     }
@@ -129,7 +130,10 @@ mod tests {
                 .unwrap();
         }
 
-        let page = storage.list_since(Uuid::from_u128(base), 2).await.unwrap();
+        let page = storage
+            .list_since(Some(Uuid::from_u128(base)), 2)
+            .await
+            .unwrap();
 
         assert_eq!(page.len(), 2);
     }

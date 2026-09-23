@@ -40,10 +40,11 @@ pub trait Service: Send + Sync {
     /// first: replays persisted history first, then continues with entries
     /// recorded live. Subscribes before reading history so nothing recorded
     /// during the replay is missed, and skips anything already covered by
-    /// the replay once the live tail starts. Pass [`Uuid::nil`] to consume
-    /// from the beginning of the changelog.
+    /// the replay once the live tail starts. Pass `None` to consume from the
+    /// beginning of the changelog — e.g. the first time an app starts and
+    /// has no cursor yet.
     async fn consume_since(
         &self,
-        id: Uuid,
+        id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
 }

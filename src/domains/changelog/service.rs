@@ -41,12 +41,12 @@ impl DefaultService {
     }
 
     /// Lists up to `limit` entries with an id greater than or equal to
-    /// `id`, oldest first. Used internally by [`Self::consume_since`] to
-    /// build its replay portion; unlike the old client-facing
-    /// `ListEventsSince` RPC, an `id` that doesn't (yet) exist is not an
-    /// error, it just yields nothing. `limit` of `0` falls back to
-    /// [`DEFAULT_PAGE_SIZE`].
-    async fn list_since(&self, id: Uuid, limit: u32) -> Result<Vec<ChangelogEntry>> {
+    /// `id`, oldest first, or from the beginning of the changelog when `id`
+    /// is `None`. Used internally by [`Self::consume_since`] to build its
+    /// replay portion; unlike the old client-facing `ListEventsSince` RPC,
+    /// an `id` that doesn't (yet) exist is not an error, it just yields
+    /// nothing. `limit` of `0` falls back to [`DEFAULT_PAGE_SIZE`].
+    async fn list_since(&self, id: Option<Uuid>, limit: u32) -> Result<Vec<ChangelogEntry>> {
         let limit = match limit {
             0 => DEFAULT_PAGE_SIZE,
             limit => limit.min(MAX_PAGE_SIZE),
@@ -78,7 +78,7 @@ impl Service for DefaultService {
 
     async fn consume_since(
         &self,
-        id: Uuid,
+        id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
         let live = self.events.subscribe();
 
@@ -94,7 +94,7 @@ impl Service for DefaultService {
             // id is guaranteed to be strictly greater than it and to skip
             // no real id in between — it doesn't need to be a valid UUIDv7
             // itself, it's only ever used as a query bound.
-            next = Uuid::from_u128(last.id.as_u128().wrapping_add(1));
+            next = Some(Uuid::from_u128(last.id.as_u128().wrapping_add(1)));
             history.extend(page);
         }
         let last_history_id = history.last().map(|entry| entry.id);
@@ -104,7 +104,7 @@ impl Service for DefaultService {
             Ok(entry) => {
                 let passes = match last_history_id {
                     Some(last) => entry.id > last,
-                    None => entry.id >= id,
+                    None => id.is_none_or(|id| entry.id >= id),
                 };
                 passes.then_some(Ok(entry))
             }
@@ -203,13 +203,13 @@ mod tests {
         let returned_entries = entries.clone();
         storage
             .expect_list_since()
-            .with(eq(id), eq(10i64))
+            .with(eq(Some(id)), eq(10i64))
             .times(1)
             .return_once(move |_, _| Ok(returned_entries));
 
         // Run
         let page = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(id, 10)
+            .list_since(Some(id), 10)
             .await
             .unwrap();
 
@@ -229,13 +229,13 @@ mod tests {
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(id), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(Some(id)), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
 
         // Run
         DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(id, 0)
+            .list_since(Some(id), 0)
             .await
             .unwrap();
     }
@@ -252,13 +252,13 @@ mod tests {
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(id), eq(MAX_PAGE_SIZE as i64))
+            .with(eq(Some(id)), eq(MAX_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
 
         // Run
         DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(id, MAX_PAGE_SIZE + 500)
+            .list_since(Some(id), MAX_PAGE_SIZE + 500)
             .await
             .unwrap();
     }
@@ -284,21 +284,21 @@ mod tests {
         let (page_one_first, page_one_second) = (first.clone(), second.clone());
         storage
             .expect_list_since()
-            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(move |_, _| Ok(vec![page_one_first, page_one_second]));
 
         let page_two_entry = third.clone();
         storage
             .expect_list_since()
-            .with(eq(third.id()), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(Some(third.id())), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(move |_, _| Ok(vec![page_two_entry]));
 
         storage
             .expect_list_since()
             .with(
-                eq(Uuid::from_u128(third.id().as_u128() + 1)),
+                eq(Some(Uuid::from_u128(third.id().as_u128() + 1))),
                 eq(DEFAULT_PAGE_SIZE as i64),
             )
             .times(1)
@@ -306,7 +306,7 @@ mod tests {
 
         // Run
         let mut stream = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .consume_since(Uuid::nil())
+            .consume_since(None)
             .await
             .unwrap();
         let replayed_first = stream.next().await.unwrap().unwrap();
@@ -337,13 +337,13 @@ mod tests {
         let history_entry = replayed_entry.clone();
         storage
             .expect_list_since()
-            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(move |_, _| Ok(vec![history_entry]));
         storage
             .expect_list_since()
             .with(
-                eq(Uuid::from_u128(replayed_entry.id().as_u128() + 1)),
+                eq(Some(Uuid::from_u128(replayed_entry.id().as_u128() + 1))),
                 eq(DEFAULT_PAGE_SIZE as i64),
             )
             .times(1)
@@ -360,7 +360,7 @@ mod tests {
 
         // Run
         let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
-        let mut stream = service.consume_since(Uuid::nil()).await.unwrap();
+        let mut stream = service.consume_since(None).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
             .record(live_entry.encrypted_content().to_vec())
@@ -382,7 +382,7 @@ mod tests {
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(Uuid::nil()), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
         storage.expect_insert().returning(|_| Ok(()));
@@ -390,7 +390,7 @@ mod tests {
 
         // Run
         let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
-        let mut stream = service.consume_since(Uuid::nil()).await.unwrap();
+        let mut stream = service.consume_since(None).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
             service.record(i.to_string().into_bytes()).await.unwrap();

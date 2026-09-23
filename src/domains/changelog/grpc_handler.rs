@@ -59,14 +59,16 @@ impl Changelog for GrpcService {
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
         let id = request.into_inner().id;
         let id = if id.is_empty() {
-            Uuid::nil()
+            None
         } else {
-            Uuid::parse_str(&id)
-                .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))?
+            Some(
+                Uuid::parse_str(&id)
+                    .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))?,
+            )
         };
 
         let stream = self.service.consume_since(id).await.map_err(|err| {
-            tracing::error!("failed to consume changelog since {id}: {err}");
+            tracing::error!("failed to consume changelog since {id:?}: {err}");
             Status::internal("failed to consume changelog")
         })?;
 
