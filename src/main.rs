@@ -13,7 +13,7 @@ use domains::status;
 use domains::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
-use tools::password::{DefaultPasswordHasher, PasswordHasher};
+use tools::opaque::{DefaultOpaqueServer, OpaqueServer};
 use tools::sqlite;
 use tools::token::{DefaultTokenProvider, TokenProvider};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
@@ -34,7 +34,11 @@ async fn main() {
     let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
     let token_provider: Arc<dyn TokenProvider> = Arc::new(DefaultTokenProvider);
     let clock_provider: Arc<dyn ClockProvider> = Arc::new(DefaultClockProvider);
-    let password_hasher: Arc<dyn PasswordHasher> = Arc::new(DefaultPasswordHasher);
+
+    let server_setup = tools::opaque::load_or_create_server_setup(&pool)
+        .await
+        .expect("failed to load or create the OPAQUE server setup");
+    let opaque: Arc<dyn OpaqueServer> = Arc::new(DefaultOpaqueServer::new(server_setup));
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
     let changelog_service: Arc<dyn changelog::Service> = Arc::new(DefaultChangelogService::new(
@@ -57,7 +61,7 @@ async fn main() {
         uuid_provider,
         sessions_service.clone(),
         clock_provider,
-        password_hasher,
+        opaque,
     ));
 
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();

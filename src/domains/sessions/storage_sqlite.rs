@@ -139,11 +139,11 @@ mod tests {
     /// `sessions.user_id` foreign key.
     async fn insert_user(pool: &SqlitePool, id: Uuid) {
         sqlx::query(
-            "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, created_at) VALUES (?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(format!("user-{id}"))
-        .bind("hash")
+        .bind(vec![1u8, 2, 3])
         .bind(1_700_000_000_i64)
         .execute(pool)
         .await

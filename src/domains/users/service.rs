@@ -1,34 +1,38 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
-use crate::tools::password::PasswordHasher;
+use crate::tools::opaque::OpaqueServer;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
     LoggedInUser, NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage,
 };
 
-// A fixed, unguessable-by-configuration password whose hash is computed
-// once per service instance and reused as the verification target for
-// unknown usernames. This keeps the hashing work (and thus the response
-// time) for a login attempt the same whether or not the username exists,
-// closing a timing side channel that would otherwise let an attacker
-// enumerate registered usernames.
-const DUMMY_LOGIN_PASSWORD: &str = "fyde-login-timing-mitigation-dummy-password";
+/// Protocol state accumulated by `start_login`, round-tripped back through
+/// `finish_login` via the `login_id` handle returned to the caller. Kept
+/// in-memory only, never persisted: it's meaningless across a restart, and
+/// each entry is consumed at most once, by whichever `finish_login` call
+/// names its `login_id` first.
+struct PendingLogin {
+    username: String,
+    opaque_state: Vec<u8>,
+}
 
-/// The default [`UsersService`] implementation: hashes and verifies
-/// passwords and generates user ids, delegating persistence to an injected
-/// [`UsersStorage`].
+/// The default [`UsersService`] implementation: drives the server side of
+/// the OPAQUE registration/login exchange through an injected
+/// [`OpaqueServer`] and generates user ids, delegating persistence to an
+/// injected [`UsersStorage`].
 pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     sessions: Arc<dyn SessionsService>,
     clock_provider: Arc<dyn ClockProvider>,
-    password_hasher: Arc<dyn PasswordHasher>,
-    dummy_password_hash: OnceLock<String>,
+    opaque: Arc<dyn OpaqueServer>,
+    pending_logins: Mutex<HashMap<String, PendingLogin>>,
 }
 
 impl DefaultUsersService {
@@ -37,51 +41,44 @@ impl DefaultUsersService {
         uuid_provider: Arc<dyn UuidProvider>,
         sessions: Arc<dyn SessionsService>,
         clock_provider: Arc<dyn ClockProvider>,
-        password_hasher: Arc<dyn PasswordHasher>,
+        opaque: Arc<dyn OpaqueServer>,
     ) -> Self {
         Self {
             storage,
             uuid_provider,
             sessions,
             clock_provider,
-            password_hasher,
-            dummy_password_hash: OnceLock::new(),
+            opaque,
+            pending_logins: Mutex::new(HashMap::new()),
         }
-    }
-
-    fn dummy_password_hash(&self) -> String {
-        self.dummy_password_hash
-            .get_or_init(|| {
-                self.password_hasher
-                    .hash(DUMMY_LOGIN_PASSWORD)
-                    .expect("hashing the static dummy password cannot fail")
-            })
-            .clone()
     }
 }
 
 #[async_trait]
 impl UsersService for DefaultUsersService {
-    async fn create(&self, user: NewUser) -> Result<LoggedInUser> {
+    async fn start_registration(&self, username: &str, opaque_request: &[u8]) -> Result<Vec<u8>> {
+        self.opaque
+            .registration_start(username.as_bytes(), opaque_request)
+            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
+    }
+
+    async fn finish_registration(&self, new_user: NewUser) -> Result<LoggedInUser> {
         let NewUser {
             username,
-            password,
+            opaque_upload,
             device_name,
             encrypted_master_key,
-        } = user;
+        } = new_user;
 
-        // Password hashing is CPU-intensive by design; run it on a blocking
-        // thread so it doesn't stall the async runtime.
-        let password_hasher = self.password_hasher.clone();
-        let password_hash = tokio::task::spawn_blocking(move || password_hasher.hash(&password))
-            .await
-            .map_err(|err| UsersError::Storage(format!("password hashing task panicked: {err}")))?
-            .map_err(|err| UsersError::Storage(format!("failed to hash password: {err}")))?;
+        let opaque_record = self
+            .opaque
+            .registration_finish(&opaque_upload)
+            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
         let user = User {
             id: self.uuid_provider.generate(),
             username,
-            password_hash,
+            opaque_record,
             encrypted_master_key,
             created_at: self.clock_provider.now(),
         };
@@ -104,33 +101,58 @@ impl UsersService for DefaultUsersService {
         self.storage.fetch_by_username(username).await
     }
 
-    async fn login(
+    async fn start_login(
         &self,
         username: &str,
-        password: &str,
-        device_name: &str,
-    ) -> Result<LoggedInUser> {
+        opaque_request: &[u8],
+    ) -> Result<(String, Vec<u8>)> {
         let user = self.fetch_by_username(username).await?;
 
-        let password = password.to_string();
-        let hash = user
-            .as_ref()
-            .map(|user| user.password_hash.clone())
-            .unwrap_or_else(|| self.dummy_password_hash());
+        let (response, opaque_state) = self
+            .opaque
+            .login_start(
+                username.as_bytes(),
+                user.as_ref().map(|user| user.opaque_record.as_slice()),
+                opaque_request,
+            )
+            .map_err(|err| UsersError::Storage(format!("failed to start login: {err}")))?;
 
-        let password_hasher = self.password_hasher.clone();
-        let valid_password =
-            tokio::task::spawn_blocking(move || password_hasher.verify(&password, &hash))
-                .await
-                .map_err(|err| {
-                    UsersError::Storage(format!("password verification task panicked: {err}"))
-                })?
-                .map_err(|err| UsersError::Storage(format!("failed to verify password: {err}")))?;
+        let login_id = self.uuid_provider.generate().to_string();
+        self.pending_logins.lock().unwrap().insert(
+            login_id.clone(),
+            PendingLogin {
+                username: username.to_string(),
+                opaque_state,
+            },
+        );
 
-        let user = match user {
-            Some(user) if valid_password => user,
-            _ => return Err(UsersError::InvalidCredentials),
-        };
+        Ok((login_id, response))
+    }
+
+    async fn finish_login(
+        &self,
+        login_id: &str,
+        opaque_upload: &[u8],
+        device_name: &str,
+    ) -> Result<LoggedInUser> {
+        let pending = self
+            .pending_logins
+            .lock()
+            .unwrap()
+            .remove(login_id)
+            .ok_or(UsersError::InvalidCredentials)?;
+
+        self.opaque
+            .login_finish(&pending.opaque_state, opaque_upload)
+            .map_err(|_| UsersError::InvalidCredentials)?;
+
+        // Re-fetches rather than reusing anything cached from `start_login`:
+        // guards against the (unlikely, but not impossible) case of the
+        // account having been removed in between the two calls.
+        let user = self
+            .fetch_by_username(&pending.username)
+            .await?
+            .ok_or(UsersError::InvalidCredentials)?;
 
         let session = self
             .sessions
@@ -152,32 +174,66 @@ mod tests {
     use crate::domains::users::FakeUser;
     use crate::domains::users::storage_sqlite::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
-    use crate::tools::password::MockPasswordHasher;
+    use crate::tools::opaque::MockOpaqueServer;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
+    fn service(
+        storage: MockUsersStorage,
+        uuid_provider: MockUuidProvider,
+        sessions: MockSessionsService,
+        clock_provider: MockClockProvider,
+        opaque: MockOpaqueServer,
+    ) -> DefaultUsersService {
+        DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(sessions),
+            Arc::new(clock_provider),
+            Arc::new(opaque),
+        )
+    }
+
     #[tokio::test]
-    async fn creates_a_user_successfully() {
-        // Init
+    async fn start_registration_delegates_to_the_opaque_server() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+        opaque
+            .expect_registration_start()
+            .withf(|credential_identifier, request| {
+                credential_identifier == b"alice" && request == b"the-request"
+            })
+            .times(1)
+            .returning(|_, _| Ok(b"the-response".to_vec()));
+
+        let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_registration("alice", b"the-request")
+            .await
+            .unwrap();
+
+        assert_eq!(response, b"the-response");
+    }
+
+    #[tokio::test]
+    async fn finish_registration_creates_a_user_successfully() {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
         let mut clock_provider = MockClockProvider::new();
-        let mut password_hasher = MockPasswordHasher::new();
+        let mut opaque = MockOpaqueServer::new();
 
-        // Variables
-        let user_clear_password = "correct horse battery staple".to_string();
         let user = FakeUser::new().build();
         let session = FakeSession::new().with_user_id(user.id()).build();
 
-        // Mocks
-        let password_hash = user.password_hash.clone();
-        password_hasher
-            .expect_hash()
-            .with(eq(user_clear_password.clone()))
+        let finished_record = user.opaque_record().to_vec();
+        opaque
+            .expect_registration_finish()
+            .withf(|upload| upload == b"the-upload")
             .times(1)
-            .return_once(move |_| Ok(password_hash.clone()));
-
+            .return_once(move |_| Ok(finished_record));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -202,80 +258,34 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        // Run
-        let created = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .create(NewUser {
-            username: user.username().to_string(),
-            password: user_clear_password,
-            device_name: session.name().to_string(),
-            encrypted_master_key: user.encrypted_master_key().to_vec(),
-        })
-        .await
-        .unwrap();
+        let created = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: user.username().to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: session.name().to_string(),
+                encrypted_master_key: user.encrypted_master_key().to_vec(),
+            })
+            .await
+            .unwrap();
 
-        // Asserts
         assert_eq!(created.user, user);
     }
 
     #[tokio::test]
-    async fn fetching_an_unknown_username_returns_none() {
-        // Init
-        let mut storage = MockUsersStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let sessions = MockSessionsService::new();
-        let clock_provider = MockClockProvider::new();
-        let password_hasher = MockPasswordHasher::new();
-
-        // Mocks
-        storage
-            .expect_fetch_by_username()
-            .with(eq("nobody"))
-            .times(1)
-            .return_once(|_| Ok(None));
-
-        // Run
-        let fetched = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .fetch_by_username("nobody")
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(fetched, None);
-    }
-
-    #[tokio::test]
-    async fn rejects_a_duplicate_username() {
-        // Init
+    async fn finish_registration_rejects_a_duplicate_username() {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
         let mut clock_provider = MockClockProvider::new();
-        let mut password_hasher = MockPasswordHasher::new();
+        let mut opaque = MockOpaqueServer::new();
 
-        // Variables
-        let user_clear_password = "correct horse battery staple".to_string();
         let user = FakeUser::new().build();
 
-        // Mocks
-        let password_hash = user.password_hash.clone();
-        password_hasher
-            .expect_hash()
-            .with(eq(user_clear_password.clone()))
+        let finished_record = user.opaque_record().to_vec();
+        opaque
+            .expect_registration_finish()
             .times(1)
-            .return_once(move |_| Ok(password_hash.clone()));
-
+            .return_once(move |_| Ok(finished_record));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -284,64 +294,156 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
-
         storage
             .expect_insert()
             .with(eq(user.clone()))
             .times(1)
             .return_const(Err(UsersError::UsernameTaken));
 
-        // Run
-        let err = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .create(NewUser {
-            username: user.username().to_string(),
-            password: user_clear_password,
-            device_name: "some session name".to_string(),
-            encrypted_master_key: user.encrypted_master_key().to_vec(),
-        })
-        .await
-        .unwrap_err();
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: user.username().to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "some session name".to_string(),
+                encrypted_master_key: user.encrypted_master_key().to_vec(),
+            })
+            .await
+            .unwrap_err();
 
-        // Asserts
         assert!(matches!(err, UsersError::UsernameTaken));
     }
 
     #[tokio::test]
-    async fn logs_in_success() {
-        // Init
+    async fn fetching_an_unknown_username_returns_none() {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
-        let mut sessions = MockSessionsService::new();
+        let sessions = MockSessionsService::new();
         let clock_provider = MockClockProvider::new();
-        let mut password_hasher = MockPasswordHasher::new();
+        let opaque = MockOpaqueServer::new();
 
-        // Variables
-        let user_clear_password = "correct horse battery staple".to_string();
-        let user = FakeUser::new().build();
-        let session = FakeSession::new().with_user_id(user.id).build();
+        storage
+            .expect_fetch_by_username()
+            .with(eq("nobody"))
+            .times(1)
+            .return_once(|_| Ok(None));
 
-        // Mocks
+        let fetched = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .fetch_by_username("nobody")
+            .await
+            .unwrap();
+
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn start_login_passes_the_users_record_to_the_opaque_server() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_username("alice").build();
         let returned_user = user.clone();
         storage
             .expect_fetch_by_username()
-            .with(eq(user.username.clone()))
+            .with(eq("alice"))
             .times(1)
             .return_once(move |_| Ok(Some(returned_user)));
 
-        password_hasher
-            .expect_verify()
-            .with(
-                eq(user_clear_password.clone()),
-                eq(user.password_hash.clone()),
-            )
+        let expected_record = user.opaque_record().to_vec();
+        opaque
+            .expect_login_start()
+            .withf(move |credential_identifier, record, request| {
+                credential_identifier == b"alice"
+                    && *record == Some(expected_record.as_slice())
+                    && request == b"the-request"
+            })
             .times(1)
-            .returning(|_, _| Ok(true));
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+
+        let (login_id, response) =
+            service(storage, uuid_provider, sessions, clock_provider, opaque)
+                .start_login("alice", b"the-request")
+                .await
+                .unwrap();
+
+        assert!(!login_id.is_empty());
+        assert_eq!(response, b"the-response");
+    }
+
+    #[tokio::test]
+    async fn start_login_passes_no_record_for_an_unknown_username() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        storage
+            .expect_fetch_by_username()
+            .with(eq("nobody"))
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        opaque
+            .expect_login_start()
+            .withf(|_, record, _| record.is_none())
+            .times(1)
+            .returning(|_, _, _| Ok((b"fake-response".to_vec(), b"fake-state".to_vec())));
+
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+
+        let (login_id, response) =
+            service(storage, uuid_provider, sessions, clock_provider, opaque)
+                .start_login("nobody", b"the-request")
+                .await
+                .unwrap();
+
+        assert!(!login_id.is_empty());
+        assert_eq!(response, b"fake-response");
+    }
+
+    #[tokio::test]
+    async fn finish_login_completes_a_login_started_by_start_login() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_username("alice").build();
+        let session = FakeSession::new().with_user_id(user.id()).build();
+
+        storage
+            .expect_fetch_by_username()
+            .with(eq("alice"))
+            .times(2)
+            .returning({
+                let user = user.clone();
+                move |_| Ok(Some(user.clone()))
+            });
+        opaque
+            .expect_login_start()
+            .times(1)
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        opaque
+            .expect_login_finish()
+            .withf(|state, finalization| state == b"the-state" && finalization == b"the-upload")
+            .times(1)
+            .returning(|_, _| Ok(()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
 
         let created_session = session.clone();
         sessions
@@ -353,116 +455,125 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        // Run
-        let logged_in = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .login(&user.username, &user_clear_password, session.name())
-        .await
-        .unwrap();
+        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
 
-        // Asserts
+        let logged_in = service
+            .finish_login(&login_id, b"the-upload", session.name())
+            .await
+            .unwrap();
+
         assert_eq!(logged_in.user, user);
         assert_eq!(logged_in.session, session);
     }
 
     #[tokio::test]
-    async fn rejects_an_incorrect_password() {
-        // Init
-        let mut storage = MockUsersStorage::new();
+    async fn finish_login_rejects_an_unknown_login_id() {
+        let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
         let clock_provider = MockClockProvider::new();
-        let mut password_hasher = MockPasswordHasher::new();
+        // No `expect_login_finish()` set up: the mock panics if it's
+        // called, proving an unknown `login_id` never reaches the OPAQUE
+        // server at all.
+        let opaque = MockOpaqueServer::new();
 
-        // Variables
-        let user = FakeUser::new().build();
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_login("unknown-login-id", b"the-upload", "device")
+            .await
+            .unwrap_err();
 
-        // Mocks
-        let returned_user = user.clone();
-        storage
-            .expect_fetch_by_username()
-            .with(eq(user.username.clone()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_user)));
-
-        password_hasher
-            .expect_verify()
-            .with(eq("wrong password"), eq(user.password_hash.clone()))
-            .times(1)
-            .return_once(|_, _| Ok(false));
-
-        // An incorrect password never reaches sessions creation.
-        // Run
-        let err = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .login(&user.username, "wrong password", "device")
-        .await
-        .unwrap_err();
-
-        // Asserts
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
 
     #[tokio::test]
-    async fn rejects_a_password_for_an_unknown_username() {
-        // Init
+    async fn finish_login_rejects_when_opaque_verification_fails() {
         let mut storage = MockUsersStorage::new();
-        let uuid_provider = MockUuidProvider::new();
+        let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
         let clock_provider = MockClockProvider::new();
-        let mut password_hasher = MockPasswordHasher::new();
+        let mut opaque = MockOpaqueServer::new();
 
-        // Mocks
         storage
             .expect_fetch_by_username()
-            .with(eq("nobody"))
+            .with(eq("alice"))
             .times(1)
-            .return_once(|_| Ok(None));
-
-        password_hasher
-            .expect_hash()
-            .with(eq(DUMMY_LOGIN_PASSWORD))
+            .return_once(|_| Ok(Some(FakeUser::new().with_username("alice").build())));
+        opaque
+            .expect_login_start()
             .times(1)
-            .return_once(|_| Ok("random-password-hashed".to_string()));
-
-        // Its return value doesn't matter: `login` rejects an unknown
-        // username unconditionally, without even looking at it result.
-        // It's almose impossible that the user password input match the random password
-        // feed to the hasher but even if it match we don't look at the result. Returning `true` here proves that.
-        password_hasher
-            .expect_verify()
-            .with(eq("whatever"), eq("random-password-hashed"))
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        opaque
+            .expect_login_finish()
             .times(1)
-            .return_once(|_, _| Ok(true));
+            .returning(|_, _| Err(crate::tools::opaque::OpaqueError::InvalidLogin));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
 
-        // No user found, so login never reaches sessions, the uuid
-        // provider, or the clock provider: no expectations set up on any
-        // of them, so they panic if called, which is how this test proves
-        // they aren't.
+        // A failed OPAQUE verification never reaches sessions creation: no
+        // expectation set up on it, so it panics if called.
+        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
 
-        // Run
-        let err = DefaultUsersService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(sessions),
-            Arc::new(clock_provider),
-            Arc::new(password_hasher),
-        )
-        .login("nobody", "whatever", "device")
-        .await
-        .unwrap_err();
+        let err = service
+            .finish_login(&login_id, b"wrong-upload", "device")
+            .await
+            .unwrap_err();
 
-        // Asserts
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn finish_login_consumes_the_login_id_so_it_cannot_be_reused() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_username("alice").build();
+        storage
+            .expect_fetch_by_username()
+            .with(eq("alice"))
+            .times(2)
+            .returning({
+                let user = user.clone();
+                move |_| Ok(Some(user.clone()))
+            });
+        opaque
+            .expect_login_start()
+            .times(1)
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        // Exactly one successful verification: the second `finish_login`
+        // call must be rejected before ever reaching the OPAQUE server
+        // again.
+        opaque
+            .expect_login_finish()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+        sessions
+            .expect_create()
+            .times(1)
+            .returning(move |_| Ok(FakeSession::new().with_user_id(user.id()).build()));
+
+        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
+
+        service
+            .finish_login(&login_id, b"the-upload", "device")
+            .await
+            .unwrap();
+        let err = service
+            .finish_login(&login_id, b"the-upload", "device")
+            .await
+            .unwrap_err();
+
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
 }

@@ -25,26 +25,50 @@ pub enum UsersError {
 
 pub type Result<T> = std::result::Result<T, UsersError>;
 
-/// Manages storage and authentication of user accounts.
+/// Manages storage and authentication of user accounts through the OPAQUE
+/// asymmetric password-authenticated key exchange protocol (see
+/// [`crate::tools::opaque`]). Registration and login are each a two-step
+/// exchange split across two trait methods — `start_*`/`finish_*` — because
+/// OPAQUE requires a response from the other party before the final
+/// message of either exchange can be computed; the server never receives
+/// anything password-equivalent at any point.
 #[async_trait]
 pub trait UsersService: Send + Sync {
-    /// Creates a new user, hashing `password` with Argon2id (OWASP's
-    /// recommended algorithm and parameters for password storage) before it
-    /// is persisted, and opens a new session for the device named
-    /// `user.device_name`. Fails with [`UsersError::UsernameTaken`] if the
-    /// username is already in use.
-    async fn create(&self, user: NewUser) -> Result<LoggedInUser>;
+    /// Computes the server's registration response for `username` from the
+    /// client's serialized OPAQUE `RegistrationRequest`. Stateless: reveals
+    /// nothing about whether `username` is already taken, and nothing needs
+    /// to be persisted or correlated with the later `finish_registration`
+    /// call.
+    async fn start_registration(&self, username: &str, opaque_request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Turns `user.opaque_upload` into the OPAQUE registration record
+    /// persisted in place of a password hash, and opens a new session for
+    /// the device named `user.device_name`. Fails with
+    /// [`UsersError::UsernameTaken`] if the username is already in use.
+    async fn finish_registration(&self, user: NewUser) -> Result<LoggedInUser>;
 
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
-    /// Verifies `password` against the stored hash for `username` and opens
-    /// a new session for the device named `device_name`, returning both on
-    /// success or [`UsersError::InvalidCredentials`] if they don't match.
-    async fn login(
+    /// Computes the server's credential response for `username` from the
+    /// client's serialized OPAQUE `CredentialRequest`, returning it
+    /// alongside a `login_id` correlating this call with the matching
+    /// `finish_login` call. Indistinguishable whether or not `username` is
+    /// registered.
+    async fn start_login(&self, username: &str, opaque_request: &[u8])
+    -> Result<(String, Vec<u8>)>;
+
+    /// Verifies the client's final OPAQUE login message against the state
+    /// produced by the `start_login` call identified by `login_id`, and
+    /// opens a new session for the device named `device_name` on success.
+    /// `login_id` is single-use: consumed by this call whether it succeeds
+    /// or fails. Fails with [`UsersError::InvalidCredentials`] if
+    /// `login_id` is unknown/already used, or the credentials don't check
+    /// out.
+    async fn finish_login(
         &self,
-        username: &str,
-        password: &str,
+        login_id: &str,
+        opaque_upload: &[u8],
         device_name: &str,
     ) -> Result<LoggedInUser>;
 }

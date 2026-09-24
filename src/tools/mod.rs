@@ -1,6 +1,6 @@
 pub mod auth;
 pub mod clock;
-pub mod password;
+pub mod opaque;
 pub mod sqlite;
 pub mod token;
 pub mod uuid;

@@ -9,9 +9,12 @@ use crate::domains::sessions::Session;
 pub struct User {
     pub(super) id: Uuid,
     pub(super) username: String,
-    /// An Argon2id hash of the user's password (see OWASP's Password
-    /// Storage Cheat Sheet). Never exposed by the API.
-    pub(super) password_hash: String,
+    /// The account's OPAQUE registration record (an `opaque-ke`
+    /// `RegistrationUpload`, serialized), persisted in place of a password
+    /// hash. Opaque to the server: never inspected outside the OPAQUE
+    /// protocol exchange itself, which only ever needs it as an opaque
+    /// blob — see [`crate::tools::opaque`].
+    pub(super) opaque_record: Vec<u8>,
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// stored and returned as-is, never inspected or decrypted here.
     pub(super) encrypted_master_key: Vec<u8>,
@@ -27,6 +30,10 @@ impl User {
         &self.username
     }
 
+    pub fn opaque_record(&self) -> &[u8] {
+        &self.opaque_record
+    }
+
     pub fn encrypted_master_key(&self) -> &[u8] {
         &self.encrypted_master_key
     }
@@ -36,13 +43,16 @@ impl User {
     }
 }
 
-/// A new user to be created by the users service.
+/// A new user to be created by the users service, once the client has
+/// driven OPAQUE registration to its final step (see
+/// [`super::UsersService::finish_registration`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewUser {
     pub username: String,
-    /// The user's plaintext password. Hashed before storage and never kept
-    /// around otherwise.
-    pub password: String,
+    /// The client's serialized OPAQUE `RegistrationUpload`, to be turned
+    /// into the record persisted in place of a password hash via
+    /// `tools::opaque::OpaqueServer::registration_finish`.
+    pub opaque_upload: Vec<u8>,
     /// Name of the device opening the session created for this new user,
     /// chosen by the SDK/caller.
     pub device_name: String,
@@ -69,17 +79,6 @@ impl LoggedInUser {
     }
 }
 
-/// A plausible-looking (but fake) Argon2id hash string, in the same
-/// `$argon2id$v=19$...` shape [`argon2`] produces.
-#[cfg(test)]
-fn fake_password_hash() -> String {
-    format!(
-        "$argon2id$v=19$m=19456,t=2,p=1${}${}",
-        crate::testing::random_hex(16),
-        crate::testing::random_hex(32)
-    )
-}
-
 /// Builds a [`User`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
@@ -94,7 +93,7 @@ impl FakeUser {
             user: User {
                 id: Uuid::now_v7(),
                 username: crate::testing::random_username(),
-                password_hash: fake_password_hash(),
+                opaque_record: crate::testing::random_bytes(192),
                 encrypted_master_key: crate::testing::random_bytes(32),
                 created_at: crate::testing::random_past_time(),
             },
@@ -111,8 +110,8 @@ impl FakeUser {
         self
     }
 
-    pub fn with_password_hash(mut self, password_hash: impl Into<String>) -> Self {
-        self.user.password_hash = password_hash.into();
+    pub fn with_opaque_record(mut self, opaque_record: impl Into<Vec<u8>>) -> Self {
+        self.user.opaque_record = opaque_record.into();
         self
     }
 
@@ -187,7 +186,7 @@ mod tests {
         let user = FakeUser::new().build();
 
         assert!(!user.username.is_empty());
-        assert!(user.password_hash.starts_with("$argon2id$"));
+        assert!(!user.opaque_record.is_empty());
     }
 
     #[test]
@@ -198,7 +197,7 @@ mod tests {
         let user = FakeUser::new()
             .with_id(id)
             .with_username("pierre")
-            .with_password_hash("hash")
+            .with_opaque_record(vec![9, 9, 9])
             .with_encrypted_master_key(vec![1, 2, 3])
             .with_created_at(created_at)
             .build();
@@ -208,7 +207,7 @@ mod tests {
             User {
                 id,
                 username: "pierre".to_string(),
-                password_hash: "hash".to_string(),
+                opaque_record: vec![9, 9, 9],
                 encrypted_master_key: vec![1, 2, 3],
                 created_at,
             }

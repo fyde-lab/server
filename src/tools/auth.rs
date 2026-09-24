@@ -10,16 +10,18 @@ use tower::{Layer, Service};
 
 use crate::domains::sessions::{Session, SessionsService};
 
-/// gRPC method paths exempt from authentication: `create_user` and `login`
-/// are how a caller establishes a session in the first place, so requiring
-/// one first would be circular, and the standard gRPC health checking
-/// protocol (`grpc.health.v1.Health`, served by `domains::status`) must be
-/// reachable before a session exists at all, to let a caller test
-/// reachability up front. Every other RPC, in every domain, must
-/// authenticate.
-const UNAUTHENTICATED_PATHS: [&str; 4] = [
-    "/users.Users/CreateUser",
-    "/users.Users/Login",
+/// gRPC method paths exempt from authentication: the four OPAQUE
+/// registration/login steps are how a caller establishes a session in the
+/// first place, so requiring one first would be circular, and the standard
+/// gRPC health checking protocol (`grpc.health.v1.Health`, served by
+/// `domains::status`) must be reachable before a session exists at all, to
+/// let a caller test reachability up front. Every other RPC, in every
+/// domain, must authenticate.
+const UNAUTHENTICATED_PATHS: [&str; 6] = [
+    "/users.Users/StartRegistration",
+    "/users.Users/FinishRegistration",
+    "/users.Users/StartLogin",
+    "/users.Users/FinishLogin",
     "/grpc.health.v1.Health/Check",
     "/grpc.health.v1.Health/Watch",
 ];
@@ -208,19 +210,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticate_exempts_create_user_without_a_token() {
+    async fn authenticate_exempts_start_registration_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.Users/CreateUser", &HeaderMap::new()).await;
+        let result = authenticate(
+            &sessions,
+            "/users.Users/StartRegistration",
+            &HeaderMap::new(),
+        )
+        .await;
 
         assert_eq!(result.unwrap(), None);
     }
 
     #[tokio::test]
-    async fn authenticate_exempts_login_without_a_token() {
+    async fn authenticate_exempts_finish_registration_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.Users/Login", &HeaderMap::new()).await;
+        let result = authenticate(
+            &sessions,
+            "/users.Users/FinishRegistration",
+            &HeaderMap::new(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_exempts_start_login_without_a_token() {
+        let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
+
+        let result = authenticate(&sessions, "/users.Users/StartLogin", &HeaderMap::new()).await;
+
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_exempts_finish_login_without_a_token() {
+        let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
+
+        let result = authenticate(&sessions, "/users.Users/FinishLogin", &HeaderMap::new()).await;
 
         assert_eq!(result.unwrap(), None);
     }

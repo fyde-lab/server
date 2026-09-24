@@ -36,7 +36,7 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 }
 
 /// Low-level persistence operations for users, independent of any business
-/// logic (password hashing, id/timestamp generation, ...).
+/// logic (OPAQUE protocol handling, id/timestamp generation, ...).
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait UsersStorage: Send + Sync {
@@ -70,11 +70,11 @@ impl SqliteUsersStorage {
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (id, username, password_hash, encrypted_master_key, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, created_at) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.username)
-        .bind(&user.password_hash)
+        .bind(&user.opaque_record)
         .bind(&user.encrypted_master_key)
         .bind(to_unix_secs(user.created_at)?)
         .execute(&self.pool)
@@ -92,7 +92,7 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, password_hash, encrypted_master_key, created_at FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, created_at FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -107,7 +107,7 @@ impl UsersStorage for SqliteUsersStorage {
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
-            password_hash: row.try_get("password_hash").map_err(storage_err)?,
+            opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
@@ -131,7 +131,7 @@ mod tests {
         User {
             id: Uuid::now_v7(),
             username: username.to_string(),
-            password_hash: "hashed-password".to_string(),
+            opaque_record: vec![9, 8, 7, 6],
             encrypted_master_key: vec![1, 2, 3, 4],
             created_at: from_unix_secs(1_700_000_000),
         }

@@ -11,7 +11,8 @@ pub mod proto {
 }
 
 use proto::{
-    LoginResponse, LogoutRequest, LogoutResponse, UserCredentials,
+    LoginFinishRequest, LoginResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
+    LogoutResponse, RegistrationFinishRequest, RegistrationStartRequest, RegistrationStartResponse,
     users_server::{Users, UsersServer},
 };
 
@@ -19,9 +20,10 @@ use proto::{
 /// business-logic dependency; `sessions` opens a session at login and
 /// closes it at logout.
 ///
-/// `create_user` and `login` are exempt from the `tools::auth::AuthLayer`
-/// middleware wired into the transport server in `main.rs` (see that
-/// module's `authenticate` for the exception itself): they're how a caller
+/// `start_registration`, `finish_registration`, `start_login` and
+/// `finish_login` are exempt from the `tools::auth::AuthLayer` middleware
+/// wired into the transport server in `main.rs` (see that module's
+/// `authenticate` for the exception itself): they're how a caller
 /// establishes a session in the first place, so requiring one would be
 /// circular. `logout` reads the session the middleware already authenticated
 /// and stashed on the request via [`auth::session`], only to know which one
@@ -40,46 +42,101 @@ struct UsersGrpcService {
 
 #[tonic::async_trait]
 impl Users for UsersGrpcService {
-    /// Creates a new user account and opens a new session for it, named
-    /// from `request.device_name`, failing with `ALREADY_EXISTS` if the
-    /// username is already taken.
-    async fn create_user(
+    /// First step of registering a new account: forwards the client's
+    /// OPAQUE registration request to the service and returns its
+    /// response.
+    async fn start_registration(
         &self,
-        request: Request<UserCredentials>,
+        request: Request<RegistrationStartRequest>,
+    ) -> Result<Response<RegistrationStartResponse>, Status> {
+        let request = request.into_inner();
+
+        match self
+            .service
+            .start_registration(&request.username, &request.opaque_request)
+            .await
+        {
+            Ok(opaque_response) => Ok(Response::new(RegistrationStartResponse { opaque_response })),
+            Err(err) => {
+                tracing::error!("failed to start registration: {err}");
+                Err(Status::internal("failed to start registration"))
+            }
+        }
+    }
+
+    /// Second and final step of registering a new account: persists the
+    /// client's finalized OPAQUE registration record and opens a new
+    /// session for it, named from `request.device_name`, failing with
+    /// `ALREADY_EXISTS` if the username is already taken.
+    async fn finish_registration(
+        &self,
+        request: Request<RegistrationFinishRequest>,
     ) -> Result<Response<LoginResponse>, Status> {
         let request = request.into_inner();
 
         let new_user = NewUser {
             username: request.username,
-            password: request.password,
+            opaque_upload: request.opaque_upload,
             device_name: request.device_name,
             encrypted_master_key: request.encrypted_master_key,
         };
 
-        match self.service.create(new_user).await {
+        match self.service.finish_registration(new_user).await {
             Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
                 session_token: session.token().to_string(),
             })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
             Err(err) => {
-                tracing::error!("failed to create user: {err}");
-                Err(Status::internal("failed to create user"))
+                tracing::error!("failed to finish registration: {err}");
+                Err(Status::internal("failed to finish registration"))
             }
         }
     }
 
-    /// Verifies a username/password pair and opens a new session linked to
-    /// the authenticated user, named from `request.device_name`, failing
-    /// with `UNAUTHENTICATED` if the credentials are invalid.
-    async fn login(
+    /// First step of logging in: forwards the client's OPAQUE credential
+    /// request to the service and returns its response alongside the
+    /// `login_id` correlating this call with `finish_login`.
+    async fn start_login(
         &self,
-        request: Request<UserCredentials>,
+        request: Request<LoginStartRequest>,
+    ) -> Result<Response<LoginStartResponse>, Status> {
+        let request = request.into_inner();
+
+        match self
+            .service
+            .start_login(&request.username, &request.opaque_request)
+            .await
+        {
+            Ok((login_id, opaque_response)) => Ok(Response::new(LoginStartResponse {
+                login_id,
+                opaque_response,
+            })),
+            Err(err) => {
+                tracing::error!("failed to start login: {err}");
+                Err(Status::internal("failed to start login"))
+            }
+        }
+    }
+
+    /// Second and final step of logging in: verifies the client's OPAQUE
+    /// credential finalization against the exchange identified by
+    /// `request.login_id` and opens a new session linked to the
+    /// authenticated user, named from `request.device_name`, failing with
+    /// `UNAUTHENTICATED` if the credentials are invalid or `login_id` is
+    /// unknown.
+    async fn finish_login(
+        &self,
+        request: Request<LoginFinishRequest>,
     ) -> Result<Response<LoginResponse>, Status> {
         let request = request.into_inner();
 
         match self
             .service
-            .login(&request.username, &request.password, &request.device_name)
+            .finish_login(
+                &request.login_id,
+                &request.opaque_upload,
+                &request.device_name,
+            )
             .await
         {
             Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
@@ -89,8 +146,8 @@ impl Users for UsersGrpcService {
                 Err(Status::unauthenticated("invalid credentials"))
             }
             Err(err) => {
-                tracing::error!("failed to log in: {err}");
-                Err(Status::internal("failed to log in"))
+                tracing::error!("failed to finish login: {err}");
+                Err(Status::internal("failed to finish login"))
             }
         }
     }
@@ -121,11 +178,17 @@ impl Users for UsersGrpcService {
 mod tests {
     use std::sync::Arc;
 
+    use opaque_ke::rand::rngs::OsRng;
+    use opaque_ke::{
+        ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+        ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
+    };
+
     use super::*;
     use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
     use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
-    use crate::tools::password::DefaultPasswordHasher;
+    use crate::tools::opaque::{DefaultOpaqueServer, FydeCipherSuite};
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
@@ -144,71 +207,166 @@ mod tests {
         ));
 
         let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
+        let mut rng = OsRng;
+        let opaque = Arc::new(DefaultOpaqueServer::new(ServerSetupForTests::new(&mut rng)));
         let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
             Arc::new(users_storage),
             uuid_provider,
             sessions.clone(),
             Arc::new(DefaultClockProvider),
-            Arc::new(DefaultPasswordHasher),
+            opaque,
         ));
 
         UsersGrpcService { service, sessions }
     }
 
-    #[tokio::test]
-    async fn create_user_returns_a_session_token() {
-        let grpc = grpc_service().await;
+    type ServerSetupForTests = opaque_ke::ServerSetup<FydeCipherSuite>;
+
+    /// Drives a full client-side OPAQUE registration against `grpc`,
+    /// returning the record to send in a `RegistrationFinishRequest`.
+    async fn opaque_register(grpc: &UsersGrpcService, username: &str, password: &str) -> Vec<u8> {
+        let mut rng = OsRng;
+        let start =
+            ClientRegistration::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
 
         let response = grpc
-            .create_user(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "Pierre's iPhone".to_string(),
-                encrypted_master_key: Vec::new(),
+            .start_registration(Request::new(RegistrationStartRequest {
+                username: username.to_string(),
+                opaque_request: start.message.serialize().to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .opaque_response;
+
+        let finish = start
+            .state
+            .finish(
+                &mut rng,
+                password.as_bytes(),
+                RegistrationResponse::deserialize(&response).unwrap(),
+                ClientRegistrationFinishParameters::default(),
+            )
+            .unwrap();
+
+        finish.message.serialize().to_vec()
+    }
+
+    /// Drives a full client-side OPAQUE login against `grpc`, returning the
+    /// resulting `LoginResponse`. Panics (via `unwrap`) if the server
+    /// rejects the finalization; use [`try_opaque_login`] to assert on
+    /// failure instead.
+    async fn opaque_login(
+        grpc: &UsersGrpcService,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> LoginResponse {
+        try_opaque_login(grpc, username, password, device_name)
+            .await
+            .unwrap()
+    }
+
+    async fn try_opaque_login(
+        grpc: &UsersGrpcService,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<LoginResponse, Status> {
+        let mut rng = OsRng;
+        let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
+
+        let start_response = grpc
+            .start_login(Request::new(LoginStartRequest {
+                username: username.to_string(),
+                opaque_request: start.message.serialize().to_vec(),
             }))
             .await
             .unwrap()
             .into_inner();
 
+        let finish = start.state.finish(
+            &mut rng,
+            password.as_bytes(),
+            CredentialResponse::deserialize(&start_response.opaque_response).unwrap(),
+            ClientLoginFinishParameters::default(),
+        );
+        let Ok(finish) = finish else {
+            return Err(Status::unauthenticated(
+                "client-detected invalid credentials",
+            ));
+        };
+
+        grpc.finish_login(Request::new(LoginFinishRequest {
+            login_id: start_response.login_id,
+            opaque_upload: finish.message.serialize().to_vec(),
+            device_name: device_name.to_string(),
+        }))
+        .await
+        .map(Response::into_inner)
+    }
+
+    async fn create_user(
+        grpc: &UsersGrpcService,
+        username: &str,
+        password: &str,
+        device_name: &str,
+    ) -> LoginResponse {
+        let opaque_upload = opaque_register(grpc, username, password).await;
+
+        grpc.finish_registration(Request::new(RegistrationFinishRequest {
+            username: username.to_string(),
+            opaque_upload,
+            device_name: device_name.to_string(),
+            encrypted_master_key: Vec::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+    }
+
+    #[tokio::test]
+    async fn registering_opens_a_session_and_returns_a_token() {
+        let grpc = grpc_service().await;
+
+        let response = create_user(
+            &grpc,
+            "alice",
+            "correct horse battery staple",
+            "Pierre's iPhone",
+        )
+        .await;
+
         assert!(!response.session_token.is_empty());
     }
 
     #[tokio::test]
-    async fn create_user_names_the_session_from_the_device_name_field() {
+    async fn registering_names_the_session_from_the_device_name_field() {
         let grpc = grpc_service().await;
 
-        let token = grpc
-            .create_user(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "Pierre's iPhone".to_string(),
-                encrypted_master_key: Vec::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner()
-            .session_token;
+        let token = create_user(
+            &grpc,
+            "alice",
+            "correct horse battery staple",
+            "Pierre's iPhone",
+        )
+        .await
+        .session_token;
         let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
 
         assert_eq!(session.name(), "Pierre's iPhone");
     }
 
     #[tokio::test]
-    async fn create_user_rejects_a_duplicate_username() {
+    async fn finish_registration_rejects_a_duplicate_username() {
         let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "first-password".to_string(),
-            device_name: "device".to_string(),
-            encrypted_master_key: Vec::new(),
-        }))
-        .await
-        .unwrap();
+        create_user(&grpc, "alice", "first-password", "device").await;
 
+        let opaque_upload = opaque_register(&grpc, "alice", "second-password").await;
         let err = grpc
-            .create_user(Request::new(UserCredentials {
+            .finish_registration(Request::new(RegistrationFinishRequest {
                 username: "alice".to_string(),
-                password: "second-password".to_string(),
+                opaque_upload,
                 device_name: "device".to_string(),
                 encrypted_master_key: Vec::new(),
             }))
@@ -221,25 +379,9 @@ mod tests {
     #[tokio::test]
     async fn login_returns_a_session_token_on_correct_credentials() {
         let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-            device_name: "device".to_string(),
-            encrypted_master_key: Vec::new(),
-        }))
-        .await
-        .unwrap();
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
-        let response = grpc
-            .login(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "device".to_string(),
-                encrypted_master_key: Vec::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
+        let response = opaque_login(&grpc, "alice", "correct horse battery staple", "device").await;
 
         assert!(!response.session_token.is_empty());
     }
@@ -247,26 +389,16 @@ mod tests {
     #[tokio::test]
     async fn login_names_the_session_from_the_device_name_field() {
         let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-            device_name: "device".to_string(),
-            encrypted_master_key: Vec::new(),
-        }))
-        .await
-        .unwrap();
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
-        let token = grpc
-            .login(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "fyde-cli/1.0".to_string(),
-                encrypted_master_key: Vec::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner()
-            .session_token;
+        let token = opaque_login(
+            &grpc,
+            "alice",
+            "correct horse battery staple",
+            "fyde-cli/1.0",
+        )
+        .await
+        .session_token;
         let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
 
         assert_eq!(session.name(), "fyde-cli/1.0");
@@ -275,22 +407,20 @@ mod tests {
     #[tokio::test]
     async fn login_rejects_incorrect_credentials() {
         let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-            device_name: "device".to_string(),
-            encrypted_master_key: Vec::new(),
-        }))
-        .await
-        .unwrap();
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
-        let err = grpc
-            .login(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "wrong password".to_string(),
-                device_name: "device".to_string(),
-                encrypted_master_key: Vec::new(),
-            }))
+        let err = try_opaque_login(&grpc, "alice", "wrong password", "device")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn login_rejects_an_unknown_username() {
+        let grpc = grpc_service().await;
+
+        let err = try_opaque_login(&grpc, "nobody", "whatever", "device")
             .await
             .unwrap_err();
 
@@ -300,24 +430,8 @@ mod tests {
     #[tokio::test]
     async fn logout_revokes_the_session() {
         let grpc = grpc_service().await;
-        grpc.create_user(Request::new(UserCredentials {
-            username: "alice".to_string(),
-            password: "correct horse battery staple".to_string(),
-            device_name: "device".to_string(),
-            encrypted_master_key: Vec::new(),
-        }))
-        .await
-        .unwrap();
-        let login = grpc
-            .login(Request::new(UserCredentials {
-                username: "alice".to_string(),
-                password: "correct horse battery staple".to_string(),
-                device_name: "device".to_string(),
-                encrypted_master_key: Vec::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
+        let login = opaque_login(&grpc, "alice", "correct horse battery staple", "device").await;
 
         let mut request = Request::new(LogoutRequest {});
         request.extensions_mut().insert(
