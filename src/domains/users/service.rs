@@ -67,6 +67,7 @@ impl UsersService for DefaultUsersService {
             username,
             password,
             device_name,
+            encrypted_master_key,
         } = user;
 
         // Password hashing is CPU-intensive by design; run it on a blocking
@@ -81,6 +82,7 @@ impl UsersService for DefaultUsersService {
             id: self.uuid_provider.generate(),
             username,
             password_hash,
+            encrypted_master_key,
             created_at: self.clock_provider.now(),
         };
 
@@ -212,6 +214,7 @@ mod tests {
             username: user.username().to_string(),
             password: user_clear_password,
             device_name: session.name().to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
         })
         .await
         .unwrap();
@@ -300,6 +303,7 @@ mod tests {
             username: user.username().to_string(),
             password: user_clear_password,
             device_name: "some session name".to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
         })
         .await
         .unwrap_err();

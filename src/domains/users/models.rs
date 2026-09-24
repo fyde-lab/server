@@ -12,6 +12,9 @@ pub struct User {
     /// An Argon2id hash of the user's password (see OWASP's Password
     /// Storage Cheat Sheet). Never exposed by the API.
     pub(super) password_hash: String,
+    /// The user's master key, encrypted client-side. Opaque to the server:
+    /// stored and returned as-is, never inspected or decrypted here.
+    pub(super) encrypted_master_key: Vec<u8>,
     pub(super) created_at: SystemTime,
 }
 
@@ -22,6 +25,10 @@ impl User {
 
     pub fn username(&self) -> &str {
         &self.username
+    }
+
+    pub fn encrypted_master_key(&self) -> &[u8] {
+        &self.encrypted_master_key
     }
 
     pub fn created_at(&self) -> SystemTime {
@@ -39,6 +46,9 @@ pub struct NewUser {
     /// Name of the device opening the session created for this new user,
     /// chosen by the SDK/caller.
     pub device_name: String,
+    /// The user's master key, encrypted client-side. Opaque to the server:
+    /// persisted as-is alongside the new user.
+    pub encrypted_master_key: Vec<u8>,
 }
 
 /// The outcome of a successful login: the authenticated user and the new
@@ -85,6 +95,7 @@ impl FakeUser {
                 id: Uuid::now_v7(),
                 username: crate::testing::random_username(),
                 password_hash: fake_password_hash(),
+                encrypted_master_key: crate::testing::random_bytes(32),
                 created_at: crate::testing::random_past_time(),
             },
         }
@@ -102,6 +113,11 @@ impl FakeUser {
 
     pub fn with_password_hash(mut self, password_hash: impl Into<String>) -> Self {
         self.user.password_hash = password_hash.into();
+        self
+    }
+
+    pub fn with_encrypted_master_key(mut self, encrypted_master_key: impl Into<Vec<u8>>) -> Self {
+        self.user.encrypted_master_key = encrypted_master_key.into();
         self
     }
 
@@ -183,6 +199,7 @@ mod tests {
             .with_id(id)
             .with_username("pierre")
             .with_password_hash("hash")
+            .with_encrypted_master_key(vec![1, 2, 3])
             .with_created_at(created_at)
             .build();
 
@@ -192,6 +209,7 @@ mod tests {
                 id,
                 username: "pierre".to_string(),
                 password_hash: "hash".to_string(),
+                encrypted_master_key: vec![1, 2, 3],
                 created_at,
             }
         );

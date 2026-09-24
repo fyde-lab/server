@@ -53,6 +53,7 @@ impl Users for UsersGrpcService {
             username: request.username,
             password: request.password,
             device_name: request.device_name,
+            encrypted_master_key: request.encrypted_master_key,
         };
 
         match self.service.create(new_user).await {
@@ -163,6 +164,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
                 device_name: "Pierre's iPhone".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap()
@@ -180,6 +182,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
                 device_name: "Pierre's iPhone".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap()
@@ -197,6 +200,7 @@ mod tests {
             username: "alice".to_string(),
             password: "first-password".to_string(),
             device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
         }))
         .await
         .unwrap();
@@ -206,6 +210,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "second-password".to_string(),
                 device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap_err();
@@ -220,6 +225,7 @@ mod tests {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
             device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
         }))
         .await
         .unwrap();
@@ -229,6 +235,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
                 device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap()
@@ -244,6 +251,7 @@ mod tests {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
             device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
         }))
         .await
         .unwrap();
@@ -253,6 +261,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
                 device_name: "fyde-cli/1.0".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap()
@@ -270,6 +279,7 @@ mod tests {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
             device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
         }))
         .await
         .unwrap();
@@ -279,6 +289,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "wrong password".to_string(),
                 device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap_err();
@@ -293,6 +304,7 @@ mod tests {
             username: "alice".to_string(),
             password: "correct horse battery staple".to_string(),
             device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
         }))
         .await
         .unwrap();
@@ -301,6 +313,7 @@ mod tests {
                 username: "alice".to_string(),
                 password: "correct horse battery staple".to_string(),
                 device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
             }))
             .await
             .unwrap()
