@@ -14,7 +14,7 @@ sha2 = "0.10.9"
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "migrate"] }
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["full"] }
-tokio-stream = { version = "0.1.17", features = ["sync"] }
+tokio-stream = { version = "0.1.17", features = ["sync", "net"] }
 tonic = "0.14.6"
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
@@ -27,4 +27,7 @@ uuid = { version = "1.26.1", features = ["v4", "v7", "serde"] }
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
+fyde-sdk = { path = "../sdk" }
+lopdf = "0.39"
 mockall = "0.15.0"
+tempfile = "3.14.0"

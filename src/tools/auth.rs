@@ -18,10 +18,10 @@ use crate::domains::sessions::{Session, SessionsService};
 /// let a caller test reachability up front. Every other RPC, in every
 /// domain, must authenticate.
 const UNAUTHENTICATED_PATHS: [&str; 6] = [
-    "/users.Users/StartRegistration",
-    "/users.Users/FinishRegistration",
-    "/users.Users/StartLogin",
-    "/users.Users/FinishLogin",
+    "/users.v1.UsersService/StartRegistration",
+    "/users.v1.UsersService/FinishRegistration",
+    "/users.v1.UsersService/StartLogin",
+    "/users.v1.UsersService/FinishLogin",
     "/grpc.health.v1.Health/Check",
     "/grpc.health.v1.Health/Watch",
 ];
@@ -169,7 +169,7 @@ mod tests {
 
         let result = authenticate(
             &sessions,
-            "/changelog.Changelog/RecordEvent",
+            "/changelog.v1.ChangelogService/RecordEvent",
             &headers_with_token("valid-token"),
         )
         .await;
@@ -183,7 +183,7 @@ mod tests {
 
         let err = authenticate(
             &sessions,
-            "/changelog.Changelog/RecordEvent",
+            "/changelog.v1.ChangelogService/RecordEvent",
             &HeaderMap::new(),
         )
         .await
@@ -200,7 +200,7 @@ mod tests {
 
         let err = authenticate(
             &sessions,
-            "/changelog.Changelog/RecordEvent",
+            "/changelog.v1.ChangelogService/RecordEvent",
             &headers_with_token("unknown-token"),
         )
         .await
@@ -215,7 +215,7 @@ mod tests {
 
         let result = authenticate(
             &sessions,
-            "/users.Users/StartRegistration",
+            "/users.v1.UsersService/StartRegistration",
             &HeaderMap::new(),
         )
         .await;
@@ -229,7 +229,7 @@ mod tests {
 
         let result = authenticate(
             &sessions,
-            "/users.Users/FinishRegistration",
+            "/users.v1.UsersService/FinishRegistration",
             &HeaderMap::new(),
         )
         .await;
@@ -241,7 +241,7 @@ mod tests {
     async fn authenticate_exempts_start_login_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.Users/StartLogin", &HeaderMap::new()).await;
+        let result = authenticate(&sessions, "/users.v1.UsersService/StartLogin", &HeaderMap::new()).await;
 
         assert_eq!(result.unwrap(), None);
     }
@@ -250,7 +250,7 @@ mod tests {
     async fn authenticate_exempts_finish_login_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.Users/FinishLogin", &HeaderMap::new()).await;
+        let result = authenticate(&sessions, "/users.v1.UsersService/FinishLogin", &HeaderMap::new()).await;
 
         assert_eq!(result.unwrap(), None);
     }

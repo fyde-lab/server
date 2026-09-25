@@ -7,13 +7,14 @@ use crate::domains::sessions::{SessionsError, SessionsService};
 use crate::tools::auth;
 
 pub mod proto {
-    tonic::include_proto!("users");
+    tonic::include_proto!("users.v1");
 }
 
 use proto::{
-    LoginFinishRequest, LoginResponse, LoginStartRequest, LoginStartResponse, LogoutRequest,
-    LogoutResponse, RegistrationFinishRequest, RegistrationStartRequest, RegistrationStartResponse,
-    users_server::{Users, UsersServer},
+    FinishLoginRequest, FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse,
+    LogoutRequest, LogoutResponse, StartLoginRequest, StartLoginResponse, StartRegistrationRequest,
+    StartRegistrationResponse,
+    users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
 
 /// Builds the gRPC server for the users API. `service` is the sole
@@ -31,8 +32,8 @@ use proto::{
 pub fn server(
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
-) -> UsersServer<impl Users> {
-    UsersServer::new(UsersGrpcService { service, sessions })
+) -> UsersServiceServer<impl UsersServiceTrait> {
+    UsersServiceServer::new(UsersGrpcService { service, sessions })
 }
 
 struct UsersGrpcService {
@@ -41,14 +42,14 @@ struct UsersGrpcService {
 }
 
 #[tonic::async_trait]
-impl Users for UsersGrpcService {
+impl UsersServiceTrait for UsersGrpcService {
     /// First step of registering a new account: forwards the client's
     /// OPAQUE registration request to the service and returns its
     /// response.
     async fn start_registration(
         &self,
-        request: Request<RegistrationStartRequest>,
-    ) -> Result<Response<RegistrationStartResponse>, Status> {
+        request: Request<StartRegistrationRequest>,
+    ) -> Result<Response<StartRegistrationResponse>, Status> {
         let request = request.into_inner();
 
         match self
@@ -56,7 +57,7 @@ impl Users for UsersGrpcService {
             .start_registration(&request.username, &request.opaque_request)
             .await
         {
-            Ok(opaque_response) => Ok(Response::new(RegistrationStartResponse { opaque_response })),
+            Ok(opaque_response) => Ok(Response::new(StartRegistrationResponse { opaque_response })),
             Err(err) => {
                 tracing::error!("failed to start registration: {err}");
                 Err(Status::internal("failed to start registration"))
@@ -70,8 +71,8 @@ impl Users for UsersGrpcService {
     /// `ALREADY_EXISTS` if the username is already taken.
     async fn finish_registration(
         &self,
-        request: Request<RegistrationFinishRequest>,
-    ) -> Result<Response<LoginResponse>, Status> {
+        request: Request<FinishRegistrationRequest>,
+    ) -> Result<Response<FinishRegistrationResponse>, Status> {
         let request = request.into_inner();
 
         let new_user = NewUser {
@@ -82,7 +83,7 @@ impl Users for UsersGrpcService {
         };
 
         match self.service.finish_registration(new_user).await {
-            Ok(LoggedInUser { session, user }) => Ok(Response::new(LoginResponse {
+            Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishRegistrationResponse {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
@@ -99,8 +100,8 @@ impl Users for UsersGrpcService {
     /// `login_id` correlating this call with `finish_login`.
     async fn start_login(
         &self,
-        request: Request<LoginStartRequest>,
-    ) -> Result<Response<LoginStartResponse>, Status> {
+        request: Request<StartLoginRequest>,
+    ) -> Result<Response<StartLoginResponse>, Status> {
         let request = request.into_inner();
 
         match self
@@ -108,7 +109,7 @@ impl Users for UsersGrpcService {
             .start_login(&request.username, &request.opaque_request)
             .await
         {
-            Ok((login_id, opaque_response)) => Ok(Response::new(LoginStartResponse {
+            Ok((login_id, opaque_response)) => Ok(Response::new(StartLoginResponse {
                 login_id,
                 opaque_response,
             })),
@@ -127,8 +128,8 @@ impl Users for UsersGrpcService {
     /// unknown.
     async fn finish_login(
         &self,
-        request: Request<LoginFinishRequest>,
-    ) -> Result<Response<LoginResponse>, Status> {
+        request: Request<FinishLoginRequest>,
+    ) -> Result<Response<FinishLoginResponse>, Status> {
         let request = request.into_inner();
 
         match self
@@ -140,7 +141,7 @@ impl Users for UsersGrpcService {
             )
             .await
         {
-            Ok(LoggedInUser { session, user }) => Ok(Response::new(LoginResponse {
+            Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishLoginResponse {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
@@ -225,14 +226,14 @@ mod tests {
     type ServerSetupForTests = opaque_ke::ServerSetup<FydeCipherSuite>;
 
     /// Drives a full client-side OPAQUE registration against `grpc`,
-    /// returning the record to send in a `RegistrationFinishRequest`.
+    /// returning the record to send in a `FinishRegistrationRequest`.
     async fn opaque_register(grpc: &UsersGrpcService, username: &str, password: &str) -> Vec<u8> {
         let mut rng = OsRng;
         let start =
             ClientRegistration::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
 
         let response = grpc
-            .start_registration(Request::new(RegistrationStartRequest {
+            .start_registration(Request::new(StartRegistrationRequest {
                 username: username.to_string(),
                 opaque_request: start.message.serialize().to_vec(),
             }))
@@ -255,7 +256,7 @@ mod tests {
     }
 
     /// Drives a full client-side OPAQUE login against `grpc`, returning the
-    /// resulting `LoginResponse`. Panics (via `unwrap`) if the server
+    /// resulting `FinishLoginResponse`. Panics (via `unwrap`) if the server
     /// rejects the finalization; use [`try_opaque_login`] to assert on
     /// failure instead.
     async fn opaque_login(
@@ -263,7 +264,7 @@ mod tests {
         username: &str,
         password: &str,
         device_name: &str,
-    ) -> LoginResponse {
+    ) -> FinishLoginResponse {
         try_opaque_login(grpc, username, password, device_name)
             .await
             .unwrap()
@@ -274,12 +275,12 @@ mod tests {
         username: &str,
         password: &str,
         device_name: &str,
-    ) -> Result<LoginResponse, Status> {
+    ) -> Result<FinishLoginResponse, Status> {
         let mut rng = OsRng;
         let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
 
         let start_response = grpc
-            .start_login(Request::new(LoginStartRequest {
+            .start_login(Request::new(StartLoginRequest {
                 username: username.to_string(),
                 opaque_request: start.message.serialize().to_vec(),
             }))
@@ -299,7 +300,7 @@ mod tests {
             ));
         };
 
-        grpc.finish_login(Request::new(LoginFinishRequest {
+        grpc.finish_login(Request::new(FinishLoginRequest {
             login_id: start_response.login_id,
             opaque_upload: finish.message.serialize().to_vec(),
             device_name: device_name.to_string(),
@@ -313,10 +314,10 @@ mod tests {
         username: &str,
         password: &str,
         device_name: &str,
-    ) -> LoginResponse {
+    ) -> FinishRegistrationResponse {
         let opaque_upload = opaque_register(grpc, username, password).await;
 
-        grpc.finish_registration(Request::new(RegistrationFinishRequest {
+        grpc.finish_registration(Request::new(FinishRegistrationRequest {
             username: username.to_string(),
             opaque_upload,
             device_name: device_name.to_string(),
@@ -366,7 +367,7 @@ mod tests {
 
         let opaque_upload = opaque_register(&grpc, "alice", "second-password").await;
         let err = grpc
-            .finish_registration(Request::new(RegistrationFinishRequest {
+            .finish_registration(Request::new(FinishRegistrationRequest {
                 username: "alice".to_string(),
                 opaque_upload,
                 device_name: "device".to_string(),

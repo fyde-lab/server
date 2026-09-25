@@ -7,20 +7,20 @@ use uuid::Uuid;
 use super::{ChangelogEntry, ChangelogError, Service};
 
 pub mod proto {
-    tonic::include_proto!("changelog");
+    tonic::include_proto!("changelog.v1");
 }
 
 use proto::{
-    ChangelogEvent, ConsumeSinceRequest, RecordEventRequest, RecordEventResponse,
-    changelog_server::{Changelog, ChangelogServer},
+    ConsumeSinceRequest, ConsumeSinceResponse, RecordEventRequest, RecordEventResponse,
+    changelog_service_server::{ChangelogService as ChangelogServiceTrait, ChangelogServiceServer},
 };
 
 /// Builds the gRPC server for the changelog API. `service` is the sole
 /// dependency: authentication is handled once for every RPC, in every
 /// domain, by the `tools::auth::AuthLayer` middleware wired into the
 /// transport server in `main.rs` — not here.
-pub fn server(service: Arc<dyn Service>) -> ChangelogServer<impl Changelog> {
-    ChangelogServer::new(GrpcService { service })
+pub fn server(service: Arc<dyn Service>) -> ChangelogServiceServer<impl ChangelogServiceTrait> {
+    ChangelogServiceServer::new(GrpcService { service })
 }
 
 struct GrpcService {
@@ -28,8 +28,8 @@ struct GrpcService {
 }
 
 #[tonic::async_trait]
-impl Changelog for GrpcService {
-    type ConsumeSinceStream = Pin<Box<dyn Stream<Item = Result<ChangelogEvent, Status>> + Send>>;
+impl ChangelogServiceTrait for GrpcService {
+    type ConsumeSinceStream = Pin<Box<dyn Stream<Item = Result<ConsumeSinceResponse, Status>> + Send>>;
 
     /// Submits a new, already-encrypted event, returning its assigned id.
     /// The server never reads `encrypted_content`.
@@ -73,7 +73,7 @@ impl Changelog for GrpcService {
         })?;
 
         let events = stream.map(|entry| match entry {
-            Ok(entry) => Ok(ChangelogEvent::from(entry)),
+            Ok(entry) => Ok(ConsumeSinceResponse::from(entry)),
             Err(ChangelogError::Lagged(message)) => Err(Status::data_loss(message)),
             Err(err) => {
                 tracing::error!("failed to consume changelog: {err}");
@@ -85,7 +85,7 @@ impl Changelog for GrpcService {
     }
 }
 
-impl From<ChangelogEntry> for ChangelogEvent {
+impl From<ChangelogEntry> for ConsumeSinceResponse {
     fn from(entry: ChangelogEntry) -> Self {
         Self {
             id: entry.id().to_string(),
