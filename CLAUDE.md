@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `fyde-server` is the Rust gRPC backend for the Fyde project. It's one component of a larger workspace of sibling directories (not a Cargo workspace, just adjacent checkouts under `../`):
 
-- `../api-protos` — protobuf definitions shared across components (this repo consumes them at build time)
+- `../api-protos` — protobuf definitions shared across components, also published to the BSR as `buf.build/fyde-lab/api` (this repo consumes the BSR module at build time, not the local checkout)
 - `../sdk` — client SDK
 - `../cli` — terminal client
 - `../server` — this repository
@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-cargo build              # build (also regenerates gRPC code from ../api-protos/*.proto)
+cargo build              # build (also regenerates gRPC code by fetching buf.build/fyde-lab/api via buf)
 cargo test                # run all tests
 cargo test <name>         # run a single test by name (substring match)
 cargo fmt                 # format
@@ -25,11 +25,11 @@ There is no separate integration test suite; unit tests live inline in each modu
 
 Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. The SQLite database path defaults to `sqlite://fyde.db` (created on demand) and can be overridden with `DATABASE_URL`.
 
-The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, and `protoc`. `protoc` (or an equivalent on `PATH`) is required for `build.rs` to compile the `.proto` files.
+The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files, and `buf` (on `PATH`) is required for `build.rs` to fetch them from the BSR — `cargo build` needs network access to `buf.build` as a result.
 
 ## Architecture
 
-Protobuf schemas live outside this repo, in `../api-protos/*.proto`. `build.rs` compiles them via `tonic-prost-build` at build time (`OUT_DIR`), so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
+Protobuf schemas are published to the Buf Schema Registry as `buf.build/fyde-lab/api` (sourced from `../api-protos`, but `build.rs` never reads that local checkout). At build time, `build.rs` shells out to `buf export buf.build/fyde-lab/api` into `OUT_DIR`, then compiles the exported `.proto` files via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
 Each domain (`src/domains/changelog/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
@@ -47,7 +47,7 @@ This is a simplified hexagonal (ports-and-adapters) architecture, and the bounda
 
 ### Users service and OPAQUE authentication (`src/domains/users/`, `src/tools/opaque/`)
 
-Account authentication uses the OPAQUE asymmetric password-authenticated key exchange protocol (RFC 9807) instead of a traditional password hash: this server never receives a plaintext password or anything equivalent to one. Registration and login are each a two-step exchange, split across two RPCs (`StartRegistration`/`FinishRegistration`, `StartLogin`/`FinishLogin` in `../api-protos/users.proto`) because OPAQUE requires a response from the other party before the final message of either exchange can be computed. `UsersService::start_registration`/`finish_registration`/`start_login`/`finish_login` mirror this directly — there's no plain `create`/`login`.
+Account authentication uses the OPAQUE asymmetric password-authenticated key exchange protocol (RFC 9807) instead of a traditional password hash: this server never receives a plaintext password or anything equivalent to one. Registration and login are each a two-step exchange, split across two RPCs (`StartRegistration`/`FinishRegistration`, `StartLogin`/`FinishLogin` in `buf.build/fyde-lab/api`'s `users/v1/users.proto`) because OPAQUE requires a response from the other party before the final message of either exchange can be computed. `UsersService::start_registration`/`finish_registration`/`start_login`/`finish_login` mirror this directly — there's no plain `create`/`login`.
 
 `src/tools/opaque/` is a `PasswordHasher`-shaped adapter (same pattern as the `tools::clock`/`tools::uuid` providers) wrapping the actual protocol engine:
 
