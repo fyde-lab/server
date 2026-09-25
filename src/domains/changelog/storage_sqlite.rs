@@ -43,9 +43,10 @@ impl SqliteChangelogStorage {
 #[async_trait]
 impl ChangelogStorage for SqliteChangelogStorage {
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()> {
-        sqlx::query("INSERT INTO changelog (id, encrypted_content) VALUES (?, ?)")
+        sqlx::query("INSERT INTO changelog (id, encrypted_content, size_byte) VALUES (?, ?, ?)")
             .bind(entry.id.to_string())
             .bind(&entry.encrypted_content)
+            .bind(entry.size_byte as i64)
             .execute(&self.pool)
             .await
             .map_err(storage_err)?;
@@ -55,7 +56,7 @@ impl ChangelogStorage for SqliteChangelogStorage {
 
     async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>> {
         let rows = sqlx::query(
-            "SELECT id, encrypted_content FROM changelog
+            "SELECT id, encrypted_content, size_byte FROM changelog
              WHERE id >= ? ORDER BY id ASC LIMIT ?",
         )
         .bind(id.unwrap_or(Uuid::nil()).to_string())
@@ -67,9 +68,11 @@ impl ChangelogStorage for SqliteChangelogStorage {
         rows.into_iter()
             .map(|row| {
                 let id: String = row.try_get("id").map_err(storage_err)?;
+                let size_byte: i64 = row.try_get("size_byte").map_err(storage_err)?;
                 Ok(ChangelogEntry {
                     id: Uuid::parse_str(&id).map_err(storage_err)?,
                     encrypted_content: row.try_get("encrypted_content").map_err(storage_err)?,
+                    size_byte: size_byte as u64,
                 })
             })
             .collect()
@@ -90,6 +93,7 @@ mod tests {
     fn entry(id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
         ChangelogEntry {
             id,
+            size_byte: encrypted_content.len() as u64,
             encrypted_content: encrypted_content.to_vec(),
         }
     }

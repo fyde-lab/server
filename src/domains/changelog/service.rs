@@ -65,6 +65,7 @@ impl Service for DefaultService {
         // `DefaultUuidProvider` satisfies this via `Uuid::now_v7()`.
         let entry = ChangelogEntry {
             id: self.uuid_provider.generate(),
+            size_byte: encrypted_content.len() as u64,
             encrypted_content,
         };
 
