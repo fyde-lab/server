@@ -88,7 +88,7 @@ impl UsersService for DefaultUsersService {
         let session = self
             .sessions
             .create(NewSession {
-                user_id: user.id,
+                user_id: user.id(),
                 name: device_name,
             })
             .await
@@ -112,7 +112,7 @@ impl UsersService for DefaultUsersService {
             .opaque
             .login_start(
                 username.as_bytes(),
-                user.as_ref().map(|user| user.opaque_record.as_slice()),
+                user.as_ref().map(|user| user.opaque_record()),
                 opaque_request,
             )
             .map_err(|err| UsersError::Storage(format!("failed to start login: {err}")))?;
@@ -157,7 +157,7 @@ impl UsersService for DefaultUsersService {
         let session = self
             .sessions
             .create(NewSession {
-                user_id: user.id,
+                user_id: user.id(),
                 name: device_name.to_string(),
             })
             .await

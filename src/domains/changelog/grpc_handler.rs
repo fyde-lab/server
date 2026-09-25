@@ -29,7 +29,8 @@ struct GrpcService {
 
 #[tonic::async_trait]
 impl ChangelogServiceTrait for GrpcService {
-    type ConsumeSinceStream = Pin<Box<dyn Stream<Item = Result<ConsumeSinceResponse, Status>> + Send>>;
+    type ConsumeSinceStream =
+        Pin<Box<dyn Stream<Item = Result<ConsumeSinceResponse, Status>> + Send>>;
 
     /// Submits a new, already-encrypted event, returning its assigned id.
     /// The server never reads `encrypted_content`.

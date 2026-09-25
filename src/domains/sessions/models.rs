@@ -16,14 +16,23 @@ pub struct Session {
 }
 
 impl Session {
+    /// Only read by test fixtures (`FakeSession`/`FakeLoggedInUser`) today —
+    /// production code never needs a session's id back.
+    #[cfg(test)]
     pub fn id(&self) -> Uuid {
         self.id
     }
 
+    /// Only read by test fixtures today — production code never needs a
+    /// session's user id back.
+    #[cfg(test)]
     pub fn user_id(&self) -> Uuid {
         self.user_id
     }
 
+    /// Only read by test fixtures today — production code never needs a
+    /// session's name back.
+    #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -32,6 +41,9 @@ impl Session {
         &self.token
     }
 
+    /// Only read by test fixtures today — production code never needs a
+    /// session's creation time back.
+    #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }

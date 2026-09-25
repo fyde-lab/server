@@ -26,6 +26,9 @@ impl User {
         self.id
     }
 
+    /// Only read by tests today — production code never needs a user's
+    /// username back.
+    #[cfg(test)]
     pub fn username(&self) -> &str {
         &self.username
     }
@@ -38,6 +41,9 @@ impl User {
         &self.encrypted_master_key
     }
 
+    /// Only read by tests today — production code never needs a user's
+    /// creation time back.
+    #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
@@ -67,16 +73,6 @@ pub struct NewUser {
 pub struct LoggedInUser {
     pub(super) user: User,
     pub(super) session: Session,
-}
-
-impl LoggedInUser {
-    pub fn user(&self) -> &User {
-        &self.user
-    }
-
-    pub fn session(&self) -> &Session {
-        &self.session
-    }
 }
 
 /// Builds a [`User`] filled with random-but-plausible data, overridable

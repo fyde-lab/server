@@ -140,10 +140,18 @@ async fn upload_then_sync_makes_the_document_readable_locally() {
     let document = wait_for_document(&client, id).await;
 
     assert_eq!(document.id(), id);
-    assert_eq!(document.content(), build_pdf("hello integration test").as_slice());
+    assert_eq!(
+        document.content(),
+        build_pdf("hello integration test").as_slice()
+    );
     assert_eq!(document.metadata().content_type(), "application/pdf");
     assert_eq!(document.metadata().size(), document.content().len() as u64);
-    assert!(document.metadata().transcript().contains("hello integration test"));
+    assert!(
+        document
+            .metadata()
+            .transcript()
+            .contains("hello integration test")
+    );
 }
 
 #[tokio::test]
@@ -171,7 +179,10 @@ async fn update_name_renames_the_document_once_synced() {
 
     assert_eq!(renamed.metadata().name(), "renamed.pdf");
     // The original upload's name is untouched: only `name` changes.
-    assert_eq!(renamed.metadata().original_name(), document.metadata().original_name());
+    assert_eq!(
+        renamed.metadata().original_name(),
+        document.metadata().original_name()
+    );
 }
 
 #[tokio::test]

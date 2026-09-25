@@ -31,10 +31,6 @@ impl ChangelogEntry {
     pub fn encrypted_content(&self) -> &[u8] {
         &self.encrypted_content
     }
-
-    pub fn size_byte(&self) -> u64 {
-        self.size_byte
-    }
 }
 
 /// Builds a [`ChangelogEntry`] filled with random-but-plausible data,

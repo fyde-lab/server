@@ -241,7 +241,12 @@ mod tests {
     async fn authenticate_exempts_start_login_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.v1.UsersService/StartLogin", &HeaderMap::new()).await;
+        let result = authenticate(
+            &sessions,
+            "/users.v1.UsersService/StartLogin",
+            &HeaderMap::new(),
+        )
+        .await;
 
         assert_eq!(result.unwrap(), None);
     }
@@ -250,7 +255,12 @@ mod tests {
     async fn authenticate_exempts_finish_login_without_a_token() {
         let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
 
-        let result = authenticate(&sessions, "/users.v1.UsersService/FinishLogin", &HeaderMap::new()).await;
+        let result = authenticate(
+            &sessions,
+            "/users.v1.UsersService/FinishLogin",
+            &HeaderMap::new(),
+        )
+        .await;
 
         assert_eq!(result.unwrap(), None);
     }
