@@ -5,6 +5,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{ChangelogEntry, ChangelogError, Service};
+use crate::tools::auth;
 
 pub mod proto {
     tonic::include_proto!("changelog.v1");
@@ -38,9 +39,10 @@ impl ChangelogServiceTrait for GrpcService {
         &self,
         request: Request<RecordEventRequest>,
     ) -> Result<Response<RecordEventResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
         let encrypted_content = request.into_inner().encrypted_content;
 
-        match self.service.record(encrypted_content).await {
+        match self.service.record(user_id, encrypted_content).await {
             Ok(entry) => Ok(Response::new(RecordEventResponse {
                 id: entry.id().to_string(),
             })),
@@ -101,6 +103,7 @@ mod tests {
 
     use super::*;
     use crate::domains::changelog::{DefaultService, SqliteChangelogStorage};
+    use crate::domains::sessions::FakeSession;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> GrpcService {
@@ -121,17 +124,22 @@ mod tests {
     async fn record_event_returns_a_uuidv7_id() {
         let grpc = grpc_service().await;
 
-        let first = grpc
-            .record_event(Request::new(RecordEventRequest {
-                encrypted_content: b"one".to_vec(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
+        let mut first_request = Request::new(RecordEventRequest {
+            encrypted_content: b"one".to_vec(),
+        });
+        first_request
+            .extensions_mut()
+            .insert(FakeSession::new().build());
+        let first = grpc.record_event(first_request).await.unwrap().into_inner();
+
+        let mut second_request = Request::new(RecordEventRequest {
+            encrypted_content: b"two".to_vec(),
+        });
+        second_request
+            .extensions_mut()
+            .insert(FakeSession::new().build());
         let second = grpc
-            .record_event(Request::new(RecordEventRequest {
-                encrypted_content: b"two".to_vec(),
-            }))
+            .record_event(second_request)
             .await
             .unwrap()
             .into_inner();
@@ -163,8 +171,14 @@ mod tests {
     #[tokio::test]
     async fn consume_since_replays_history_oldest_first() {
         let grpc = grpc_service().await;
-        grpc.service.record(b"one".to_vec()).await.unwrap();
-        grpc.service.record(b"two".to_vec()).await.unwrap();
+        grpc.service
+            .record(Uuid::new_v4(), b"one".to_vec())
+            .await
+            .unwrap();
+        grpc.service
+            .record(Uuid::new_v4(), b"two".to_vec())
+            .await
+            .unwrap();
 
         let mut stream = grpc
             .consume_since(Request::new(ConsumeSinceRequest { id: String::new() }))
@@ -182,8 +196,15 @@ mod tests {
     #[tokio::test]
     async fn consume_since_excludes_entries_before_the_requested_id() {
         let grpc = grpc_service().await;
-        let first = grpc.service.record(b"one".to_vec()).await.unwrap();
-        grpc.service.record(b"two".to_vec()).await.unwrap();
+        let first = grpc
+            .service
+            .record(Uuid::new_v4(), b"one".to_vec())
+            .await
+            .unwrap();
+        grpc.service
+            .record(Uuid::new_v4(), b"two".to_vec())
+            .await
+            .unwrap();
 
         let next = Uuid::from_u128(first.id().as_u128().wrapping_add(1));
         let mut stream = grpc
@@ -201,7 +222,10 @@ mod tests {
     #[tokio::test]
     async fn consume_since_continues_with_live_entries_after_the_replay() {
         let grpc = grpc_service().await;
-        grpc.service.record(b"one".to_vec()).await.unwrap();
+        grpc.service
+            .record(Uuid::new_v4(), b"one".to_vec())
+            .await
+            .unwrap();
 
         let mut stream = grpc
             .consume_since(Request::new(ConsumeSinceRequest { id: String::new() }))
@@ -212,7 +236,10 @@ mod tests {
         let replayed = stream.next().await.unwrap().unwrap();
         assert_eq!(replayed.encrypted_content, b"one");
 
-        grpc.service.record(b"two".to_vec()).await.unwrap();
+        grpc.service
+            .record(Uuid::new_v4(), b"two".to_vec())
+            .await
+            .unwrap();
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"two");

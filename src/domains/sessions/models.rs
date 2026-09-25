@@ -23,9 +23,6 @@ impl Session {
         self.id
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// session's user id back.
-    #[cfg(test)]
     pub fn user_id(&self) -> Uuid {
         self.user_id
     }

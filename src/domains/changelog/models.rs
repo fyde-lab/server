@@ -16,6 +16,10 @@ pub struct ChangelogEntry {
     /// UUIDv4) or otherwise unordered ids would silently corrupt replay
     /// ordering, so never inject one here.
     pub(super) id: Uuid,
+    /// The id of the authenticated user who recorded this entry, filled in
+    /// by `DefaultService::record` from the request's session, not supplied
+    /// by the client.
+    pub(super) user_id: Uuid,
     pub(super) encrypted_content: Vec<u8>,
     /// The size, in bytes, of `encrypted_content`. Filled in by
     /// `DefaultService::record` from `encrypted_content.len()` when the
@@ -26,6 +30,13 @@ pub struct ChangelogEntry {
 impl ChangelogEntry {
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// Only read by test fixtures today — production code never needs an
+    /// entry's user id back.
+    #[cfg(test)]
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
     }
 
     pub fn encrypted_content(&self) -> &[u8] {
@@ -48,6 +59,7 @@ impl FakeChangelogEntry {
         Self {
             entry: ChangelogEntry {
                 id: Uuid::now_v7(),
+                user_id: Uuid::new_v4(),
                 encrypted_content,
                 size_byte,
             },
@@ -56,6 +68,11 @@ impl FakeChangelogEntry {
 
     pub(crate) fn with_id(mut self, id: Uuid) -> Self {
         self.entry.id = id;
+        self
+    }
+
+    pub(crate) fn with_user_id(mut self, user_id: Uuid) -> Self {
+        self.entry.user_id = user_id;
         self
     }
 
@@ -84,9 +101,11 @@ mod tests {
     #[test]
     fn with_methods_override_defaults() {
         let id = Uuid::now_v7();
+        let user_id = Uuid::new_v4();
 
         let entry = FakeChangelogEntry::new()
             .with_id(id)
+            .with_user_id(user_id)
             .with_encrypted_content(vec![1, 2, 3])
             .build();
 
@@ -94,6 +113,7 @@ mod tests {
             entry,
             ChangelogEntry {
                 id,
+                user_id,
                 encrypted_content: vec![1, 2, 3],
                 size_byte: 3,
             }

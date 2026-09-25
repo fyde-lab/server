@@ -58,13 +58,14 @@ impl DefaultService {
 
 #[async_trait]
 impl Service for DefaultService {
-    async fn record(&self, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
+    async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
         // `consume_since`'s replay/pagination relies on id order matching
         // insertion order, so `uuid_provider` MUST generate a UUIDv7 (or
         // another strictly time-ordered id) — see `ChangelogEntry::id`.
         // `DefaultUuidProvider` satisfies this via `Uuid::now_v7()`.
         let entry = ChangelogEntry {
             id: self.uuid_provider.generate(),
+            user_id,
             size_byte: encrypted_content.len() as u64,
             encrypted_content,
         };
@@ -146,7 +147,7 @@ mod tests {
 
         // Run
         let recorded = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .record(entry.encrypted_content().to_vec())
+            .record(entry.user_id(), entry.encrypted_content().to_vec())
             .await
             .unwrap();
 
@@ -178,7 +179,7 @@ mod tests {
         let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
         let mut subscriber = service.events.subscribe();
         let recorded = service
-            .record(entry.encrypted_content().to_vec())
+            .record(entry.user_id(), entry.encrypted_content().to_vec())
             .await
             .unwrap();
         let received = subscriber.recv().await.unwrap();
@@ -364,7 +365,10 @@ mod tests {
         let mut stream = service.consume_since(None).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
-            .record(live_entry.encrypted_content().to_vec())
+            .record(
+                live_entry.user_id(),
+                live_entry.encrypted_content().to_vec(),
+            )
             .await
             .unwrap();
         let live = stream.next().await.unwrap().unwrap();
@@ -394,7 +398,10 @@ mod tests {
         let mut stream = service.consume_since(None).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
-            service.record(i.to_string().into_bytes()).await.unwrap();
+            service
+                .record(Uuid::new_v4(), i.to_string().into_bytes())
+                .await
+                .unwrap();
         }
 
         let result = loop {
