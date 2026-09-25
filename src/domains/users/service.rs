@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
@@ -80,6 +81,7 @@ impl UsersService for DefaultUsersService {
             username,
             opaque_record,
             encrypted_master_key,
+            total_size: 0,
             created_at: self.clock_provider.now(),
         };
 
@@ -164,6 +166,10 @@ impl UsersService for DefaultUsersService {
             .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
 
         Ok(LoggedInUser { user, session })
+    }
+
+    async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
+        self.storage.add_to_total_size(user_id, delta_bytes).await
     }
 }
 
@@ -575,5 +581,26 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn add_to_total_size_delegates_to_storage() {
+        let mut storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let user_id = uuid::Uuid::now_v7();
+        storage
+            .expect_add_to_total_size()
+            .with(eq(user_id), eq(42u64))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .add_to_total_size(user_id, 42)
+            .await
+            .unwrap();
     }
 }

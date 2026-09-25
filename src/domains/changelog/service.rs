@@ -5,6 +5,7 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
+use crate::domains::users::UsersService;
 use crate::tools::uuid::UuidProvider;
 
 use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::ChangelogStorage};
@@ -27,15 +28,21 @@ const MAX_PAGE_SIZE: u32 = 1000;
 pub struct DefaultService {
     storage: Arc<dyn ChangelogStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
+    users: Arc<dyn UsersService>,
     events: broadcast::Sender<ChangelogEntry>,
 }
 
 impl DefaultService {
-    pub fn new(storage: Arc<dyn ChangelogStorage>, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+    pub fn new(
+        storage: Arc<dyn ChangelogStorage>,
+        uuid_provider: Arc<dyn UuidProvider>,
+        users: Arc<dyn UsersService>,
+    ) -> Self {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self {
             storage,
             uuid_provider,
+            users,
             events,
         }
     }
@@ -71,6 +78,13 @@ impl Service for DefaultService {
         };
 
         self.storage.insert(&entry).await?;
+
+        self.users
+            .add_to_total_size(user_id, entry.size_byte)
+            .await
+            .map_err(|err| {
+                ChangelogError::Storage(format!("failed to update user total size: {err}"))
+            })?;
 
         // No subscriber is not an error: it just means nobody is watching.
         let _ = self.events.send(entry.clone());
@@ -122,6 +136,7 @@ mod tests {
     use super::*;
     use crate::domains::changelog::FakeChangelogEntry;
     use crate::domains::changelog::storage_sqlite::MockChangelogStorage;
+    use crate::domains::users::MockUsersService;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
@@ -130,6 +145,7 @@ mod tests {
         // Init
         let mut storage = MockChangelogStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
 
         // Variables
         let entry = FakeChangelogEntry::new().build();
@@ -144,12 +160,21 @@ mod tests {
             .with(eq(entry.clone()))
             .times(1)
             .return_once(|_| Ok(()));
+        users
+            .expect_add_to_total_size()
+            .with(
+                eq(entry.user_id()),
+                eq(entry.encrypted_content().len() as u64),
+            )
+            .times(1)
+            .return_once(|_, _| Ok(()));
 
         // Run
-        let recorded = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .record(entry.user_id(), entry.encrypted_content().to_vec())
-            .await
-            .unwrap();
+        let recorded =
+            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users))
+                .record(entry.user_id(), entry.encrypted_content().to_vec())
+                .await
+                .unwrap();
 
         // Asserts
         assert_eq!(recorded, entry);
@@ -160,6 +185,7 @@ mod tests {
         // Init
         let mut storage = MockChangelogStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
 
         // Variables
         let entry = FakeChangelogEntry::new().build();
@@ -174,9 +200,18 @@ mod tests {
             .with(eq(entry.clone()))
             .times(1)
             .return_once(|_| Ok(()));
+        users
+            .expect_add_to_total_size()
+            .with(
+                eq(entry.user_id()),
+                eq(entry.encrypted_content().len() as u64),
+            )
+            .times(1)
+            .return_once(|_, _| Ok(()));
 
         // Run
-        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
+        let service =
+            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
         let mut subscriber = service.events.subscribe();
         let recorded = service
             .record(entry.user_id(), entry.encrypted_content().to_vec())
@@ -210,10 +245,14 @@ mod tests {
             .return_once(move |_, _| Ok(returned_entries));
 
         // Run
-        let page = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(Some(id), 10)
-            .await
-            .unwrap();
+        let page = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(MockUsersService::new()),
+        )
+        .list_since(Some(id), 10)
+        .await
+        .unwrap();
 
         // Asserts
         assert_eq!(page, entries);
@@ -236,10 +275,14 @@ mod tests {
             .return_once(|_, _| Ok(Vec::new()));
 
         // Run
-        DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(Some(id), 0)
-            .await
-            .unwrap();
+        DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(MockUsersService::new()),
+        )
+        .list_since(Some(id), 0)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -259,10 +302,14 @@ mod tests {
             .return_once(|_, _| Ok(Vec::new()));
 
         // Run
-        DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .list_since(Some(id), MAX_PAGE_SIZE + 500)
-            .await
-            .unwrap();
+        DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(MockUsersService::new()),
+        )
+        .list_since(Some(id), MAX_PAGE_SIZE + 500)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -307,10 +354,14 @@ mod tests {
             .return_once(|_, _| Ok(Vec::new()));
 
         // Run
-        let mut stream = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider))
-            .consume_since(None)
-            .await
-            .unwrap();
+        let mut stream = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(MockUsersService::new()),
+        )
+        .consume_since(None)
+        .await
+        .unwrap();
         let replayed_first = stream.next().await.unwrap().unwrap();
         let replayed_second = stream.next().await.unwrap().unwrap();
         let replayed_third = stream.next().await.unwrap().unwrap();
@@ -326,6 +377,7 @@ mod tests {
         // Init
         let mut storage = MockChangelogStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
 
         // Variables
         let replayed_entry = FakeChangelogEntry::new()
@@ -359,9 +411,18 @@ mod tests {
             .with(eq(live_entry.clone()))
             .times(1)
             .return_once(|_| Ok(()));
+        users
+            .expect_add_to_total_size()
+            .with(
+                eq(live_entry.user_id()),
+                eq(live_entry.encrypted_content().len() as u64),
+            )
+            .times(1)
+            .return_once(|_, _| Ok(()));
 
         // Run
-        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
+        let service =
+            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
         let mut stream = service.consume_since(None).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
@@ -383,6 +444,7 @@ mod tests {
         // Init
         let mut storage = MockChangelogStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
 
         // Mocks
         storage
@@ -392,9 +454,11 @@ mod tests {
             .return_once(|_, _| Ok(Vec::new()));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
+        users.expect_add_to_total_size().returning(|_, _| Ok(()));
 
         // Run
-        let service = DefaultService::new(Arc::new(storage), Arc::new(uuid_provider));
+        let service =
+            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
         let mut stream = service.consume_since(None).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {

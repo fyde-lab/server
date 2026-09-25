@@ -18,6 +18,11 @@ pub struct User {
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// stored and returned as-is, never inspected or decrypted here.
     pub(super) encrypted_master_key: Vec<u8>,
+    /// The total size, in bytes, of every changelog entry this user has
+    /// recorded. `0` at account creation, and kept in sync by
+    /// `changelog::DefaultService::record` adding each new entry's size as
+    /// it's recorded — never computed here from a `SUM` query.
+    pub(super) total_size: u64,
     pub(super) created_at: SystemTime,
 }
 
@@ -91,6 +96,7 @@ impl FakeUser {
                 username: crate::testing::random_username(),
                 opaque_record: crate::testing::random_bytes(192),
                 encrypted_master_key: crate::testing::random_bytes(32),
+                total_size: 0,
                 created_at: crate::testing::random_past_time(),
             },
         }
@@ -113,6 +119,11 @@ impl FakeUser {
 
     pub fn with_encrypted_master_key(mut self, encrypted_master_key: impl Into<Vec<u8>>) -> Self {
         self.user.encrypted_master_key = encrypted_master_key.into();
+        self
+    }
+
+    pub fn with_total_size(mut self, total_size: u64) -> Self {
+        self.user.total_size = total_size;
         self
     }
 
@@ -195,6 +206,7 @@ mod tests {
             .with_username("pierre")
             .with_opaque_record(vec![9, 9, 9])
             .with_encrypted_master_key(vec![1, 2, 3])
+            .with_total_size(42)
             .with_created_at(created_at)
             .build();
 
@@ -205,6 +217,7 @@ mod tests {
                 username: "pierre".to_string(),
                 opaque_record: vec![9, 9, 9],
                 encrypted_master_key: vec![1, 2, 3],
+                total_size: 42,
                 created_at,
             }
         );

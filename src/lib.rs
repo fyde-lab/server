@@ -39,12 +39,6 @@ async fn serve(
     let server_setup = tools::opaque::load_or_create_server_setup(&pool).await?;
     let opaque: Arc<dyn OpaqueServer> = Arc::new(DefaultOpaqueServer::new(server_setup));
 
-    let changelog_storage = SqliteChangelogStorage::new(pool.clone());
-    let changelog_service: Arc<dyn changelog::Service> = Arc::new(DefaultChangelogService::new(
-        Arc::new(changelog_storage),
-        uuid_provider.clone(),
-    ));
-
     let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
     let sessions_service: Arc<dyn sessions::SessionsService> =
         Arc::new(DefaultSessionsService::new(
@@ -54,13 +48,20 @@ async fn serve(
             clock_provider.clone(),
         ));
 
-    let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
-    let users_service = Arc::new(DefaultUsersService::new(
+    let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
+    let users_service: Arc<dyn users::UsersService> = Arc::new(DefaultUsersService::new(
         Arc::new(users_storage),
-        uuid_provider,
+        uuid_provider.clone(),
         sessions_service.clone(),
         clock_provider,
         opaque,
+    ));
+
+    let changelog_storage = SqliteChangelogStorage::new(pool);
+    let changelog_service: Arc<dyn changelog::Service> = Arc::new(DefaultChangelogService::new(
+        Arc::new(changelog_storage),
+        uuid_provider,
+        users_service.clone(),
     ));
 
     tonic::transport::Server::builder()

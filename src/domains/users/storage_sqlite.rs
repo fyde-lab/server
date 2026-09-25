@@ -5,6 +5,7 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
 
 use crate::tools::uuid::UuidProvider;
 
@@ -46,6 +47,9 @@ pub trait UsersStorage: Send + Sync {
 
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
+
+    /// Atomically adds `delta_bytes` to `user_id`'s `total_size`.
+    async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 }
 
 /// A [`UsersStorage`] backed by a SQLite database.
@@ -70,12 +74,13 @@ impl SqliteUsersStorage {
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.username)
         .bind(&user.opaque_record)
         .bind(&user.encrypted_master_key)
+        .bind(user.total_size as i64)
         .bind(to_unix_secs(user.created_at)?)
         .execute(&self.pool)
         .await
@@ -92,7 +97,7 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, created_at FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, created_at FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -104,13 +109,26 @@ impl UsersStorage for SqliteUsersStorage {
         };
 
         let id: String = row.try_get("id").map_err(storage_err)?;
+        let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
             opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
+            total_size: total_size as u64,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
+    }
+
+    async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
+        sqlx::query("UPDATE users SET total_size = total_size + ? WHERE id = ?")
+            .bind(delta_bytes as i64)
+            .bind(user_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(storage_err)?;
+
+        Ok(())
     }
 }
 
@@ -118,7 +136,6 @@ impl UsersStorage for SqliteUsersStorage {
 mod tests {
     use super::*;
     use crate::tools::uuid::DefaultUuidProvider;
-    use uuid::Uuid;
 
     async fn storage() -> SqliteUsersStorage {
         let pool = crate::tools::sqlite::connect("sqlite::memory:")
@@ -133,6 +150,7 @@ mod tests {
             username: username.to_string(),
             opaque_record: vec![9, 8, 7, 6],
             encrypted_master_key: vec![1, 2, 3, 4],
+            total_size: 0,
             created_at: from_unix_secs(1_700_000_000),
         }
     }
@@ -167,5 +185,18 @@ mod tests {
         let err = storage.insert(&user("alice")).await.unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
+    }
+
+    #[tokio::test]
+    async fn add_to_total_size_accumulates_across_calls() {
+        let storage = storage().await;
+        let user = user("alice");
+        storage.insert(&user).await.unwrap();
+
+        storage.add_to_total_size(user.id, 10).await.unwrap();
+        storage.add_to_total_size(user.id, 5).await.unwrap();
+
+        let fetched = storage.fetch_by_username("alice").await.unwrap().unwrap();
+        assert_eq!(fetched.total_size, 15);
     }
 }

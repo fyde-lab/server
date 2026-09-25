@@ -12,6 +12,9 @@ pub use storage_sqlite::SqliteUsersStorage;
 pub(crate) use models::FakeUser;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum UsersError {
@@ -32,6 +35,7 @@ pub type Result<T> = std::result::Result<T, UsersError>;
 /// OPAQUE requires a response from the other party before the final
 /// message of either exchange can be computed; the server never receives
 /// anything password-equivalent at any point.
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait UsersService: Send + Sync {
     /// Computes the server's registration response for `username` from the
@@ -71,4 +75,9 @@ pub trait UsersService: Send + Sync {
         opaque_upload: &[u8],
         device_name: &str,
     ) -> Result<LoggedInUser>;
+
+    /// Atomically adds `delta_bytes` to `user_id`'s [`User::total_size`].
+    /// Called by `changelog::DefaultService::record` as each new entry is
+    /// recorded, never computed by summing changelog entries on read.
+    async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 }
