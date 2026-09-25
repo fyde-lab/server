@@ -82,8 +82,9 @@ impl Users for UsersGrpcService {
         };
 
         match self.service.finish_registration(new_user).await {
-            Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
+            Ok(LoggedInUser { session, user }) => Ok(Response::new(LoginResponse {
                 session_token: session.token().to_string(),
+                encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
             Err(err) => {
@@ -139,8 +140,9 @@ impl Users for UsersGrpcService {
             )
             .await
         {
-            Ok(LoggedInUser { session, .. }) => Ok(Response::new(LoginResponse {
+            Ok(LoggedInUser { session, user }) => Ok(Response::new(LoginResponse {
                 session_token: session.token().to_string(),
+                encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
             Err(UsersError::InvalidCredentials) => {
                 Err(Status::unauthenticated("invalid credentials"))
