@@ -171,6 +171,34 @@ impl UsersService for DefaultUsersService {
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
         self.storage.add_to_total_size(user_id, delta_bytes).await
     }
+
+    async fn start_change_password(&self, user_id: Uuid, opaque_request: &[u8]) -> Result<Vec<u8>> {
+        let user = self
+            .storage
+            .fetch_by_id(user_id)
+            .await?
+            .ok_or(UsersError::NotFound)?;
+
+        self.opaque
+            .registration_start(user.username().as_bytes(), opaque_request)
+            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
+    }
+
+    async fn finish_change_password(
+        &self,
+        user_id: Uuid,
+        opaque_upload: &[u8],
+        encrypted_master_key: Vec<u8>,
+    ) -> Result<()> {
+        let opaque_record = self
+            .opaque
+            .registration_finish(opaque_upload)
+            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
+
+        self.storage
+            .update_password(user_id, opaque_record, encrypted_master_key)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -581,6 +609,92 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn start_change_password_looks_up_the_username_from_the_user_id() {
+        let mut storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_username("alice").build();
+        let returned_user = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_user)));
+
+        opaque
+            .expect_registration_start()
+            .withf(|credential_identifier, request| {
+                credential_identifier == b"alice" && request == b"the-request"
+            })
+            .times(1)
+            .returning(|_, _| Ok(b"the-response".to_vec()));
+
+        let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_change_password(user.id(), b"the-request")
+            .await
+            .unwrap();
+
+        assert_eq!(response, b"the-response");
+    }
+
+    #[tokio::test]
+    async fn start_change_password_rejects_an_unknown_user_id() {
+        let mut storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_registration_start()` set up: the mock panics if it's
+        // called, proving an unknown user id never reaches the OPAQUE
+        // server at all.
+        let opaque = MockOpaqueServer::new();
+
+        let user_id = Uuid::now_v7();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_change_password(user_id, b"the-request")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn finish_change_password_replaces_the_opaque_record_and_master_key() {
+        let mut storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user_id = Uuid::now_v7();
+        opaque
+            .expect_registration_finish()
+            .withf(|upload| upload == b"the-upload")
+            .times(1)
+            .returning(|_| Ok(b"the-new-record".to_vec()));
+        storage
+            .expect_update_password()
+            .withf(move |id, record, key| {
+                *id == user_id && record == b"the-new-record" && key == b"the-new-key"
+            })
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+
+        service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_change_password(user_id, b"the-upload", b"the-new-key".to_vec())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

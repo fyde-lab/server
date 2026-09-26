@@ -48,8 +48,21 @@ pub trait UsersStorage: Send + Sync {
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
+    /// Fetches a user by id, or `None` if it doesn't exist.
+    async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>>;
+
     /// Atomically adds `delta_bytes` to `user_id`'s `total_size`.
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
+
+    /// Replaces `user_id`'s `opaque_record` and `encrypted_master_key` in
+    /// place, leaving every other column untouched. Fails with
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    async fn update_password(
+        &self,
+        user_id: Uuid,
+        opaque_record: Vec<u8>,
+        encrypted_master_key: Vec<u8>,
+    ) -> Result<()>;
 }
 
 /// A [`UsersStorage`] backed by a SQLite database.
@@ -120,6 +133,31 @@ impl UsersStorage for SqliteUsersStorage {
         }))
     }
 
+    async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
+        let row = sqlx::query(
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, created_at FROM users WHERE id = ?",
+        )
+        .bind(user_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let id: String = row.try_get("id").map_err(storage_err)?;
+        let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
+        Ok(Some(User {
+            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
+            username: row.try_get("username").map_err(storage_err)?,
+            opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
+            encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
+            total_size: total_size as u64,
+            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+        }))
+    }
+
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
         sqlx::query("UPDATE users SET total_size = total_size + ? WHERE id = ?")
             .bind(delta_bytes as i64)
@@ -127,6 +165,29 @@ impl UsersStorage for SqliteUsersStorage {
             .execute(&self.pool)
             .await
             .map_err(storage_err)?;
+
+        Ok(())
+    }
+
+    async fn update_password(
+        &self,
+        user_id: Uuid,
+        opaque_record: Vec<u8>,
+        encrypted_master_key: Vec<u8>,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE users SET opaque_record = ?, encrypted_master_key = ? WHERE id = ?",
+        )
+        .bind(opaque_record)
+        .bind(encrypted_master_key)
+        .bind(user_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
 
         Ok(())
     }
@@ -185,6 +246,55 @@ mod tests {
         let err = storage.insert(&user("alice")).await.unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
+    }
+
+    #[tokio::test]
+    async fn fetches_a_user_by_id() {
+        let storage = storage().await;
+        let user = user("alice");
+        storage.insert(&user).await.unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap();
+
+        assert_eq!(fetched, Some(user));
+    }
+
+    #[tokio::test]
+    async fn fetching_an_unknown_id_returns_none() {
+        let storage = storage().await;
+
+        let fetched = storage.fetch_by_id(Uuid::now_v7()).await.unwrap();
+
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn update_password_replaces_the_opaque_record_and_master_key() {
+        let storage = storage().await;
+        let user = user("alice");
+        storage.insert(&user).await.unwrap();
+
+        storage
+            .update_password(user.id, vec![1, 1, 1], vec![2, 2, 2])
+            .await
+            .unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched.opaque_record, vec![1, 1, 1]);
+        assert_eq!(fetched.encrypted_master_key, vec![2, 2, 2]);
+        assert_eq!(fetched.username, user.username);
+    }
+
+    #[tokio::test]
+    async fn update_password_rejects_an_unknown_user_id() {
+        let storage = storage().await;
+
+        let err = storage
+            .update_password(Uuid::now_v7(), vec![1], vec![2])
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
     }
 
     #[tokio::test]

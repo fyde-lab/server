@@ -31,9 +31,8 @@ impl User {
         self.id
     }
 
-    /// Only read by tests today — production code never needs a user's
-    /// username back.
-    #[cfg(test)]
+    /// Read by `start_change_password` to recover the OPAQUE credential
+    /// identifier for an account looked up by id rather than username.
     pub fn username(&self) -> &str {
         &self.username
     }

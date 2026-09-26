@@ -11,9 +11,10 @@ pub mod proto {
 }
 
 use proto::{
-    FinishLoginRequest, FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse,
-    LogoutRequest, LogoutResponse, StartLoginRequest, StartLoginResponse, StartRegistrationRequest,
-    StartRegistrationResponse,
+    FinishChangePasswordRequest, FinishChangePasswordResponse, FinishLoginRequest,
+    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse, LogoutRequest,
+    LogoutResponse, StartChangePasswordRequest, StartChangePasswordResponse, StartLoginRequest,
+    StartLoginResponse, StartRegistrationRequest, StartRegistrationResponse,
     users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
 
@@ -172,6 +173,66 @@ impl UsersServiceTrait for UsersGrpcService {
             Err(err) => {
                 tracing::error!("failed to close session: {err}");
                 Err(Status::internal("failed to close session"))
+            }
+        }
+    }
+
+    /// First step of changing the password of the account behind the
+    /// session [`AuthMiddleware`][crate::tools::auth::AuthMiddleware]
+    /// already authenticated this call against: forwards the client's
+    /// OPAQUE registration request (derived from the new password) to the
+    /// service and returns its response.
+    async fn start_change_password(
+        &self,
+        request: Request<StartChangePasswordRequest>,
+    ) -> Result<Response<StartChangePasswordResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let opaque_request = request.into_inner().opaque_request;
+
+        match self
+            .service
+            .start_change_password(user_id, &opaque_request)
+            .await
+        {
+            Ok(opaque_response) => Ok(Response::new(StartChangePasswordResponse {
+                opaque_response,
+            })),
+            Err(UsersError::NotFound) => {
+                Err(Status::unauthenticated("invalid authorization token"))
+            }
+            Err(err) => {
+                tracing::error!("failed to start change password: {err}");
+                Err(Status::internal("failed to start change password"))
+            }
+        }
+    }
+
+    /// Second and final step of changing password: persists the client's
+    /// finalized OPAQUE registration record and re-encrypted master key in
+    /// place of the account's previous ones.
+    async fn finish_change_password(
+        &self,
+        request: Request<FinishChangePasswordRequest>,
+    ) -> Result<Response<FinishChangePasswordResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let request = request.into_inner();
+
+        match self
+            .service
+            .finish_change_password(
+                user_id,
+                &request.opaque_upload,
+                request.encrypted_master_key,
+            )
+            .await
+        {
+            Ok(()) => Ok(Response::new(FinishChangePasswordResponse {})),
+            Err(UsersError::NotFound) => {
+                Err(Status::unauthenticated("invalid authorization token"))
+            }
+            Err(err) => {
+                tracing::error!("failed to finish change password: {err}");
+                Err(Status::internal("failed to finish change password"))
             }
         }
     }
@@ -458,6 +519,125 @@ mod tests {
 
         let err = grpc
             .logout(Request::new(LogoutRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// Drives a full client-side OPAQUE registration for a password change
+    /// against `grpc`, authenticated as `user_id`, returning the record to
+    /// send in a `FinishChangePasswordRequest`.
+    async fn opaque_change_password(
+        grpc: &UsersGrpcService,
+        user_id: uuid::Uuid,
+        new_password: &str,
+    ) -> Vec<u8> {
+        let mut rng = OsRng;
+        let start = ClientRegistration::<FydeCipherSuite>::start(&mut rng, new_password.as_bytes())
+            .unwrap();
+
+        let mut request = Request::new(StartChangePasswordRequest {
+            opaque_request: start.message.serialize().to_vec(),
+        });
+        request
+            .extensions_mut()
+            .insert(FakeSession::new().with_user_id(user_id).build());
+        let response = grpc
+            .start_change_password(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .opaque_response;
+
+        let finish = start
+            .state
+            .finish(
+                &mut rng,
+                new_password.as_bytes(),
+                RegistrationResponse::deserialize(&response).unwrap(),
+                ClientRegistrationFinishParameters::default(),
+            )
+            .unwrap();
+
+        finish.message.serialize().to_vec()
+    }
+
+    async fn user_id_for(grpc: &UsersGrpcService, username: &str) -> uuid::Uuid {
+        grpc.service
+            .fetch_by_username(username)
+            .await
+            .unwrap()
+            .unwrap()
+            .id()
+    }
+
+    #[tokio::test]
+    async fn change_password_lets_a_new_password_log_in() {
+        let grpc = grpc_service().await;
+        create_user(&grpc, "alice", "old password", "device").await;
+        let user_id = user_id_for(&grpc, "alice").await;
+
+        let opaque_upload = opaque_change_password(&grpc, user_id, "new password").await;
+        let mut finish_request = Request::new(FinishChangePasswordRequest {
+            opaque_upload,
+            encrypted_master_key: b"new-encrypted-master-key".to_vec(),
+        });
+        finish_request
+            .extensions_mut()
+            .insert(FakeSession::new().with_user_id(user_id).build());
+        grpc.finish_change_password(finish_request).await.unwrap();
+
+        let response = opaque_login(&grpc, "alice", "new password", "device").await;
+        assert_eq!(response.encrypted_master_key, b"new-encrypted-master-key");
+    }
+
+    #[tokio::test]
+    async fn change_password_rejects_the_old_password_afterwards() {
+        let grpc = grpc_service().await;
+        create_user(&grpc, "alice", "old password", "device").await;
+        let user_id = user_id_for(&grpc, "alice").await;
+
+        let opaque_upload = opaque_change_password(&grpc, user_id, "new password").await;
+        let mut finish_request = Request::new(FinishChangePasswordRequest {
+            opaque_upload,
+            encrypted_master_key: Vec::new(),
+        });
+        finish_request
+            .extensions_mut()
+            .insert(FakeSession::new().with_user_id(user_id).build());
+        grpc.finish_change_password(finish_request).await.unwrap();
+
+        let err = try_opaque_login(&grpc, "alice", "old password", "device")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn start_change_password_rejects_a_request_without_a_token() {
+        let grpc = grpc_service().await;
+
+        let err = grpc
+            .start_change_password(Request::new(StartChangePasswordRequest {
+                opaque_request: Vec::new(),
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn finish_change_password_rejects_a_request_without_a_token() {
+        let grpc = grpc_service().await;
+
+        let err = grpc
+            .finish_change_password(Request::new(FinishChangePasswordRequest {
+                opaque_upload: Vec::new(),
+                encrypted_master_key: Vec::new(),
+            }))
             .await
             .unwrap_err();
 

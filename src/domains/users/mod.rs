@@ -24,6 +24,8 @@ pub enum UsersError {
     UsernameTaken,
     #[error("invalid credentials")]
     InvalidCredentials,
+    #[error("user not found")]
+    NotFound,
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
@@ -80,4 +82,24 @@ pub trait UsersService: Send + Sync {
     /// Called by `changelog::DefaultService::record` as each new entry is
     /// recorded, never computed by summing changelog entries on read.
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
+
+    /// Computes the server's registration response for `user_id`'s account
+    /// from the client's serialized OPAQUE `RegistrationRequest` derived
+    /// from the new password. Like `start_registration`, but for an
+    /// account that already exists — the caller is authenticated via an
+    /// active session (see `tools::auth`), not a username field. Fails if
+    /// `user_id` doesn't match a known account.
+    async fn start_change_password(&self, user_id: Uuid, opaque_request: &[u8]) -> Result<Vec<u8>>;
+
+    /// Turns `opaque_upload` into the OPAQUE registration record that
+    /// replaces `user_id`'s previous one, and persists `encrypted_master_key`
+    /// (the master key, re-encrypted client-side under a key derived from
+    /// the new password's export key) in place of the old value. Fails if
+    /// `user_id` doesn't match a known account.
+    async fn finish_change_password(
+        &self,
+        user_id: Uuid,
+        opaque_upload: &[u8],
+        encrypted_master_key: Vec<u8>,
+    ) -> Result<()>;
 }
