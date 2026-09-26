@@ -45,6 +45,10 @@ impl ChangelogServiceTrait for GrpcService {
         match self.service.record(user_id, encrypted_content).await {
             Ok(entry) => Ok(Response::new(RecordEventResponse {
                 id: entry.id().to_string(),
+                previous_id: entry
+                    .previous_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
             })),
             Err(err) => {
                 tracing::error!("failed to record changelog event: {err}");
@@ -93,6 +97,10 @@ impl From<ChangelogEntry> for ConsumeSinceResponse {
         Self {
             id: entry.id().to_string(),
             encrypted_content: entry.encrypted_content().to_vec(),
+            previous_id: entry
+                .previous_id()
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
         }
     }
 }
@@ -153,6 +161,44 @@ mod tests {
 
         assert_eq!(first_id.get_version_num(), 7);
         assert!(second_id > first_id);
+    }
+
+    #[tokio::test]
+    async fn record_event_chains_previous_id_per_user() {
+        let grpc = grpc_service().await;
+        let session = FakeSession::new().build();
+
+        let mut first_request = Request::new(RecordEventRequest {
+            encrypted_content: b"one".to_vec(),
+        });
+        first_request.extensions_mut().insert(session.clone());
+        let first = grpc.record_event(first_request).await.unwrap().into_inner();
+
+        let mut second_request = Request::new(RecordEventRequest {
+            encrypted_content: b"two".to_vec(),
+        });
+        second_request.extensions_mut().insert(session.clone());
+        let second = grpc
+            .record_event(second_request)
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut other_user_request = Request::new(RecordEventRequest {
+            encrypted_content: b"three".to_vec(),
+        });
+        other_user_request
+            .extensions_mut()
+            .insert(FakeSession::new().build());
+        let other_user = grpc
+            .record_event(other_user_request)
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(first.previous_id.is_empty());
+        assert_eq!(second.previous_id, first.id);
+        assert!(other_user.previous_id.is_empty());
     }
 
     #[tokio::test]

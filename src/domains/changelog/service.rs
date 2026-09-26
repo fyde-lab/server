@@ -1,7 +1,7 @@
 use std::{pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
@@ -30,6 +30,12 @@ pub struct DefaultService {
     uuid_provider: Arc<dyn UuidProvider>,
     users: Arc<dyn UsersService>,
     events: broadcast::Sender<ChangelogEntry>,
+    /// Serializes [`Self::record`]'s read of
+    /// [`ChangelogStorage::latest_id_for_user`] against its own insert, so
+    /// two concurrent calls for the same user can't both read the same
+    /// latest id and assign it as `previous_id`, which would corrupt the
+    /// per-user chain consumers rely on to detect skipped entries.
+    record_lock: Mutex<()>,
 }
 
 impl DefaultService {
@@ -44,6 +50,7 @@ impl DefaultService {
             uuid_provider,
             users,
             events,
+            record_lock: Mutex::new(()),
         }
     }
 
@@ -66,6 +73,13 @@ impl DefaultService {
 #[async_trait]
 impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
+        // Held across the latest-id read and the insert below so two
+        // concurrent calls can't both read the same latest id — see
+        // `record_lock`.
+        let guard = self.record_lock.lock().await;
+
+        let previous_id = self.storage.latest_id_for_user(user_id).await?;
+
         // `consume_since`'s replay/pagination relies on id order matching
         // insertion order, so `uuid_provider` MUST generate a UUIDv7 (or
         // another strictly time-ordered id) — see `ChangelogEntry::id`.
@@ -75,9 +89,11 @@ impl Service for DefaultService {
             user_id,
             size_byte: encrypted_content.len() as u64,
             encrypted_content,
+            previous_id,
         };
 
         self.storage.insert(&entry).await?;
+        drop(guard);
 
         self.users
             .add_to_total_size(user_id, entry.size_byte)
@@ -151,6 +167,12 @@ mod tests {
         let entry = FakeChangelogEntry::new().build();
 
         // Mocks
+        let previous_id = entry.previous_id();
+        storage
+            .expect_latest_id_for_user()
+            .with(eq(entry.user_id()))
+            .times(1)
+            .return_once(move |_| Ok(previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -191,6 +213,12 @@ mod tests {
         let entry = FakeChangelogEntry::new().build();
 
         // Mocks
+        let previous_id = entry.previous_id();
+        storage
+            .expect_latest_id_for_user()
+            .with(eq(entry.user_id()))
+            .times(1)
+            .return_once(move |_| Ok(previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -402,6 +430,12 @@ mod tests {
             )
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
+        let live_entry_previous_id = live_entry.previous_id();
+        storage
+            .expect_latest_id_for_user()
+            .with(eq(live_entry.user_id()))
+            .times(1)
+            .return_once(move |_| Ok(live_entry_previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -452,6 +486,7 @@ mod tests {
             .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
+        storage.expect_latest_id_for_user().returning(|_| Ok(None));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
         users.expect_add_to_total_size().returning(|_, _| Ok(()));

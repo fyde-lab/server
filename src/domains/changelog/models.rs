@@ -25,6 +25,14 @@ pub struct ChangelogEntry {
     /// `DefaultService::record` from `encrypted_content.len()` when the
     /// entry is created, not supplied by the client.
     pub(super) size_byte: u64,
+    /// The id of the entry immediately preceding this one *for the same
+    /// user* (see `user_id`), or `None` if this is the first entry this
+    /// user ever recorded. Filled in by `DefaultService::record` from
+    /// `ChangelogStorage::latest_id_for_user`, not supplied by the client.
+    /// Lets a consumer detect a gap in that user's entries — a
+    /// `previous_id` that doesn't match the last entry id it saw for that
+    /// user means an entry was skipped.
+    pub(super) previous_id: Option<Uuid>,
 }
 
 impl ChangelogEntry {
@@ -41,6 +49,10 @@ impl ChangelogEntry {
 
     pub fn encrypted_content(&self) -> &[u8] {
         &self.encrypted_content
+    }
+
+    pub fn previous_id(&self) -> Option<Uuid> {
+        self.previous_id
     }
 }
 
@@ -62,6 +74,7 @@ impl FakeChangelogEntry {
                 user_id: Uuid::new_v4(),
                 encrypted_content,
                 size_byte,
+                previous_id: Some(Uuid::now_v7()),
             },
         }
     }
@@ -79,6 +92,11 @@ impl FakeChangelogEntry {
     pub(crate) fn with_encrypted_content(mut self, encrypted_content: Vec<u8>) -> Self {
         self.entry.size_byte = encrypted_content.len() as u64;
         self.entry.encrypted_content = encrypted_content;
+        self
+    }
+
+    pub(crate) fn with_previous_id(mut self, previous_id: Option<Uuid>) -> Self {
+        self.entry.previous_id = previous_id;
         self
     }
 
@@ -107,6 +125,7 @@ mod tests {
             .with_id(id)
             .with_user_id(user_id)
             .with_encrypted_content(vec![1, 2, 3])
+            .with_previous_id(None)
             .build();
 
         assert_eq!(
@@ -116,6 +135,7 @@ mod tests {
                 user_id,
                 encrypted_content: vec![1, 2, 3],
                 size_byte: 3,
+                previous_id: None,
             }
         );
     }
