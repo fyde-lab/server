@@ -69,6 +69,7 @@ impl UsersService for DefaultUsersService {
             opaque_upload,
             device_name,
             encrypted_master_key,
+            language,
         } = new_user;
 
         let opaque_record = self
@@ -82,6 +83,7 @@ impl UsersService for DefaultUsersService {
             opaque_record,
             encrypted_master_key,
             total_size: 0,
+            language,
             created_at: self.clock_provider.now(),
         };
 
@@ -298,6 +300,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: session.name().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
+                language: user.language().to_string(),
             })
             .await
             .unwrap();
@@ -340,6 +343,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "some session name".to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
+                language: user.language().to_string(),
             })
             .await
             .unwrap_err();

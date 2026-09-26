@@ -87,13 +87,14 @@ impl SqliteUsersStorage {
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.username)
         .bind(&user.opaque_record)
         .bind(&user.encrypted_master_key)
         .bind(user.total_size as i64)
+        .bind(&user.language)
         .bind(to_unix_secs(user.created_at)?)
         .execute(&self.pool)
         .await
@@ -110,7 +111,7 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, created_at FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -129,13 +130,14 @@ impl UsersStorage for SqliteUsersStorage {
             opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
             total_size: total_size as u64,
+            language: row.try_get("language").map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
     }
 
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, created_at FROM users WHERE id = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at FROM users WHERE id = ?",
         )
         .bind(user_id.to_string())
         .fetch_optional(&self.pool)
@@ -154,6 +156,7 @@ impl UsersStorage for SqliteUsersStorage {
             opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
             total_size: total_size as u64,
+            language: row.try_get("language").map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
     }
@@ -212,6 +215,7 @@ mod tests {
             opaque_record: vec![9, 8, 7, 6],
             encrypted_master_key: vec![1, 2, 3, 4],
             total_size: 0,
+            language: "en".to_string(),
             created_at: from_unix_secs(1_700_000_000),
         }
     }

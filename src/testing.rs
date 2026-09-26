@@ -34,6 +34,8 @@ const DEVICES: &[&str] = &[
     "Pixel",
 ];
 
+const LANGUAGES: &[&str] = &["en", "fr", "de", "es", "pt", "ja"];
+
 /// `len` random bytes from the OS's CSPRNG.
 pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(len);
@@ -68,6 +70,10 @@ pub(crate) fn random_device_name() -> String {
 
 pub(crate) fn random_username() -> String {
     format!("{}_{}", pick(WORDS), random_hex(3))
+}
+
+pub(crate) fn random_language() -> String {
+    pick(LANGUAGES).to_string()
 }
 
 /// A random point in time within the last 30 days, so fixtures never carry

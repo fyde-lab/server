@@ -23,6 +23,9 @@ pub struct User {
     /// `changelog::DefaultService::record` adding each new entry's size as
     /// it's recorded — never computed here from a `SUM` query.
     pub(super) total_size: u64,
+    /// The user's preferred interface language (e.g. "en", "fr"), given by
+    /// the SDK at account creation.
+    pub(super) language: String,
     pub(super) created_at: SystemTime,
 }
 
@@ -43,6 +46,13 @@ impl User {
 
     pub fn encrypted_master_key(&self) -> &[u8] {
         &self.encrypted_master_key
+    }
+
+    /// Only read by tests today — production code never needs a user's
+    /// language back.
+    #[cfg(test)]
+    pub fn language(&self) -> &str {
+        &self.language
     }
 
     /// Only read by tests today — production code never needs a user's
@@ -69,6 +79,9 @@ pub struct NewUser {
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// persisted as-is alongside the new user.
     pub encrypted_master_key: Vec<u8>,
+    /// The user's preferred interface language (e.g. "en", "fr"), chosen by
+    /// the SDK/caller.
+    pub language: String,
 }
 
 /// The outcome of a successful login: the authenticated user and the new
@@ -96,6 +109,7 @@ impl FakeUser {
                 opaque_record: crate::testing::random_bytes(192),
                 encrypted_master_key: crate::testing::random_bytes(32),
                 total_size: 0,
+                language: crate::testing::random_language(),
                 created_at: crate::testing::random_past_time(),
             },
         }
@@ -123,6 +137,11 @@ impl FakeUser {
 
     pub fn with_total_size(mut self, total_size: u64) -> Self {
         self.user.total_size = total_size;
+        self
+    }
+
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.user.language = language.into();
         self
     }
 
@@ -206,6 +225,7 @@ mod tests {
             .with_opaque_record(vec![9, 9, 9])
             .with_encrypted_master_key(vec![1, 2, 3])
             .with_total_size(42)
+            .with_language("fr")
             .with_created_at(created_at)
             .build();
 
@@ -217,6 +237,7 @@ mod tests {
                 opaque_record: vec![9, 9, 9],
                 encrypted_master_key: vec![1, 2, 3],
                 total_size: 42,
+                language: "fr".to_string(),
                 created_at,
             }
         );

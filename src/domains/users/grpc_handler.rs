@@ -81,6 +81,7 @@ impl UsersServiceTrait for UsersGrpcService {
             opaque_upload: request.opaque_upload,
             device_name: request.device_name,
             encrypted_master_key: request.encrypted_master_key,
+            language: request.language,
         };
 
         match self.service.finish_registration(new_user).await {
@@ -383,6 +384,7 @@ mod tests {
             opaque_upload,
             device_name: device_name.to_string(),
             encrypted_master_key: Vec::new(),
+            language: "en".to_string(),
         }))
         .await
         .unwrap()
@@ -433,6 +435,7 @@ mod tests {
                 opaque_upload,
                 device_name: "device".to_string(),
                 encrypted_master_key: Vec::new(),
+                language: "en".to_string(),
             }))
             .await
             .unwrap_err();
