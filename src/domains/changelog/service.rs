@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::{pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
@@ -30,12 +31,15 @@ pub struct DefaultService {
     uuid_provider: Arc<dyn UuidProvider>,
     users: Arc<dyn UsersService>,
     events: broadcast::Sender<ChangelogEntry>,
-    /// Serializes [`Self::record`]'s read of
-    /// [`ChangelogStorage::latest_id_for_user`] against its own insert, so
-    /// two concurrent calls for the same user can't both read the same
-    /// latest id and assign it as `previous_id`, which would corrupt the
-    /// per-user chain consumers rely on to detect skipped entries.
-    record_lock: Mutex<()>,
+    /// One lock per user, serializing [`Self::record`]'s read of
+    /// [`ChangelogStorage::latest_id_for_user`] against its own insert for
+    /// that user, so two concurrent calls for the *same* user can't both
+    /// read the same latest id and assign it as `previous_id`, which would
+    /// corrupt the per-user chain consumers rely on to detect skipped
+    /// entries. Different users' calls never contend with each other.
+    /// Entries are never evicted — a long-lived, unbounded map is a known
+    /// gap here, the same shape as `UsersService`'s `pending_logins`.
+    record_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
 }
 
 impl DefaultService {
@@ -50,8 +54,19 @@ impl DefaultService {
             uuid_provider,
             users,
             events,
-            record_lock: Mutex::new(()),
+            record_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The per-user lock [`Self::record`] holds across its latest-id read
+    /// and insert — see [`Self::record_locks`].
+    async fn record_lock_for_user(&self, user_id: Uuid) -> Arc<Mutex<()>> {
+        self.record_locks
+            .lock()
+            .await
+            .entry(user_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Lists up to `limit` entries with an id greater than or equal to
@@ -74,9 +89,10 @@ impl DefaultService {
 impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
         // Held across the latest-id read and the insert below so two
-        // concurrent calls can't both read the same latest id — see
-        // `record_lock`.
-        let guard = self.record_lock.lock().await;
+        // concurrent calls for this user can't both read the same latest
+        // id — see `record_locks`.
+        let lock = self.record_lock_for_user(user_id).await;
+        let guard = lock.lock().await;
 
         let previous_id = self.storage.latest_id_for_user(user_id).await?;
 
