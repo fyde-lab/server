@@ -1,0 +1,172 @@
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
+use sqlx::{Row, SqlitePool};
+use uuid::Uuid;
+
+use crate::tools::uuid::UuidProvider;
+
+use super::{Result, Script, ScriptsError};
+
+fn storage_err(err: impl std::fmt::Display) -> ScriptsError {
+    ScriptsError::Storage(err.to_string())
+}
+
+/// Converts a [`SystemTime`] to the Unix-seconds representation stored in
+/// the `last_updated` column.
+fn to_unix_secs(time: SystemTime) -> Result<i64> {
+    Ok(time
+        .duration_since(UNIX_EPOCH)
+        .map_err(storage_err)?
+        .as_secs() as i64)
+}
+
+/// Converts a `last_updated` column value back into a [`SystemTime`].
+fn from_unix_secs(secs: i64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+}
+
+/// Low-level persistence operations for scripts, independent of any
+/// business logic (id/version generation, ...).
+#[cfg_attr(test, automock)]
+#[async_trait]
+pub trait ScriptsStorage: Send + Sync {
+    /// Persists a fully-formed script.
+    async fn insert(&self, script: &Script) -> Result<()>;
+
+    /// Fetches the script matching `id`, or `None` if it doesn't exist.
+    async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
+}
+
+/// A [`ScriptsStorage`] backed by a SQLite database.
+pub struct SqliteScriptsStorage {
+    pool: SqlitePool,
+    uuid_provider: Arc<dyn UuidProvider>,
+}
+
+impl SqliteScriptsStorage {
+    /// `pool` is expected to already have the `scripts` table migrated onto
+    /// it (see [`crate::tools::sqlite::connect`]), and to be shared with the
+    /// other storages persisting to the same SQLite database.
+    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
+        Self {
+            pool,
+            uuid_provider,
+        }
+    }
+}
+
+#[async_trait]
+impl ScriptsStorage for SqliteScriptsStorage {
+    async fn insert(&self, script: &Script) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(script.id.to_string())
+        .bind(script.user_id.to_string())
+        .bind(script.version as i64)
+        .bind(&script.script)
+        .bind(to_unix_secs(script.last_updated)?)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        Ok(())
+    }
+
+    async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, version, script, last_updated FROM scripts WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        Ok(Some(self.row_to_script(row)?))
+    }
+}
+
+impl SqliteScriptsStorage {
+    fn row_to_script(&self, row: sqlx::sqlite::SqliteRow) -> Result<Script> {
+        let id: String = row.try_get("id").map_err(storage_err)?;
+        let user_id: String = row.try_get("user_id").map_err(storage_err)?;
+        let version: i64 = row.try_get("version").map_err(storage_err)?;
+        Ok(Script {
+            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
+            user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
+            version: version as u64,
+            script: row.try_get("script").map_err(storage_err)?,
+            last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::uuid::DefaultUuidProvider;
+
+    async fn storage() -> (SqliteScriptsStorage, SqlitePool) {
+        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let storage = SqliteScriptsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+        (storage, pool)
+    }
+
+    /// Inserts a fixture user row so scripts referencing `id` satisfy the
+    /// `scripts.user_id` foreign key.
+    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(format!("user-{id}"))
+        .bind(vec![1u8, 2, 3])
+        .bind(1_700_000_000_i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn script(id: Uuid, user_id: Uuid) -> Script {
+        Script {
+            id,
+            user_id,
+            version: 1,
+            script: "echo hello".to_string(),
+            last_updated: from_unix_secs(1_700_000_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn inserts_and_fetches_a_script_by_id() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script = script(Uuid::now_v7(), user_id);
+
+        storage.insert(&script).await.unwrap();
+
+        let fetched = storage.fetch_by_id(script.id).await.unwrap();
+
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
+    async fn fetching_an_unknown_id_returns_none() {
+        let (storage, _pool) = storage().await;
+
+        let fetched = storage.fetch_by_id(Uuid::now_v7()).await.unwrap();
+
+        assert_eq!(fetched, None);
+    }
+}
