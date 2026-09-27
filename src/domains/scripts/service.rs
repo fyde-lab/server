@@ -3,7 +3,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::domains::users::User;
 use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
 
 use super::{NewScript, Result, Script, ScriptsService, storage_sqlite::ScriptsStorage};
@@ -62,14 +61,14 @@ impl ScriptsService for DefaultScriptsService {
         self.storage.fetch_by_id(id).await
     }
 
-    async fn enable(&self, user: &User, script: &Script) -> Result<()> {
+    async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
         self.storage
-            .enable(user.id(), script.id(), self.clock_provider.now())
+            .enable(user_id, script_id, self.clock_provider.now())
             .await
     }
 
-    async fn disable(&self, user: &User, script: &Script) -> Result<()> {
-        self.storage.disable(user.id(), script.id()).await
+    async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
+        self.storage.disable(user_id, script_id).await
     }
 }
 
@@ -216,7 +215,7 @@ mod tests {
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
         )
-        .enable(&user, &script)
+        .enable(user.id(), script.id())
         .await
         .unwrap();
     }
@@ -245,7 +244,7 @@ mod tests {
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
         )
-        .disable(&user, &script)
+        .disable(user.id(), script.id())
         .await
         .unwrap();
     }

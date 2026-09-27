@@ -27,44 +27,26 @@ impl Script {
         self.user_id
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's name back.
-    #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's visibility back.
-    #[cfg(test)]
     pub fn is_public(&self) -> bool {
         self.is_public
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's icon back.
-    #[cfg(test)]
     pub fn icon(&self) -> Option<&[u8]> {
         self.icon.as_deref()
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's version back.
-    #[cfg(test)]
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's content back.
-    #[cfg(test)]
     pub fn script(&self) -> &str {
         &self.script
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's last-updated time back.
-    #[cfg(test)]
     pub fn last_updated(&self) -> SystemTime {
         self.last_updated
     }

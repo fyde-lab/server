@@ -1,7 +1,9 @@
+mod grpc_handler;
 mod models;
 mod service;
 mod storage_sqlite;
 
+pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
 pub use models::{NewScript, Script};
@@ -12,8 +14,6 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 use uuid::Uuid;
-
-use crate::domains::users::User;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptsError {
@@ -33,11 +33,11 @@ pub trait ScriptsService: Send + Sync {
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
 
-    /// Enables `script` for `user`. Enabling an already-enabled script is a
-    /// no-op.
-    async fn enable(&self, user: &User, script: &Script) -> Result<()>;
+    /// Enables `script_id` for `user_id`. Enabling an already-enabled
+    /// script is a no-op.
+    async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
-    /// Disables `script` for `user`. Disabling a script that isn't enabled
-    /// is a no-op.
-    async fn disable(&self, user: &User, script: &Script) -> Result<()>;
+    /// Disables `script_id` for `user_id`. Disabling a script that isn't
+    /// enabled is a no-op.
+    async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 }
