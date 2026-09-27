@@ -3,6 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::domains::users::User;
 use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
 
 use super::{NewScript, Result, Script, ScriptsService, storage_sqlite::ScriptsStorage};
@@ -33,11 +34,20 @@ impl DefaultScriptsService {
 #[async_trait]
 impl ScriptsService for DefaultScriptsService {
     async fn create(&self, new_script: NewScript) -> Result<Script> {
-        let NewScript { user_id, script } = new_script;
+        let NewScript {
+            user_id,
+            name,
+            is_public,
+            icon,
+            script,
+        } = new_script;
 
         let script = Script {
             id: self.uuid_provider.generate(),
             user_id,
+            name,
+            is_public,
+            icon,
             version: 1,
             script,
             last_updated: self.clock_provider.now(),
@@ -51,6 +61,16 @@ impl ScriptsService for DefaultScriptsService {
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         self.storage.fetch_by_id(id).await
     }
+
+    async fn enable(&self, user: &User, script: &Script) -> Result<()> {
+        self.storage
+            .enable(user.id(), script.id(), self.clock_provider.now())
+            .await
+    }
+
+    async fn disable(&self, user: &User, script: &Script) -> Result<()> {
+        self.storage.disable(user.id(), script.id()).await
+    }
 }
 
 #[cfg(test)]
@@ -58,6 +78,7 @@ mod tests {
     use super::*;
     use crate::domains::scripts::FakeScript;
     use crate::domains::scripts::storage_sqlite::MockScriptsStorage;
+    use crate::domains::users::FakeUser;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
@@ -95,6 +116,9 @@ mod tests {
         )
         .create(NewScript {
             user_id: script.user_id(),
+            name: script.name().to_string(),
+            is_public: script.is_public(),
+            icon: script.icon().map(|icon| icon.to_vec()),
             script: script.script().to_string(),
         })
         .await
@@ -164,5 +188,65 @@ mod tests {
 
         // Asserts
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn enables_a_script_for_a_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let script = FakeScript::new().build();
+        let now = crate::testing::random_past_time();
+
+        // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
+        storage
+            .expect_enable()
+            .with(eq(user.id()), eq(script.id()), eq(now))
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+
+        // Run
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .enable(&user, &script)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disables_a_script_for_a_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let script = FakeScript::new().build();
+
+        // Mocks
+        storage
+            .expect_disable()
+            .with(eq(user.id()), eq(script.id()))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        // Run
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .disable(&user, &script)
+        .await
+        .unwrap();
     }
 }

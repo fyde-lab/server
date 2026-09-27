@@ -13,6 +13,8 @@ use async_trait::async_trait;
 use mockall::automock;
 use uuid::Uuid;
 
+use crate::domains::users::User;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptsError {
     #[error("storage error: {0}")]
@@ -30,4 +32,12 @@ pub trait ScriptsService: Send + Sync {
 
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
+
+    /// Enables `script` for `user`. Enabling an already-enabled script is a
+    /// no-op.
+    async fn enable(&self, user: &User, script: &Script) -> Result<()>;
+
+    /// Disables `script` for `user`. Disabling a script that isn't enabled
+    /// is a no-op.
+    async fn disable(&self, user: &User, script: &Script) -> Result<()>;
 }

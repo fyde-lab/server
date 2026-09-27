@@ -59,6 +59,11 @@ pub(crate) fn random_u64(max: u64) -> u64 {
     (Uuid::new_v4().as_u128() % u128::from(max)) as u64
 }
 
+/// A random boolean.
+pub(crate) fn random_bool() -> bool {
+    random_u64(2) == 0
+}
+
 fn pick(words: &'static [&'static str]) -> &'static str {
     words[random_u64(words.len() as u64) as usize]
 }

@@ -39,6 +39,14 @@ pub trait ScriptsStorage: Send + Sync {
 
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
+
+    /// Records that `user_id` has enabled `script_id` as of `enabled_at`.
+    /// Idempotent: enabling an already-enabled script leaves the existing
+    /// row untouched.
+    async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()>;
+
+    /// Removes the record of `user_id` having enabled `script_id`, if any.
+    async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 }
 
 /// A [`ScriptsStorage`] backed by a SQLite database.
@@ -63,10 +71,13 @@ impl SqliteScriptsStorage {
 impl ScriptsStorage for SqliteScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO scripts (id, user_id, name, is_public, icon, version, script, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(script.id.to_string())
         .bind(script.user_id.to_string())
+        .bind(&script.name)
+        .bind(script.is_public)
+        .bind(&script.icon)
         .bind(script.version as i64)
         .bind(&script.script)
         .bind(to_unix_secs(script.last_updated)?)
@@ -79,7 +90,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let row = sqlx::query(
-            "SELECT id, user_id, version, script, last_updated FROM scripts WHERE id = ?",
+            "SELECT id, user_id, name, is_public, icon, version, script, last_updated FROM scripts WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -92,6 +103,31 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
         Ok(Some(self.row_to_script(row)?))
     }
+
+    async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO user_scripts (user_id, script_id, enabled_at) VALUES (?, ?, ?)",
+        )
+        .bind(user_id.to_string())
+        .bind(script_id.to_string())
+        .bind(to_unix_secs(enabled_at)?)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        Ok(())
+    }
+
+    async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM user_scripts WHERE user_id = ? AND script_id = ?")
+            .bind(user_id.to_string())
+            .bind(script_id.to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(storage_err)?;
+
+        Ok(())
+    }
 }
 
 impl SqliteScriptsStorage {
@@ -102,6 +138,9 @@ impl SqliteScriptsStorage {
         Ok(Script {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
+            name: row.try_get("name").map_err(storage_err)?,
+            is_public: row.try_get("is_public").map_err(storage_err)?,
+            icon: row.try_get("icon").map_err(storage_err)?,
             version: version as u64,
             script: row.try_get("script").map_err(storage_err)?,
             last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
@@ -141,10 +180,36 @@ mod tests {
         Script {
             id,
             user_id,
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: None,
             version: 1,
             script: "echo hello".to_string(),
             last_updated: from_unix_secs(1_700_000_000),
         }
+    }
+
+    /// Inserts a fixture script row so `user_scripts` rows referencing `id`
+    /// satisfy the `user_scripts.script_id` foreign key.
+    async fn insert_script(pool: &SqlitePool, id: Uuid, user_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES (?, ?, 1, 'echo hello', 1700000000)",
+        )
+        .bind(id.to_string())
+        .bind(user_id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn is_enabled(pool: &SqlitePool, user_id: Uuid, script_id: Uuid) -> bool {
+        sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = ? AND script_id = ?")
+            .bind(user_id.to_string())
+            .bind(script_id.to_string())
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .is_some()
     }
 
     #[tokio::test]
@@ -162,11 +227,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inserts_and_fetches_a_public_script_with_an_icon() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut script = script(Uuid::now_v7(), user_id);
+        script.is_public = true;
+        script.icon = Some(vec![1, 2, 3, 4]);
+
+        storage.insert(&script).await.unwrap();
+
+        let fetched = storage.fetch_by_id(script.id).await.unwrap();
+
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
     async fn fetching_an_unknown_id_returns_none() {
         let (storage, _pool) = storage().await;
 
         let fetched = storage.fetch_by_id(Uuid::now_v7()).await.unwrap();
 
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn enables_a_script_for_a_user() {
+        let (storage, pool) = storage().await;
+        let author_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, author_id).await;
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, author_id).await;
+
+        storage
+            .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        assert!(is_enabled(&pool, user_id, script_id).await);
+    }
+
+    #[tokio::test]
+    async fn enabling_an_already_enabled_script_is_a_no_op() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, user_id).await;
+        storage
+            .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        storage
+            .enable(user_id, script_id, from_unix_secs(1_800_000_000))
+            .await
+            .unwrap();
+
+        assert!(is_enabled(&pool, user_id, script_id).await);
+    }
+
+    #[tokio::test]
+    async fn disables_an_enabled_script() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, user_id).await;
+        storage
+            .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        storage.disable(user_id, script_id).await.unwrap();
+
+        assert!(!is_enabled(&pool, user_id, script_id).await);
+    }
+
+    #[tokio::test]
+    async fn disabling_a_script_that_isnt_enabled_is_a_no_op() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, user_id).await;
+
+        storage.disable(user_id, script_id).await.unwrap();
+
+        assert!(!is_enabled(&pool, user_id, script_id).await);
     }
 }

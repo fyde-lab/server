@@ -7,15 +7,15 @@ use uuid::Uuid;
 pub struct Script {
     pub(super) id: Uuid,
     pub(super) user_id: Uuid,
+    pub(super) name: String,
+    pub(super) is_public: bool,
+    pub(super) icon: Option<Vec<u8>>,
     pub(super) version: u64,
     pub(super) script: String,
     pub(super) last_updated: SystemTime,
 }
 
 impl Script {
-    /// Only read by test fixtures today — production code never needs a
-    /// script's id back.
-    #[cfg(test)]
     pub fn id(&self) -> Uuid {
         self.id
     }
@@ -25,6 +25,27 @@ impl Script {
     #[cfg(test)]
     pub fn user_id(&self) -> Uuid {
         self.user_id
+    }
+
+    /// Only read by test fixtures today — production code never needs a
+    /// script's name back.
+    #[cfg(test)]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Only read by test fixtures today — production code never needs a
+    /// script's visibility back.
+    #[cfg(test)]
+    pub fn is_public(&self) -> bool {
+        self.is_public
+    }
+
+    /// Only read by test fixtures today — production code never needs a
+    /// script's icon back.
+    #[cfg(test)]
+    pub fn icon(&self) -> Option<&[u8]> {
+        self.icon.as_deref()
     }
 
     /// Only read by test fixtures today — production code never needs a
@@ -53,6 +74,9 @@ impl Script {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScript {
     pub user_id: Uuid,
+    pub name: String,
+    pub is_public: bool,
+    pub icon: Option<Vec<u8>>,
     pub script: String,
 }
 
@@ -70,6 +94,9 @@ impl FakeScript {
             script: Script {
                 id: Uuid::now_v7(),
                 user_id: Uuid::now_v7(),
+                name: crate::testing::random_hex(8),
+                is_public: crate::testing::random_bool(),
+                icon: Some(crate::testing::random_bytes(16)),
                 version: 1,
                 script: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
@@ -84,6 +111,21 @@ impl FakeScript {
 
     pub(crate) fn with_user_id(mut self, user_id: Uuid) -> Self {
         self.script.user_id = user_id;
+        self
+    }
+
+    pub(crate) fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.script.name = name.into();
+        self
+    }
+
+    pub(crate) fn with_is_public(mut self, is_public: bool) -> Self {
+        self.script.is_public = is_public;
+        self
+    }
+
+    pub(crate) fn with_icon(mut self, icon: Option<Vec<u8>>) -> Self {
+        self.script.icon = icon;
         self
     }
 
@@ -115,6 +157,7 @@ mod tests {
     fn fake_script_builds_with_plausible_defaults() {
         let script = FakeScript::new().build();
 
+        assert!(!script.name.is_empty());
         assert!(!script.script.is_empty());
         assert_eq!(script.version, 1);
     }
@@ -128,6 +171,9 @@ mod tests {
         let script = FakeScript::new()
             .with_id(id)
             .with_user_id(user_id)
+            .with_name("My Script")
+            .with_is_public(true)
+            .with_icon(Some(vec![1, 2, 3]))
             .with_version(3)
             .with_script("echo hello")
             .with_last_updated(last_updated)
@@ -138,6 +184,9 @@ mod tests {
             Script {
                 id,
                 user_id,
+                name: "My Script".to_string(),
+                is_public: true,
+                icon: Some(vec![1, 2, 3]),
                 version: 3,
                 script: "echo hello".to_string(),
                 last_updated,
