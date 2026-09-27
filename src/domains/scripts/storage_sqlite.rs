@@ -47,6 +47,10 @@ pub trait ScriptsStorage: Send + Sync {
 
     /// Removes the record of `user_id` having enabled `script_id`, if any.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
+
+    /// Lists the scripts currently enabled for `user_id`, most recently
+    /// enabled first.
+    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
 }
 
 /// A [`ScriptsStorage`] backed by a SQLite database.
@@ -127,6 +131,24 @@ impl ScriptsStorage for SqliteScriptsStorage {
             .map_err(storage_err)?;
 
         Ok(())
+    }
+
+    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
+        let rows = sqlx::query(
+            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.last_updated \
+             FROM scripts \
+             INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
+             WHERE user_scripts.user_id = ? \
+             ORDER BY user_scripts.enabled_at DESC",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        rows.into_iter()
+            .map(|row| self.row_to_script(row))
+            .collect()
     }
 }
 
@@ -317,5 +339,37 @@ mod tests {
         storage.disable(user_id, script_id).await.unwrap();
 
         assert!(!is_enabled(&pool, user_id, script_id).await);
+    }
+
+    #[tokio::test]
+    async fn lists_the_scripts_enabled_for_a_user() {
+        let (storage, pool) = storage().await;
+        let author_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, author_id).await;
+        insert_user(&pool, user_id).await;
+        let enabled_script = script(Uuid::now_v7(), author_id);
+        let other_script = script(Uuid::now_v7(), author_id);
+        storage.insert(&enabled_script).await.unwrap();
+        storage.insert(&other_script).await.unwrap();
+        storage
+            .enable(user_id, enabled_script.id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        let listed = storage.list_enabled(user_id).await.unwrap();
+
+        assert_eq!(listed, vec![enabled_script]);
+    }
+
+    #[tokio::test]
+    async fn listing_enabled_scripts_for_a_user_with_none_returns_empty() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+
+        let listed = storage.list_enabled(user_id).await.unwrap();
+
+        assert_eq!(listed, vec![]);
     }
 }

@@ -70,6 +70,10 @@ impl ScriptsService for DefaultScriptsService {
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
         self.storage.disable(user_id, script_id).await
     }
+
+    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
+        self.storage.list_enabled(user_id).await
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +251,38 @@ mod tests {
         .disable(user.id(), script.id())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_the_scripts_enabled_for_a_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let scripts = vec![FakeScript::new().build(), FakeScript::new().build()];
+
+        // Mocks
+        let returned_scripts = scripts.clone();
+        storage
+            .expect_list_enabled()
+            .with(eq(user.id()))
+            .times(1)
+            .return_once(move |_| Ok(returned_scripts));
+
+        // Run
+        let listed = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .list_enabled(user.id())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(listed, scripts);
     }
 }

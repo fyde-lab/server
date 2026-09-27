@@ -40,4 +40,7 @@ pub trait ScriptsService: Send + Sync {
     /// Disables `script_id` for `user_id`. Disabling a script that isn't
     /// enabled is a no-op.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
+
+    /// Lists the scripts currently enabled for `user_id`.
+    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
 }

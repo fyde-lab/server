@@ -13,6 +13,7 @@ pub mod proto {
 use proto::{
     CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
     EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
+    ListUserScriptsRequest, ListUserScriptsResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -122,6 +123,23 @@ impl ScriptsServiceTrait for GrpcService {
             })?;
 
         Ok(Response::new(DisableScriptResponse {}))
+    }
+
+    /// Lists the scripts currently enabled for the authenticated user.
+    async fn list_user_scripts(
+        &self,
+        request: Request<ListUserScriptsRequest>,
+    ) -> Result<Response<ListUserScriptsResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+
+        let scripts = self.service.list_enabled(user_id).await.map_err(|err| {
+            tracing::error!("failed to list enabled scripts for user {user_id}: {err}");
+            Status::internal("failed to list scripts")
+        })?;
+
+        Ok(Response::new(ListUserScriptsResponse {
+            scripts: scripts.into_iter().map(Into::into).collect(),
+        }))
     }
 }
 
@@ -301,5 +319,64 @@ mod tests {
         });
         disable_request.extensions_mut().insert(session);
         grpc.disable_script(disable_request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lists_the_scripts_enabled_for_the_authenticated_user() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+        });
+        create_request.extensions_mut().insert(session.clone());
+        let script_id = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap()
+            .id;
+
+        let mut enable_request = Request::new(EnableScriptRequest {
+            script_id: script_id.clone(),
+        });
+        enable_request.extensions_mut().insert(session.clone());
+        grpc.enable_script(enable_request).await.unwrap();
+
+        let mut list_request = Request::new(ListUserScriptsRequest {});
+        list_request.extensions_mut().insert(session);
+        let listed = grpc
+            .list_user_scripts(list_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, script_id);
+    }
+
+    #[tokio::test]
+    async fn listing_scripts_for_a_user_with_none_enabled_returns_empty() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut list_request = Request::new(ListUserScriptsRequest {});
+        list_request.extensions_mut().insert(session);
+        let listed = grpc
+            .list_user_scripts(list_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+
+        assert!(listed.is_empty());
     }
 }
