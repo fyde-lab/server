@@ -48,6 +48,9 @@ pub trait ScriptsStorage: Send + Sync {
     /// Removes the record of `user_id` having enabled `script_id`, if any.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
+    /// Persists a fully-formed script over the row matching its id.
+    async fn update(&self, script: &Script) -> Result<()>;
+
     /// Lists the scripts currently enabled for `user_id`, most recently
     /// enabled first.
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
@@ -149,6 +152,24 @@ impl ScriptsStorage for SqliteScriptsStorage {
         rows.into_iter()
             .map(|row| self.row_to_script(row))
             .collect()
+    }
+
+    async fn update(&self, script: &Script) -> Result<()> {
+        sqlx::query(
+            "UPDATE scripts SET name = ?, is_public = ?, icon = ?, version = ?, script = ?, last_updated = ? WHERE id = ?",
+        )
+        .bind(&script.name)
+        .bind(script.is_public)
+        .bind(&script.icon)
+        .bind(script.version as i64)
+        .bind(&script.script)
+        .bind(to_unix_secs(script.last_updated)?)
+        .bind(script.id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        Ok(())
     }
 }
 
@@ -360,6 +381,28 @@ mod tests {
         let listed = storage.list_enabled(user_id).await.unwrap();
 
         assert_eq!(listed, vec![enabled_script]);
+    }
+
+    #[tokio::test]
+    async fn updates_a_script() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script = script(Uuid::now_v7(), user_id);
+        storage.insert(&script).await.unwrap();
+
+        let mut updated = script.clone();
+        updated.name = "New Name".to_string();
+        updated.is_public = true;
+        updated.icon = Some(vec![9, 9, 9]);
+        updated.version = 2;
+        updated.script = "echo updated".to_string();
+        updated.last_updated = from_unix_secs(1_800_000_000);
+        storage.update(&updated).await.unwrap();
+
+        let fetched = storage.fetch_by_id(script.id).await.unwrap();
+
+        assert_eq!(fetched, Some(updated));
     }
 
     #[tokio::test]

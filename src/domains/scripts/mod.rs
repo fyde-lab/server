@@ -6,7 +6,7 @@ mod storage_sqlite;
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
-pub use models::{NewScript, Script};
+pub use models::{NewScript, Script, UpdateScript};
 pub use service::DefaultScriptsService;
 pub use storage_sqlite::SqliteScriptsStorage;
 
@@ -19,6 +19,10 @@ use uuid::Uuid;
 pub enum ScriptsError {
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("script not found")]
+    NotFound,
+    #[error("user is not the owner of this script")]
+    Forbidden,
 }
 
 pub type Result<T> = std::result::Result<T, ScriptsError>;
@@ -40,6 +44,11 @@ pub trait ScriptsService: Send + Sync {
     /// Disables `script_id` for `user_id`. Disabling a script that isn't
     /// enabled is a no-op.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
+
+    /// Updates the script identified by `update`'s id, incrementing its
+    /// version. Fails with [`ScriptsError::NotFound`] if it doesn't exist,
+    /// and [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner.
+    async fn update(&self, update: UpdateScript) -> Result<Script>;
 
     /// Lists the scripts currently enabled for `user_id`.
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;

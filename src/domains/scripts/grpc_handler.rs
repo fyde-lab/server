@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{NewScript, Script, ScriptsService};
+use super::{NewScript, Script, ScriptsError, ScriptsService, UpdateScript};
 use crate::tools::auth;
 
 pub mod proto {
@@ -13,7 +13,7 @@ pub mod proto {
 use proto::{
     CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
     EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
-    ListUserScriptsRequest, ListUserScriptsResponse,
+    ListUserScriptsRequest, ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -123,6 +123,44 @@ impl ScriptsServiceTrait for GrpcService {
             })?;
 
         Ok(Response::new(DisableScriptResponse {}))
+    }
+
+    /// Updates a script owned by the authenticated user, incrementing its
+    /// version. Fails with NOT_FOUND if it doesn't exist, and
+    /// PERMISSION_DENIED if the authenticated user isn't its owner.
+    async fn update_script(
+        &self,
+        request: Request<UpdateScriptRequest>,
+    ) -> Result<Response<UpdateScriptResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let request = request.into_inner();
+        let id = parse_uuid("id", &request.id)?;
+
+        let script = self
+            .service
+            .update(UpdateScript {
+                id,
+                user_id,
+                name: request.name,
+                is_public: request.is_public,
+                icon: (!request.icon.is_empty()).then_some(request.icon),
+                script: request.script,
+            })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::NotFound => Status::not_found("script not found"),
+                ScriptsError::Forbidden => {
+                    Status::permission_denied("user is not the owner of this script")
+                }
+                ScriptsError::Storage(err) => {
+                    tracing::error!("failed to update script {id}: {err}");
+                    Status::internal("failed to update script")
+                }
+            })?;
+
+        Ok(Response::new(UpdateScriptResponse {
+            script: Some(script.into()),
+        }))
     }
 
     /// Lists the scripts currently enabled for the authenticated user.
@@ -360,6 +398,106 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, script_id);
+    }
+
+    #[tokio::test]
+    async fn updates_a_script_and_increments_its_version() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+        });
+        create_request.extensions_mut().insert(session.clone());
+        let created = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let mut update_request = Request::new(UpdateScriptRequest {
+            id: created.id.clone(),
+            name: "New Name".to_string(),
+            is_public: true,
+            icon: vec![9, 9, 9],
+            script: "echo updated".to_string(),
+        });
+        update_request.extensions_mut().insert(session);
+
+        let updated = grpc
+            .update_script(update_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "New Name");
+        assert!(updated.is_public);
+        assert_eq!(updated.icon, vec![9, 9, 9]);
+        assert_eq!(updated.script, "echo updated");
+        assert_eq!(updated.version, 2);
+    }
+
+    #[tokio::test]
+    async fn updating_an_unknown_script_returns_not_found() {
+        let (grpc, _pool) = grpc_service().await;
+        let mut request = Request::new(UpdateScriptRequest {
+            id: Uuid::now_v7().to_string(),
+            name: "New Name".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo updated".to_string(),
+        });
+        request.extensions_mut().insert(FakeSession::new().build());
+
+        let err = grpc.update_script(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn updating_a_script_owned_by_another_user_is_forbidden() {
+        let (grpc, pool) = grpc_service().await;
+        let owner = FakeSession::new().build();
+        let other_user = FakeSession::new().build();
+        insert_user(&pool, owner.user_id()).await;
+        insert_user(&pool, other_user.user_id()).await;
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+        });
+        create_request.extensions_mut().insert(owner);
+        let created = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let mut update_request = Request::new(UpdateScriptRequest {
+            id: created.id.clone(),
+            name: "New Name".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo updated".to_string(),
+        });
+        update_request.extensions_mut().insert(other_user);
+
+        let err = grpc.update_script(update_request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
 
-use super::{NewScript, Result, Script, ScriptsService, storage_sqlite::ScriptsStorage};
+use super::{
+    NewScript, Result, Script, ScriptsError, ScriptsService, UpdateScript,
+    storage_sqlite::ScriptsStorage,
+};
 
 /// The default [`ScriptsService`] implementation: generates a script's id
 /// and assigns its initial version, delegating persistence to an injected
@@ -73,6 +76,33 @@ impl ScriptsService for DefaultScriptsService {
 
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
         self.storage.list_enabled(user_id).await
+    }
+
+    async fn update(&self, update: UpdateScript) -> Result<Script> {
+        let existing = self
+            .storage
+            .fetch_by_id(update.id)
+            .await?
+            .ok_or(ScriptsError::NotFound)?;
+
+        if existing.user_id != update.user_id {
+            return Err(ScriptsError::Forbidden);
+        }
+
+        let script = Script {
+            id: existing.id,
+            user_id: existing.user_id,
+            name: update.name,
+            is_public: update.is_public,
+            icon: update.icon,
+            version: existing.version + 1,
+            script: update.script,
+            last_updated: self.clock_provider.now(),
+        };
+
+        self.storage.update(&script).await?;
+
+        Ok(script)
     }
 }
 
@@ -284,5 +314,129 @@ mod tests {
 
         // Asserts
         assert_eq!(listed, scripts);
+    }
+
+    #[tokio::test]
+    async fn updates_a_script_and_increments_its_version() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let existing = FakeScript::new().with_version(1).build();
+        let now = crate::testing::random_past_time();
+
+        // Mocks
+        let returned_existing = existing.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(existing.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_existing)));
+        clock_provider.expect_now().times(1).return_const(now);
+        storage
+            .expect_update()
+            .withf(move |script| script.version() == 2)
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let updated = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .update(UpdateScript {
+            id: existing.id(),
+            user_id: existing.user_id(),
+            name: "New Name".to_string(),
+            is_public: true,
+            icon: Some(vec![9, 9, 9]),
+            script: "echo updated".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(updated.version(), 2);
+        assert_eq!(updated.name(), "New Name");
+        assert_eq!(updated.last_updated(), now);
+    }
+
+    #[tokio::test]
+    async fn updating_an_unknown_script_fails_with_not_found() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+        let id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_fetch_by_id()
+            .with(eq(id))
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .update(UpdateScript {
+            id,
+            user_id: Uuid::now_v7(),
+            name: "New Name".to_string(),
+            is_public: false,
+            icon: None,
+            script: "echo updated".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn updating_a_script_owned_by_another_user_fails_with_forbidden() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let existing = FakeScript::new().build();
+        let other_user_id = Uuid::now_v7();
+
+        // Mocks
+        let returned_existing = existing.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(existing.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_existing)));
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .update(UpdateScript {
+            id: existing.id(),
+            user_id: other_user_id,
+            name: "New Name".to_string(),
+            is_public: false,
+            icon: None,
+            script: "echo updated".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::Forbidden));
     }
 }

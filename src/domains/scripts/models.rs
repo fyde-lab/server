@@ -62,6 +62,17 @@ pub struct NewScript {
     pub script: String,
 }
 
+/// A request to update an existing script, made by `user_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateScript {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub name: String,
+    pub is_public: bool,
+    pub icon: Option<Vec<u8>>,
+    pub script: String,
+}
+
 /// Builds a [`Script`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
