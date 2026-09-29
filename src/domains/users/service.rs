@@ -87,6 +87,12 @@ impl UsersService for DefaultUsersService {
             language,
         } = new_user;
 
+        // Already checked by `new_user.validate()` above (`valid_language`),
+        // so this can't fail in practice.
+        let language = language
+            .parse()
+            .map_err(|_| UsersError::InvalidInput("language: invalid BCP 47 tag".to_string()))?;
+
         let opaque_record = self
             .opaque
             .registration_finish(&opaque_upload)
@@ -920,7 +926,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
                 encrypted_master_key: Vec::new(),
-                language: "english".to_string(),
+                language: "123".to_string(),
             })
             .await
             .unwrap_err();

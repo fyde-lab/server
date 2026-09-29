@@ -94,7 +94,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(&user.opaque_record)
         .bind(&user.encrypted_master_key)
         .bind(user.total_size as i64)
-        .bind(&user.language)
+        .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
         .execute(&self.pool)
         .await
@@ -124,13 +124,14 @@ impl UsersStorage for SqliteUsersStorage {
 
         let id: String = row.try_get("id").map_err(storage_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
+        let language: String = row.try_get("language").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
             opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
             total_size: total_size as u64,
-            language: row.try_get("language").map_err(storage_err)?,
+            language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
     }
@@ -150,13 +151,14 @@ impl UsersStorage for SqliteUsersStorage {
 
         let id: String = row.try_get("id").map_err(storage_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
+        let language: String = row.try_get("language").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
             opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
             encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
             total_size: total_size as u64,
-            language: row.try_get("language").map_err(storage_err)?,
+            language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         }))
     }
@@ -215,7 +217,7 @@ mod tests {
             opaque_record: vec![9, 8, 7, 6],
             encrypted_master_key: vec![1, 2, 3, 4],
             total_size: 0,
-            language: "en".to_string(),
+            language: "en".parse().unwrap(),
             created_at: from_unix_secs(1_700_000_000),
         }
     }

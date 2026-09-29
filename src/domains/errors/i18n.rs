@@ -1,11 +1,14 @@
+use unic_langid::LanguageIdentifier;
+
 use super::ErrorCode;
 
-/// Returns `code`'s user-facing message translated into `language` (an
-/// ISO 639-1 code, e.g. `"en"`, `"fr"`, matching [`crate::domains::users::User::language`]).
-/// Falls back to English for a language without a translation table below,
-/// rather than failing or returning an empty string.
-pub fn localize(code: &ErrorCode, language: &str) -> String {
-    match language {
+/// Returns `code`'s user-facing message translated into `language` (matched
+/// on its primary language subtag, e.g. `"en"`, `"fr"`, ignoring any
+/// region/script — see [`crate::domains::users::User::language`]). Falls
+/// back to English for a language without a translation table below, rather
+/// than failing or returning an empty string.
+pub fn localize(code: &ErrorCode, language: &LanguageIdentifier) -> String {
+    match language.language.as_str() {
         "fr" => localize_fr(code),
         "de" => localize_de(code),
         "es" => localize_es(code),
@@ -110,7 +113,7 @@ mod tests {
     #[test]
     fn falls_back_to_english_for_an_unsupported_language() {
         assert_eq!(
-            localize(&ErrorCode::MissingField, "xx"),
+            localize(&ErrorCode::MissingField, &"xx".parse().unwrap()),
             localize_en(&ErrorCode::MissingField)
         );
     }
@@ -118,6 +121,7 @@ mod tests {
     #[test]
     fn localizes_into_each_supported_language() {
         for language in ["en", "fr", "de", "es", "pt", "ja"] {
+            let language: LanguageIdentifier = language.parse().unwrap();
             for code in [
                 ErrorCode::MissingField,
                 ErrorCode::StringTooLong,
@@ -128,7 +132,7 @@ mod tests {
                 ErrorCode::InvalidPassword,
                 ErrorCode::Custom("some_code".to_string()),
             ] {
-                assert!(!localize(&code, language).is_empty());
+                assert!(!localize(&code, &language).is_empty());
             }
         }
     }
@@ -138,7 +142,8 @@ mod tests {
         let code = ErrorCode::Custom("some_code".to_string());
 
         for language in ["en", "fr", "de", "es", "pt", "ja"] {
-            assert!(localize(&code, language).contains("some_code"));
+            let language: LanguageIdentifier = language.parse().unwrap();
+            assert!(localize(&code, &language).contains("some_code"));
         }
     }
 }

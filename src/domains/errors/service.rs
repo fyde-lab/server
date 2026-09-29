@@ -62,7 +62,10 @@ impl ErrorsService for DefaultErrorsService {
 
 /// Builds the `google.rpc.BadRequest.FieldViolation` for `field_error`,
 /// localizing its [`LocalizedMessage`] into `language`.
-fn field_violation(field_error: FieldError, language: &str) -> tonic_types::FieldViolation {
+fn field_violation(
+    field_error: FieldError,
+    language: &unic_langid::LanguageIdentifier,
+) -> tonic_types::FieldViolation {
     tonic_types::FieldViolation {
         field: field_error.field,
         description: field_error.code.message(),
@@ -258,12 +261,13 @@ mod tests {
     #[test]
     fn field_violation_localizes_the_message_into_the_given_language() {
         // Run
+        let language = "fr".parse().unwrap();
         let violation = field_violation(
             FieldError {
                 field: "username".to_string(),
                 code: ErrorCode::StringTooShort,
             },
-            "fr",
+            &language,
         );
 
         // Asserts
@@ -273,19 +277,20 @@ mod tests {
         assert_eq!(localized_message.locale, "fr");
         assert_eq!(
             localized_message.message,
-            i18n::localize(&ErrorCode::StringTooShort, "fr")
+            i18n::localize(&ErrorCode::StringTooShort, &language)
         );
     }
 
     #[test]
     fn field_violation_falls_back_to_english_for_an_unsupported_language() {
         // Run
+        let language = "xx".parse().unwrap();
         let violation = field_violation(
             FieldError {
                 field: "username".to_string(),
                 code: ErrorCode::StringTooShort,
             },
-            "xx",
+            &language,
         );
 
         // Asserts
@@ -295,7 +300,7 @@ mod tests {
         assert_eq!(localized_message.locale, "xx");
         assert_eq!(
             localized_message.message,
-            i18n::localize(&ErrorCode::StringTooShort, "en")
+            i18n::localize(&ErrorCode::StringTooShort, &"en".parse().unwrap())
         );
     }
 }

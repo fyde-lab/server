@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use garde::Validate;
+use unic_langid::LanguageIdentifier;
 use uuid::Uuid;
 
 use crate::domains::sessions::Session;
@@ -16,7 +17,6 @@ const MAX_DEVICE_NAME_LEN: usize = 128;
 const MAX_LOGIN_ID_LEN: usize = 64;
 const MAX_OPAQUE_MESSAGE_LEN: usize = 4096;
 const MAX_ENCRYPTED_MASTER_KEY_LEN: usize = 4096;
-const LANGUAGE_LEN: usize = 2;
 
 fn username_charset(username: &str, _ctx: &()) -> garde::Result {
     if !username
@@ -30,10 +30,13 @@ fn username_charset(username: &str, _ctx: &()) -> garde::Result {
     Ok(())
 }
 
-fn lowercase_ascii(value: &str, _ctx: &()) -> garde::Result {
-    if !value.bytes().all(|b| b.is_ascii_lowercase()) {
-        return Err(garde::Error::new("must be lowercase ASCII"));
-    }
+/// Checks that `value` parses as a well-formed BCP 47 language tag (e.g.
+/// `"en"`, `"fr-CA"`), via [`unic_langid`] rather than an ad hoc
+/// length/charset check.
+fn valid_language(value: &str, _ctx: &()) -> garde::Result {
+    value
+        .parse::<LanguageIdentifier>()
+        .map_err(|_| garde::Error::new("must be a well-formed BCP 47 language tag"))?;
     Ok(())
 }
 
@@ -138,9 +141,9 @@ pub struct User {
     /// `changelog::DefaultService::record` adding each new entry's size as
     /// it's recorded — never computed here from a `SUM` query.
     pub(super) total_size: u64,
-    /// The user's preferred interface language (e.g. "en", "fr"), given by
-    /// the SDK at account creation.
-    pub(super) language: String,
+    /// The user's preferred interface language, given by the SDK at account
+    /// creation.
+    pub(super) language: LanguageIdentifier,
     pub(super) created_at: SystemTime,
 }
 
@@ -165,7 +168,7 @@ impl User {
 
     /// Read by `errors::i18n::localize` to translate a validation error's
     /// message into the user's preferred language.
-    pub fn language(&self) -> &str {
+    pub fn language(&self) -> &LanguageIdentifier {
         &self.language
     }
 
@@ -200,9 +203,9 @@ pub struct NewUser {
     /// persisted as-is alongside the new user.
     #[garde(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
-    /// The user's preferred interface language (e.g. "en", "fr"), chosen by
-    /// the SDK/caller.
-    #[garde(length(equal = LANGUAGE_LEN), custom(lowercase_ascii))]
+    /// The user's preferred interface language as a BCP 47 tag (e.g. "en",
+    /// "fr-CA"), chosen by the SDK/caller.
+    #[garde(custom(valid_language))]
     pub language: String,
 }
 
@@ -231,7 +234,9 @@ impl FakeUser {
                 opaque_record: crate::testing::random_bytes(192),
                 encrypted_master_key: crate::testing::random_bytes(32),
                 total_size: 0,
-                language: crate::testing::random_language(),
+                language: crate::testing::random_language()
+                    .parse()
+                    .expect("random_language must produce a well-formed BCP 47 tag"),
                 created_at: crate::testing::random_past_time(),
             },
         }
@@ -262,8 +267,10 @@ impl FakeUser {
         self
     }
 
-    pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.user.language = language.into();
+    pub fn with_language(mut self, language: &str) -> Self {
+        self.user.language = language
+            .parse()
+            .expect("with_language must be given a well-formed BCP 47 tag");
         self
     }
 
@@ -359,7 +366,7 @@ mod tests {
                 opaque_record: vec![9, 9, 9],
                 encrypted_master_key: vec![1, 2, 3],
                 total_size: 42,
-                language: "fr".to_string(),
+                language: "fr".parse().unwrap(),
                 created_at,
             }
         );
