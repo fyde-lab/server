@@ -46,20 +46,11 @@ pub enum ErrorDetails {
     ValidationError(Vec<FieldError>),
 }
 
-/// A single field-level validation failure. `message` is always
-/// `code.message()` — never text carried over from the underlying
-/// `validator::ValidationError`, whose own `.message` is meant for
-/// developers, not end users.
+/// A single field-level validation failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
     pub field: String,
     pub code: ErrorCode,
-    /// The original `validator::ValidationError` code string `code` was
-    /// parsed from (e.g. `"string_too_long"`, or an unrecognized code that
-    /// mapped to `ErrorCode::Custom`). Kept for logging/debugging — a
-    /// client should switch on `code`, not this.
-    pub raw_code: String,
-    pub message: String,
 }
 
 /// The specific, business-meaningful reason a field failed validation.
@@ -131,7 +122,12 @@ impl From<std::borrow::Cow<'_, str>> for ErrorCode {
 /// Validates `input` and, if it fails, turns the resulting `validator`
 /// validation error into a message safe to show `user`.
 pub trait ErrorsService: Send + Sync {
-    fn validate<T: validator::Validate>(&self, input: &T, user: &User) -> Error;
+    fn validate<T: validator::Validate>(&self, input: &T) -> Error;
+
+    /// Converts a sanitized [`Error`] into the `tonic::Status` sent back to
+    /// `user`, localizing any [`ErrorDetails::ValidationError`] field
+    /// messages into `user`'s language.
+    fn to_grpc_error(&self, error: Error, user: &User) -> tonic::Status;
 }
 
 impl From<ErrorType> for tonic::Code {
@@ -143,39 +139,6 @@ impl From<ErrorType> for tonic::Code {
             ErrorType::Forbidden => Self::PermissionDenied,
             ErrorType::Conflict => Self::AlreadyExists,
             ErrorType::Unknown => Self::Internal,
-        }
-    }
-}
-
-/// Turns a sanitized [`Error`] into the `tonic::Status` sent back to the
-/// client, translating its [`ErrorType`] into the matching gRPC status code
-/// and, for [`ErrorDetails::ValidationError`], attaching a standard
-/// `google.rpc.BadRequest` detail so a client can programmatically read
-/// which fields failed and why.
-impl From<Error> for tonic::Status {
-    fn from(error: Error) -> Self {
-        use tonic_types::{ErrorDetails as GrpcErrorDetails, FieldViolation, StatusExt};
-
-        let code = tonic::Code::from(error.code);
-
-        match error.details {
-            Some(ErrorDetails::ValidationError(field_errors)) => {
-                let mut details = GrpcErrorDetails::new();
-                details.set_bad_request(
-                    field_errors
-                        .into_iter()
-                        .map(|field_error| FieldViolation {
-                            field: field_error.field,
-                            description: field_error.message,
-                            reason: field_error.code.message(),
-                            localized_message: None,
-                        })
-                        .collect::<Vec<_>>(),
-                );
-
-                tonic::Status::with_error_details(code, "validation failed", details)
-            }
-            None => tonic::Status::new(code, "an error occurred"),
         }
     }
 }
@@ -196,36 +159,63 @@ mod tests {
         ];
 
         for (error_type, expected_code) in cases {
-            let status = tonic::Status::from(Error {
-                code: error_type,
-                details: None,
-            });
-
-            assert_eq!(status.code(), expected_code);
+            assert_eq!(tonic::Code::from(error_type), expected_code);
         }
     }
 
     #[test]
-    fn attaches_a_bad_request_detail_for_validation_errors() {
-        let status = tonic::Status::from(Error {
-            code: ErrorType::Validation,
-            details: Some(ErrorDetails::ValidationError(vec![FieldError {
-                field: "username".to_string(),
-                code: ErrorCode::StringTooShort,
-                raw_code: "string_too_short".to_string(),
-                message: ErrorCode::StringTooShort.message(),
-            }])),
-        });
+    fn returns_the_fixed_english_message_for_each_error_code() {
+        let cases = [
+            (ErrorCode::MissingField, "this field is required"),
+            (ErrorCode::StringTooLong, "this value is too long"),
+            (ErrorCode::StringTooShort, "this value is too short"),
+            (
+                ErrorCode::OutOfRange,
+                "this value is out of the allowed range",
+            ),
+            (
+                ErrorCode::InvalidCharacter,
+                "this value contains a character that isn't allowed here",
+            ),
+            (
+                ErrorCode::InvalidFormat,
+                "this value isn't in the expected format",
+            ),
+            (ErrorCode::InvalidPassword, "this password isn't allowed"),
+        ];
 
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        for (code, expected) in cases {
+            assert_eq!(code.message(), expected);
+        }
 
-        let details = <tonic::Status as tonic_types::StatusExt>::get_details_bad_request(&status)
-            .expect("expected a BadRequest detail");
-        assert_eq!(details.field_violations.len(), 1);
-        assert_eq!(details.field_violations[0].field, "username");
         assert_eq!(
-            details.field_violations[0].description,
-            ErrorCode::StringTooShort.message()
+            ErrorCode::Custom("some_code".to_string()).message(),
+            "invalid value (some_code)"
+        );
+    }
+
+    #[test]
+    fn parses_each_known_validator_code_string() {
+        let cases = [
+            ("missing_field", ErrorCode::MissingField),
+            ("string_too_long", ErrorCode::StringTooLong),
+            ("string_too_short", ErrorCode::StringTooShort),
+            ("out_of_range", ErrorCode::OutOfRange),
+            ("invalid_character", ErrorCode::InvalidCharacter),
+            ("invalid_format", ErrorCode::InvalidFormat),
+            ("invalid_password", ErrorCode::InvalidPassword),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(ErrorCode::from(std::borrow::Cow::Borrowed(raw)), expected);
+        }
+    }
+
+    #[test]
+    fn maps_an_unrecognized_code_string_to_custom() {
+        assert_eq!(
+            ErrorCode::from(std::borrow::Cow::Borrowed("something_else")),
+            ErrorCode::Custom("something_else".to_string())
         );
     }
 }
