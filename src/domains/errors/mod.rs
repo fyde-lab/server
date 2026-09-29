@@ -1,5 +1,7 @@
+mod i18n;
 mod service;
 
+pub use i18n::localize;
 pub use service::DefaultErrorsService;
 
 use crate::domains::users::User;

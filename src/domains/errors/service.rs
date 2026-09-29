@@ -1,6 +1,6 @@
 use crate::domains::users::User;
 
-use super::{Error, ErrorCode, ErrorDetails, ErrorType, ErrorsService, FieldError};
+use super::{Error, ErrorCode, ErrorDetails, ErrorType, ErrorsService, FieldError, i18n};
 
 /// The default [`ErrorsService`] implementation.
 #[derive(Debug, Default)]
@@ -13,7 +13,7 @@ impl DefaultErrorsService {
 }
 
 impl ErrorsService for DefaultErrorsService {
-    fn validate<T: validator::Validate>(&self, input: &T, _user: &User) -> Error {
+    fn validate<T: validator::Validate>(&self, input: &T, user: &User) -> Error {
         let validation_errors = input.validate().err().unwrap_or_default();
 
         let field_errors = validation_errors
@@ -24,7 +24,7 @@ impl ErrorsService for DefaultErrorsService {
                     let code = ErrorCode::from(error.code.clone());
                     FieldError {
                         field: field.to_string(),
-                        message: code.message(),
+                        message: i18n::localize(&code, user.language()),
                         code,
                         raw_code: error.code.to_string(),
                     }
@@ -100,9 +100,27 @@ mod tests {
                     field: "username".to_string(),
                     code: ErrorCode::StringTooShort,
                     raw_code: "string_too_short".to_string(),
-                    message: ErrorCode::StringTooShort.message(),
+                    message: i18n::localize(&ErrorCode::StringTooShort, user.language()),
                 }])),
             }
+        );
+    }
+
+    #[test]
+    fn localizes_the_field_error_message_into_the_user_language() {
+        // Variables
+        let user = FakeUser::new().with_language("fr").build();
+
+        // Run
+        let error = DefaultErrorsService::new().validate(&InvalidInput, &user);
+
+        // Asserts
+        let Some(ErrorDetails::ValidationError(field_errors)) = error.details else {
+            panic!("expected a ValidationError");
+        };
+        assert_eq!(
+            field_errors[0].message,
+            i18n::localize(&ErrorCode::StringTooShort, "fr")
         );
     }
 }

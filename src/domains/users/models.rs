@@ -163,9 +163,8 @@ impl User {
         &self.encrypted_master_key
     }
 
-    /// Only read by tests today — production code never needs a user's
-    /// language back.
-    #[cfg(test)]
+    /// Read by `errors::i18n::localize` to translate a validation error's
+    /// message into the user's preferred language.
     pub fn language(&self) -> &str {
         &self.language
     }
