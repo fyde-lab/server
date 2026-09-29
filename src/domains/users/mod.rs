@@ -18,6 +18,8 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 
+use crate::domains::errors;
+
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum UsersError {
     #[error("storage error: {0}")]
@@ -28,11 +30,40 @@ pub enum UsersError {
     InvalidCredentials,
     #[error("user not found")]
     NotFound,
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
+    #[error("invalid input")]
+    Validation(errors::Error),
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
+
+/// Sanitizes `error` for a client: a [`UsersError::Validation`] already
+/// carries its own sanitized [`errors::Error`], so it's passed through
+/// as-is; every other variant collapses to its matching [`errors::ErrorType`]
+/// with no details, since none of them are safe to detail further (a storage
+/// failure in particular must never reach a client).
+impl From<UsersError> for errors::Error {
+    fn from(err: UsersError) -> Self {
+        match err {
+            UsersError::Validation(error) => error,
+            UsersError::UsernameTaken => errors::Error {
+                code: errors::ErrorType::Conflict,
+                details: None,
+            },
+            UsersError::InvalidCredentials => errors::Error {
+                code: errors::ErrorType::Unauthorized,
+                details: None,
+            },
+            UsersError::NotFound => errors::Error {
+                code: errors::ErrorType::NotFound,
+                details: None,
+            },
+            UsersError::Storage(_) => errors::Error {
+                code: errors::ErrorType::Unknown,
+                details: None,
+            },
+        }
+    }
+}
 
 /// Manages storage and authentication of user accounts through the OPAQUE
 /// asymmetric password-authenticated key exchange protocol (see

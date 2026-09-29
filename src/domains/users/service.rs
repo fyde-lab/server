@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use garde::Validate;
 #[cfg(test)]
 use uuid::Uuid;
+use validator::Validate;
 
+use crate::domains::errors::{self, ErrorsService};
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -17,8 +18,21 @@ use super::{
     storage_sqlite::UsersStorage,
 };
 
-fn invalid_input(report: garde::Report) -> UsersError {
-    UsersError::InvalidInput(report.to_string())
+/// Runs `input` through `errors_service`, turning any non-empty
+/// [`errors::ErrorDetails::ValidationError`] into a
+/// [`UsersError::Validation`]. `ErrorsService::validate` always returns an
+/// `errors::Error` with `ErrorType::Validation`, even for valid input (with
+/// an empty field-error list) — so the field-error list, not the presence of
+/// the `Error` itself, is what decides success here.
+fn validate(errors_service: &dyn ErrorsService, input: &dyn Validate) -> Result<()> {
+    let error = errors_service.validate(input);
+
+    match &error.details {
+        Some(errors::ErrorDetails::ValidationError(field_errors)) if field_errors.is_empty() => {
+            Ok(())
+        }
+        _ => Err(UsersError::Validation(error)),
+    }
 }
 
 /// Protocol state accumulated by `start_login`, round-tripped back through
@@ -41,6 +55,7 @@ pub struct DefaultUsersService {
     sessions: Arc<dyn SessionsService>,
     clock_provider: Arc<dyn ClockProvider>,
     opaque: Arc<dyn OpaqueServer>,
+    errors_service: Arc<dyn ErrorsService>,
     pending_logins: Mutex<HashMap<String, PendingLogin>>,
 }
 
@@ -51,6 +66,7 @@ impl DefaultUsersService {
         sessions: Arc<dyn SessionsService>,
         clock_provider: Arc<dyn ClockProvider>,
         opaque: Arc<dyn OpaqueServer>,
+        errors_service: Arc<dyn ErrorsService>,
     ) -> Self {
         Self {
             storage,
@@ -58,6 +74,7 @@ impl DefaultUsersService {
             sessions,
             clock_provider,
             opaque,
+            errors_service,
             pending_logins: Mutex::new(HashMap::new()),
         }
     }
@@ -66,7 +83,7 @@ impl DefaultUsersService {
 #[async_trait]
 impl UsersService for DefaultUsersService {
     async fn start_registration(&self, input: StartRegistration) -> Result<Vec<u8>> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
         let StartRegistration {
             username,
             opaque_request,
@@ -78,7 +95,7 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn finish_registration(&self, new_user: NewUser) -> Result<LoggedInUser> {
-        new_user.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &new_user)?;
         let NewUser {
             username,
             opaque_upload,
@@ -87,11 +104,19 @@ impl UsersService for DefaultUsersService {
             language,
         } = new_user;
 
-        // Already checked by `new_user.validate()` above (`valid_language`),
+        // Already checked by the `validate` call above (`valid_language`),
         // so this can't fail in practice.
-        let language = language
-            .parse()
-            .map_err(|_| UsersError::InvalidInput("language: invalid BCP 47 tag".to_string()))?;
+        let language = language.parse().map_err(|_| {
+            UsersError::Validation(errors::Error {
+                code: errors::ErrorType::Validation,
+                details: Some(errors::ErrorDetails::ValidationError(vec![
+                    errors::FieldError {
+                        field: "language".to_string(),
+                        code: errors::ErrorCode::InvalidFormat,
+                    },
+                ])),
+            })
+        })?;
 
         let opaque_record = self
             .opaque
@@ -123,13 +148,13 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn fetch_by_username(&self, input: FetchByUsername) -> Result<Option<User>> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
 
         self.storage.fetch_by_username(&input.username).await
     }
 
     async fn start_login(&self, input: StartLogin) -> Result<(String, Vec<u8>)> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
         let StartLogin {
             username,
             opaque_request,
@@ -163,7 +188,7 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn finish_login(&self, input: FinishLogin) -> Result<LoggedInUser> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
         let FinishLogin {
             login_id,
             opaque_upload,
@@ -210,7 +235,7 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn start_change_password(&self, input: StartChangePassword) -> Result<Vec<u8>> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
         let StartChangePassword {
             user_id,
             opaque_request,
@@ -228,7 +253,7 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()> {
-        input.validate().map_err(invalid_input)?;
+        validate(self.errors_service.as_ref(), &input)?;
         let FinishChangePassword {
             user_id,
             opaque_upload,
@@ -249,6 +274,7 @@ impl UsersService for DefaultUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::errors::DefaultErrorsService;
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::FakeUser;
     use crate::domains::users::storage_sqlite::MockUsersStorage;
@@ -270,6 +296,7 @@ mod tests {
             Arc::new(sessions),
             Arc::new(clock_provider),
             Arc::new(opaque),
+            Arc::new(DefaultErrorsService::new()),
         )
     }
 
@@ -846,7 +873,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -865,7 +892,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -884,7 +911,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -909,7 +936,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -931,7 +958,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -953,7 +980,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -971,7 +998,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -993,7 +1020,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -1015,7 +1042,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -1035,7 +1062,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -1056,7 +1083,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     #[tokio::test]
@@ -1079,6 +1106,6 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, UsersError::InvalidInput(_)));
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 }

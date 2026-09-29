@@ -1,15 +1,14 @@
 mod i18n;
 mod service;
 
-pub use i18n::localize;
 pub use service::DefaultErrorsService;
 
 use crate::domains::users::User;
 
 /// A sanitized, user-facing error: never carries the details of the
-/// underlying [`garde::Report`] it was built from, since those describe
-/// internal validation state rather than something safe to hand back to a
-/// client.
+/// underlying [`validator::ValidationErrors`] it was built from, since those
+/// describe internal validation state rather than something safe to hand
+/// back to a client.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Error {
     pub code: ErrorType,
@@ -138,7 +137,7 @@ impl From<std::borrow::Cow<'_, str>> for ErrorCode {
 /// Validates `input` and, if it fails, turns the resulting `validator`
 /// validation error into a message safe to show `user`.
 pub trait ErrorsService: Send + Sync {
-    fn validate<T: validator::Validate>(&self, input: &T) -> Error;
+    fn validate(&self, input: &dyn validator::Validate) -> Error;
 
     /// Converts a sanitized [`Error`] into the `tonic::Status` sent back to
     /// `user`, localizing any [`ErrorDetails::ValidationError`] field

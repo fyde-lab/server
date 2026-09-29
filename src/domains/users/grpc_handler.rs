@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
+use uuid::Uuid;
 
 use super::{
     FinishChangePassword, FinishLogin, LoggedInUser, NewUser, StartChangePassword, StartLogin,
-    StartRegistration, UsersError, UsersService,
+    StartRegistration, User, UsersError, UsersService,
 };
+use crate::domains::errors::ErrorsService;
 use crate::domains::sessions::{SessionsError, SessionsService};
 use crate::tools::auth;
 
@@ -36,13 +38,48 @@ use proto::{
 pub fn server(
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
+    errors_service: Arc<dyn ErrorsService>,
 ) -> UsersServiceServer<impl UsersServiceTrait> {
-    UsersServiceServer::new(UsersGrpcService { service, sessions })
+    UsersServiceServer::new(UsersGrpcService {
+        service,
+        sessions,
+        errors_service,
+    })
 }
 
 struct UsersGrpcService {
     service: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
+    errors_service: Arc<dyn ErrorsService>,
+}
+
+impl UsersGrpcService {
+    /// Converts `err` into the `tonic::Status` sent back to the caller, via
+    /// the errors domain's sanitized [`ErrorsService::to_grpc_error`].
+    /// None of these calls have an authenticated caller with a known
+    /// language preference to localize into — registration and login happen
+    /// before any session exists, and the two change-password calls don't
+    /// expose the account's stored language through [`UsersService`] — so
+    /// every response here is localized as an anonymous, English-speaking
+    /// caller.
+    fn to_status(&self, err: UsersError) -> Status {
+        self.errors_service
+            .to_grpc_error(err.into(), &anonymous_user())
+    }
+}
+
+/// A placeholder [`User`] used only to localize an error response for a
+/// caller this handler has no real account to read the language of.
+fn anonymous_user() -> User {
+    User {
+        id: Uuid::nil(),
+        username: String::new(),
+        opaque_record: Vec::new(),
+        encrypted_master_key: Vec::new(),
+        total_size: 0,
+        language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
+        created_at: std::time::UNIX_EPOCH,
+    }
 }
 
 #[tonic::async_trait]
@@ -65,10 +102,11 @@ impl UsersServiceTrait for UsersGrpcService {
             .await
         {
             Ok(opaque_response) => Ok(Response::new(StartRegistrationResponse { opaque_response })),
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to start registration: {err}");
-                Err(Status::internal("failed to start registration"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to start registration: {msg}");
+                }
+                Err(self.to_status(err))
             }
         }
     }
@@ -96,11 +134,11 @@ impl UsersServiceTrait for UsersGrpcService {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
-            Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to finish registration: {err}");
-                Err(Status::internal("failed to finish registration"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to finish registration: {msg}");
+                }
+                Err(self.to_status(err))
             }
         }
     }
@@ -126,10 +164,11 @@ impl UsersServiceTrait for UsersGrpcService {
                 login_id,
                 opaque_response,
             })),
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to start login: {err}");
-                Err(Status::internal("failed to start login"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to start login: {msg}");
+                }
+                Err(self.to_status(err))
             }
         }
     }
@@ -159,13 +198,11 @@ impl UsersServiceTrait for UsersGrpcService {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
-            Err(UsersError::InvalidCredentials) => {
-                Err(Status::unauthenticated("invalid credentials"))
-            }
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to finish login: {err}");
-                Err(Status::internal("failed to finish login"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to finish login: {msg}");
+                }
+                Err(self.to_status(err))
             }
         }
     }
@@ -214,13 +251,19 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(opaque_response) => Ok(Response::new(StartChangePasswordResponse {
                 opaque_response,
             })),
-            Err(UsersError::NotFound) => {
-                Err(Status::unauthenticated("invalid authorization token"))
-            }
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to start change password: {err}");
-                Err(Status::internal("failed to start change password"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to start change password: {msg}");
+                }
+                // A session's `user_id` naming no known account is reported
+                // the same way as an outright invalid session, rather than
+                // `NotFound`: it shouldn't be distinguishable from a stale
+                // or forged token.
+                let err = match err {
+                    UsersError::NotFound => UsersError::InvalidCredentials,
+                    other => other,
+                };
+                Err(self.to_status(err))
             }
         }
     }
@@ -245,13 +288,17 @@ impl UsersServiceTrait for UsersGrpcService {
             .await
         {
             Ok(()) => Ok(Response::new(FinishChangePasswordResponse {})),
-            Err(UsersError::NotFound) => {
-                Err(Status::unauthenticated("invalid authorization token"))
-            }
-            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
-                tracing::error!("failed to finish change password: {err}");
-                Err(Status::internal("failed to finish change password"))
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!("failed to finish change password: {msg}");
+                }
+                // See `start_change_password`: an unknown `user_id` is
+                // reported the same way as an invalid session.
+                let err = match err {
+                    UsersError::NotFound => UsersError::InvalidCredentials,
+                    other => other,
+                };
+                Err(self.to_status(err))
             }
         }
     }
@@ -268,6 +315,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::domains::errors::DefaultErrorsService;
     use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
     use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
@@ -289,6 +337,7 @@ mod tests {
             Arc::new(DefaultClockProvider),
         ));
 
+        let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
         let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
         let mut rng = OsRng;
         let opaque = Arc::new(DefaultOpaqueServer::new(ServerSetupForTests::new(&mut rng)));
@@ -298,9 +347,14 @@ mod tests {
             sessions.clone(),
             Arc::new(DefaultClockProvider),
             opaque,
+            errors_service.clone(),
         ));
 
-        UsersGrpcService { service, sessions }
+        UsersGrpcService {
+            service,
+            sessions,
+            errors_service,
+        }
     }
 
     type ServerSetupForTests = opaque_ke::ServerSetup<FydeCipherSuite>;

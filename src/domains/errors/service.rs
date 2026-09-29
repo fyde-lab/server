@@ -15,7 +15,7 @@ impl DefaultErrorsService {
 }
 
 impl ErrorsService for DefaultErrorsService {
-    fn validate<T: validator::Validate>(&self, input: &T) -> Error {
+    fn validate(&self, input: &dyn validator::Validate) -> Error {
         let validation_errors = input.validate().err().unwrap_or_default();
 
         let field_errors = validation_errors

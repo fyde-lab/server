@@ -1,31 +1,30 @@
 use std::time::SystemTime;
 
-use garde::Validate;
 use unic_langid::LanguageIdentifier;
 use uuid::Uuid;
+use validator::{Validate, ValidationError};
 
 use crate::domains::sessions::Session;
 
-/// Bounds shared by the `garde`-validated request structs below. These are
-/// generous upper bounds on what a legitimate client ever sends, not a
+/// Bounds shared by the `validator`-validated request structs below. These
+/// are generous upper bounds on what a legitimate client ever sends, not a
 /// completeness check on the OPAQUE protocol itself (malformed protocol
 /// messages are rejected by `tools::opaque`'s own `deserialize` calls
 /// regardless).
-const MIN_USERNAME_LEN: usize = 3;
-const MAX_USERNAME_LEN: usize = 32;
-const MAX_DEVICE_NAME_LEN: usize = 128;
-const MAX_LOGIN_ID_LEN: usize = 64;
-const MAX_OPAQUE_MESSAGE_LEN: usize = 4096;
-const MAX_ENCRYPTED_MASTER_KEY_LEN: usize = 4096;
+const MIN_USERNAME_LEN: u64 = 3;
+const MAX_USERNAME_LEN: u64 = 32;
+const MAX_DEVICE_NAME_LEN: u64 = 128;
+const MAX_LOGIN_ID_LEN: u64 = 64;
+const MAX_OPAQUE_MESSAGE_LEN: u64 = 4096;
+const MAX_ENCRYPTED_MASTER_KEY_LEN: u64 = 4096;
 
-fn username_charset(username: &str, _ctx: &()) -> garde::Result {
+fn username_charset(username: &str) -> Result<(), ValidationError> {
     if !username
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
     {
-        return Err(garde::Error::new(
-            "must only contain ASCII letters, digits, '_', '-' or '.'",
-        ));
+        return Err(ValidationError::new("invalid_character")
+            .with_message("must only contain ASCII letters, digits, '_', '-' or '.'".into()));
     }
     Ok(())
 }
@@ -33,31 +32,32 @@ fn username_charset(username: &str, _ctx: &()) -> garde::Result {
 /// Checks that `value` parses as a well-formed BCP 47 language tag (e.g.
 /// `"en"`, `"fr-CA"`), via [`unic_langid`] rather than an ad hoc
 /// length/charset check.
-fn valid_language(value: &str, _ctx: &()) -> garde::Result {
-    value
-        .parse::<LanguageIdentifier>()
-        .map_err(|_| garde::Error::new("must be a well-formed BCP 47 language tag"))?;
+fn valid_language(value: &str) -> Result<(), ValidationError> {
+    value.parse::<LanguageIdentifier>().map_err(|_| {
+        ValidationError::new("invalid_format")
+            .with_message("must be a well-formed BCP 47 language tag".into())
+    })?;
     Ok(())
 }
 
 /// Input to [`super::UsersService::start_registration`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct StartRegistration {
-    #[garde(
+    #[validate(
         length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
-        custom(username_charset)
+        custom(function = "username_charset")
     )]
     pub username: String,
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_request: Vec<u8>,
 }
 
 /// Input to [`super::UsersService::fetch_by_username`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct FetchByUsername {
-    #[garde(
+    #[validate(
         length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
-        custom(username_charset)
+        custom(function = "username_charset")
     )]
     pub username: String,
 }
@@ -65,36 +65,34 @@ pub struct FetchByUsername {
 /// Input to [`super::UsersService::start_login`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct StartLogin {
-    #[garde(
+    #[validate(
         length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
-        custom(username_charset)
+        custom(function = "username_charset")
     )]
     pub username: String,
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_request: Vec<u8>,
 }
 
 /// Input to [`super::UsersService::finish_login`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct FinishLogin {
-    #[garde(length(min = 1, max = MAX_LOGIN_ID_LEN))]
+    #[validate(length(min = 1, max = MAX_LOGIN_ID_LEN))]
     pub login_id: String,
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_upload: Vec<u8>,
-    #[garde(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
     pub device_name: String,
 }
 
-/// Input to [`super::UsersService::add_to_total_size`]. Not `garde`-validated:
+/// Input to [`super::UsersService::add_to_total_size`]. Not validated:
 /// `delta_bytes` is never client-supplied — it's
 /// `changelog::DefaultService::record`'s own count of bytes it just wrote,
 /// computed server-side from `encrypted_content.len()`, not a field lifted
 /// from a request.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct AddToTotalSize {
-    #[garde(skip)]
     pub user_id: Uuid,
-    #[garde(skip)]
     pub delta_bytes: u64,
 }
 
@@ -103,9 +101,8 @@ pub struct AddToTotalSize {
 /// a request field, so it isn't validated here.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct StartChangePassword {
-    #[garde(skip)]
     pub user_id: Uuid,
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_request: Vec<u8>,
 }
 
@@ -114,11 +111,10 @@ pub struct StartChangePassword {
 /// a request field, so it isn't validated here.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct FinishChangePassword {
-    #[garde(skip)]
     pub user_id: Uuid,
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_upload: Vec<u8>,
-    #[garde(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
+    #[validate(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
 }
 
@@ -185,27 +181,27 @@ impl User {
 /// [`super::UsersService::finish_registration`]).
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct NewUser {
-    #[garde(
+    #[validate(
         length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
-        custom(username_charset)
+        custom(function = "username_charset")
     )]
     pub username: String,
     /// The client's serialized OPAQUE `RegistrationUpload`, to be turned
     /// into the record persisted in place of a password hash via
     /// `tools::opaque::OpaqueServer::registration_finish`.
-    #[garde(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_upload: Vec<u8>,
     /// Name of the device opening the session created for this new user,
     /// chosen by the SDK/caller.
-    #[garde(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
     pub device_name: String,
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// persisted as-is alongside the new user.
-    #[garde(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
+    #[validate(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
     /// The user's preferred interface language as a BCP 47 tag (e.g. "en",
     /// "fr-CA"), chosen by the SDK/caller.
-    #[garde(custom(valid_language))]
+    #[validate(custom(function = "valid_language"))]
     pub language: String,
 }
 

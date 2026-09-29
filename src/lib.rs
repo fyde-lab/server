@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
+use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::scripts::{self, DefaultScriptsService, SqliteScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
 use domains::status;
@@ -49,6 +50,8 @@ async fn serve(
             clock_provider.clone(),
         ));
 
+    let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
+
     let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
     let users_service: Arc<dyn users::UsersService> = Arc::new(DefaultUsersService::new(
         Arc::new(users_storage),
@@ -56,6 +59,7 @@ async fn serve(
         sessions_service.clone(),
         clock_provider.clone(),
         opaque,
+        errors_service.clone(),
     ));
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
@@ -74,7 +78,11 @@ async fn serve(
 
     tonic::transport::Server::builder()
         .layer(AuthLayer::new(sessions_service.clone()))
-        .add_service(users::server(users_service, sessions_service))
+        .add_service(users::server(
+            users_service,
+            sessions_service,
+            errors_service,
+        ))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
         .add_service(status::server())
