@@ -39,7 +39,7 @@ impl ErrorsService for DefaultErrorsService {
     }
 
     fn to_grpc_error(&self, error: Error, user: &User) -> tonic::Status {
-        use tonic_types::{ErrorDetails as GrpcErrorDetails, FieldViolation, StatusExt};
+        use tonic_types::{ErrorDetails as GrpcErrorDetails, StatusExt};
 
         let code = tonic::Code::from(error.code);
 
@@ -49,15 +49,7 @@ impl ErrorsService for DefaultErrorsService {
                 details.set_bad_request(
                     field_errors
                         .into_iter()
-                        .map(|field_error| FieldViolation {
-                            field: field_error.field,
-                            description: field_error.code.message(),
-                            reason: field_error.code.code(),
-                            localized_message: Some(LocalizedMessage {
-                                locale: user.language().to_string(),
-                                message: i18n::localize(&field_error.code, user.language()),
-                            }),
-                        })
+                        .map(|field_error| field_violation(field_error, user.language()))
                         .collect::<Vec<_>>(),
                 );
 
@@ -65,6 +57,20 @@ impl ErrorsService for DefaultErrorsService {
             }
             None => tonic::Status::new(code, "an error occurred"),
         }
+    }
+}
+
+/// Builds the `google.rpc.BadRequest.FieldViolation` for `field_error`,
+/// localizing its [`LocalizedMessage`] into `language`.
+fn field_violation(field_error: FieldError, language: &str) -> tonic_types::FieldViolation {
+    tonic_types::FieldViolation {
+        field: field_error.field,
+        description: field_error.code.message(),
+        reason: field_error.code.code(),
+        localized_message: Some(LocalizedMessage {
+            locale: language.to_string(),
+            message: i18n::localize(&field_error.code, language),
+        }),
     }
 }
 
@@ -246,6 +252,50 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(
             <tonic::Status as tonic_types::StatusExt>::get_details_bad_request(&status).is_none()
+        );
+    }
+
+    #[test]
+    fn field_violation_localizes_the_message_into_the_given_language() {
+        // Run
+        let violation = field_violation(
+            FieldError {
+                field: "username".to_string(),
+                code: ErrorCode::StringTooShort,
+            },
+            "fr",
+        );
+
+        // Asserts
+        let localized_message = violation
+            .localized_message
+            .expect("expected a localized message");
+        assert_eq!(localized_message.locale, "fr");
+        assert_eq!(
+            localized_message.message,
+            i18n::localize(&ErrorCode::StringTooShort, "fr")
+        );
+    }
+
+    #[test]
+    fn field_violation_falls_back_to_english_for_an_unsupported_language() {
+        // Run
+        let violation = field_violation(
+            FieldError {
+                field: "username".to_string(),
+                code: ErrorCode::StringTooShort,
+            },
+            "xx",
+        );
+
+        // Asserts
+        let localized_message = violation
+            .localized_message
+            .expect("expected a localized message");
+        assert_eq!(localized_message.locale, "xx");
+        assert_eq!(
+            localized_message.message,
+            i18n::localize(&ErrorCode::StringTooShort, "en")
         );
     }
 }
