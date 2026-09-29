@@ -9,10 +9,41 @@ use crate::domains::users::User;
 /// internal validation state rather than something safe to hand back to a
 /// client.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Error {}
+pub struct Error {
+    pub code: ErrorCode,
+    pub details: Option<ErrorDetails>,
+}
 
-/// Turns an internal `garde` validation error into a message safe to show
-/// `user`.
+/// The category of a user-facing [`Error`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrorCode {
+    /// The input failed validation.
+    Validation,
+    /// Anything not otherwise categorized.
+    #[default]
+    Unknown,
+}
+
+/// Additional, error-code-specific detail attached to an [`Error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorDetails {
+    ValidationError(Vec<FieldError>),
+}
+
+/// A single field-level validation failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Turns an internal `validator` validation error into a message safe to
+/// show `user`.
 pub trait ErrorsService: Send + Sync {
-    fn validation_error_for_user(&self, guard_error: garde::Report, user: &User) -> Error;
+    fn validation_error_for_user(
+        &self,
+        validation_errors: validator::ValidationErrors,
+        user: &User,
+    ) -> Error;
 }
