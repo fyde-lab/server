@@ -72,3 +72,16 @@ Every domain struct in a `models.rs` that isn't itself a request/input type pass
 Each domain's `mod.rs` defines its own `thiserror` enum (`ChangelogError`, `SessionsError`, `UsersError`, plus `UuidError` in `src/tools/uuid/`), each with a `Storage(String)` variant covering persistence failures.
 
 **Every error must be wrapped with a context message before it's returned** — not a bare `err.to_string()`. The `storage_err` helpers in `storage_sqlite.rs` currently do just that (e.g. `sessions/storage_sqlite.rs:12`, `changelog/storage_sqlite.rs:12`); that's a known gap, not a pattern to copy. Prefer `UsersError::Storage(format!("failed to insert user: {err}"))` over `UsersError::Storage(err.to_string())`. See `../sdk/CLAUDE.md`'s Errors section for an `ErrorContext`/`.context()` helper worth mirroring here.
+
+### Input validation
+
+**Every public `Service` trait method must validate all of its input before doing anything else with it**, since `service.rs` is the only layer allowed to hold business rules (see the layering section above) and `grpc_handler.rs` must stay a pure translation adapter. Validation is not optional or best-effort — treat every field on every request type as untrusted, including fields that are already opaque ciphertext from this server's perspective (e.g. `content`, `dek`, `metadatas`, `encrypted_content`): the server can't validate their plaintext meaning, but it must still bound their size and shape.
+
+At minimum, check for each field:
+
+- **Size** — every byte vector, string, and collection has an explicit upper bound (and a lower bound where empty is invalid, e.g. a username or an id); reject before the value reaches storage or is echoed back to another client.
+- **Bounds** — every numeric or ordinal field (ids, offsets, counts, timestamps) is checked against its valid range; don't rely on the database or downstream deserialization to reject an out-of-range value.
+- **Encoding** — every string field that must be UTF-8, ASCII, hex, base64, or a specific charset (usernames, device names, ids) is validated as such rather than accepted as arbitrary bytes.
+- **Emptiness/presence** — required fields are checked for presence/non-empty explicitly rather than assumed from the proto message's defaults.
+
+Return the domain's own error enum (e.g. `UsersError::InvalidInput(String)` — add a variant if the domain doesn't have one yet) with a message naming the field and the constraint violated, never a generic/opaque failure. Validation belongs in `service.rs`, tested via the `mockall`-based unit tests described above (no real storage needed to exercise a rejection path) — don't scatter validation into `grpc_handler.rs` or `storage_sqlite.rs`, and don't skip it because "the client already validates this": the client is untrusted.
