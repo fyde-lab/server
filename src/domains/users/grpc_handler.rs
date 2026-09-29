@@ -59,6 +59,7 @@ impl UsersServiceTrait for UsersGrpcService {
             .await
         {
             Ok(opaque_response) => Ok(Response::new(StartRegistrationResponse { opaque_response })),
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to start registration: {err}");
                 Err(Status::internal("failed to start registration"))
@@ -90,6 +91,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
             })),
             Err(UsersError::UsernameTaken) => Err(Status::already_exists("username already taken")),
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to finish registration: {err}");
                 Err(Status::internal("failed to finish registration"))
@@ -115,6 +117,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 login_id,
                 opaque_response,
             })),
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to start login: {err}");
                 Err(Status::internal("failed to start login"))
@@ -150,6 +153,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Err(UsersError::InvalidCredentials) => {
                 Err(Status::unauthenticated("invalid credentials"))
             }
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to finish login: {err}");
                 Err(Status::internal("failed to finish login"))
@@ -201,6 +205,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Err(UsersError::NotFound) => {
                 Err(Status::unauthenticated("invalid authorization token"))
             }
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to start change password: {err}");
                 Err(Status::internal("failed to start change password"))
@@ -231,6 +236,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Err(UsersError::NotFound) => {
                 Err(Status::unauthenticated("invalid authorization token"))
             }
+            Err(UsersError::InvalidInput(msg)) => Err(Status::invalid_argument(msg)),
             Err(err) => {
                 tracing::error!("failed to finish change password: {err}");
                 Err(Status::internal("failed to finish change password"))

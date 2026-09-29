@@ -13,6 +13,81 @@ use super::{
     LoggedInUser, NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage,
 };
 
+/// Bounds every field on the trait's inputs. See `validate_*` below for
+/// individual constraints; the values here are generous upper bounds on
+/// what a legitimate client ever sends, not a completeness check on the
+/// OPAQUE protocol itself (malformed protocol messages are rejected by
+/// `tools::opaque`'s own `deserialize` calls regardless).
+const MIN_USERNAME_LEN: usize = 3;
+const MAX_USERNAME_LEN: usize = 32;
+const MAX_DEVICE_NAME_LEN: usize = 128;
+const MAX_LOGIN_ID_LEN: usize = 64;
+const MAX_OPAQUE_MESSAGE_LEN: usize = 4096;
+const MAX_ENCRYPTED_MASTER_KEY_LEN: usize = 4096;
+const LANGUAGE_LEN: usize = 2;
+
+fn validate_username(username: &str) -> Result<()> {
+    if !(MIN_USERNAME_LEN..=MAX_USERNAME_LEN).contains(&username.len()) {
+        return Err(UsersError::InvalidInput(format!(
+            "username must be between {MIN_USERNAME_LEN} and {MAX_USERNAME_LEN} characters"
+        )));
+    }
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err(UsersError::InvalidInput(
+            "username must only contain ASCII letters, digits, '_', '-' or '.'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_device_name(device_name: &str) -> Result<()> {
+    if device_name.is_empty() || device_name.len() > MAX_DEVICE_NAME_LEN {
+        return Err(UsersError::InvalidInput(format!(
+            "device_name must be between 1 and {MAX_DEVICE_NAME_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_language(language: &str) -> Result<()> {
+    if language.len() != LANGUAGE_LEN || !language.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Err(UsersError::InvalidInput(format!(
+            "language must be a {LANGUAGE_LEN}-letter lowercase ASCII code"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_login_id(login_id: &str) -> Result<()> {
+    if login_id.is_empty() || login_id.len() > MAX_LOGIN_ID_LEN {
+        return Err(UsersError::InvalidInput(format!(
+            "login_id must be between 1 and {MAX_LOGIN_ID_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_opaque_message(field: &str, message: &[u8]) -> Result<()> {
+    if message.is_empty() || message.len() > MAX_OPAQUE_MESSAGE_LEN {
+        return Err(UsersError::InvalidInput(format!(
+            "{field} must be between 1 and {MAX_OPAQUE_MESSAGE_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_encrypted_master_key(encrypted_master_key: &[u8]) -> Result<()> {
+    if encrypted_master_key.len() > MAX_ENCRYPTED_MASTER_KEY_LEN {
+        return Err(UsersError::InvalidInput(format!(
+            "encrypted_master_key must be at most {MAX_ENCRYPTED_MASTER_KEY_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Protocol state accumulated by `start_login`, round-tripped back through
 /// `finish_login` via the `login_id` handle returned to the caller. Kept
 /// in-memory only, never persisted: it's meaningless across a restart, and
@@ -58,6 +133,9 @@ impl DefaultUsersService {
 #[async_trait]
 impl UsersService for DefaultUsersService {
     async fn start_registration(&self, username: &str, opaque_request: &[u8]) -> Result<Vec<u8>> {
+        validate_username(username)?;
+        validate_opaque_message("opaque_request", opaque_request)?;
+
         self.opaque
             .registration_start(username.as_bytes(), opaque_request)
             .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
@@ -71,6 +149,12 @@ impl UsersService for DefaultUsersService {
             encrypted_master_key,
             language,
         } = new_user;
+
+        validate_username(&username)?;
+        validate_device_name(&device_name)?;
+        validate_language(&language)?;
+        validate_opaque_message("opaque_upload", &opaque_upload)?;
+        validate_encrypted_master_key(&encrypted_master_key)?;
 
         let opaque_record = self
             .opaque
@@ -102,6 +186,8 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
+        validate_username(username)?;
+
         self.storage.fetch_by_username(username).await
     }
 
@@ -110,6 +196,9 @@ impl UsersService for DefaultUsersService {
         username: &str,
         opaque_request: &[u8],
     ) -> Result<(String, Vec<u8>)> {
+        validate_username(username)?;
+        validate_opaque_message("opaque_request", opaque_request)?;
+
         let user = self.fetch_by_username(username).await?;
 
         let (response, opaque_state) = self
@@ -139,6 +228,10 @@ impl UsersService for DefaultUsersService {
         opaque_upload: &[u8],
         device_name: &str,
     ) -> Result<LoggedInUser> {
+        validate_login_id(login_id)?;
+        validate_opaque_message("opaque_upload", opaque_upload)?;
+        validate_device_name(device_name)?;
+
         let pending = self
             .pending_logins
             .lock()
@@ -170,11 +263,17 @@ impl UsersService for DefaultUsersService {
         Ok(LoggedInUser { user, session })
     }
 
+    // No input validation here: `delta_bytes` is never client-supplied — it's
+    // `changelog::DefaultService::record`'s own count of bytes it just wrote,
+    // computed server-side from `encrypted_content.len()`, not a field lifted
+    // from a request.
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
         self.storage.add_to_total_size(user_id, delta_bytes).await
     }
 
     async fn start_change_password(&self, user_id: Uuid, opaque_request: &[u8]) -> Result<Vec<u8>> {
+        validate_opaque_message("opaque_request", opaque_request)?;
+
         let user = self
             .storage
             .fetch_by_id(user_id)
@@ -192,6 +291,9 @@ impl UsersService for DefaultUsersService {
         opaque_upload: &[u8],
         encrypted_master_key: Vec<u8>,
     ) -> Result<()> {
+        validate_opaque_message("opaque_upload", opaque_upload)?;
+        validate_encrypted_master_key(&encrypted_master_key)?;
+
         let opaque_record = self
             .opaque
             .registration_finish(opaque_upload)
@@ -720,5 +822,235 @@ mod tests {
             .add_to_total_size(user_id, 42)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_registration_rejects_a_username_that_is_too_short() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_registration_start()` set up: the mock panics if it's
+        // called, proving an invalid username never reaches the OPAQUE
+        // server at all.
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_registration("ab", b"the-request")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn start_registration_rejects_a_username_with_invalid_characters() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_registration("bad username!", b"the-request")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn start_registration_rejects_an_empty_opaque_request() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_registration("alice", b"")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_rejects_an_invalid_device_name() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_registration_finish()` set up: the mock panics if it's
+        // called, proving invalid input never reaches the OPAQUE server or
+        // storage at all.
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: "alice".to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: String::new(),
+                encrypted_master_key: Vec::new(),
+                language: "en".to_string(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_rejects_an_invalid_language_code() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: "alice".to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
+                language: "english".to_string(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_rejects_an_oversized_encrypted_master_key() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: "alice".to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+                encrypted_master_key: vec![0u8; MAX_ENCRYPTED_MASTER_KEY_LEN + 1],
+                language: "en".to_string(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_by_username_rejects_an_invalid_username() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .fetch_by_username("x")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn start_login_rejects_an_invalid_username() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_login_start()` / `expect_fetch_by_username()` set up:
+        // the mocks panic if called, proving an invalid username is
+        // rejected before either is reached.
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_login("no", b"the-request")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_login_rejects_an_oversized_login_id() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let oversized_login_id = "x".repeat(MAX_LOGIN_ID_LEN + 1);
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_login(&oversized_login_id, b"the-upload", "device")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_login_rejects_an_invalid_device_name() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_login("some-login-id", b"the-upload", "")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn start_change_password_rejects_an_empty_opaque_request() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_fetch_by_id()` set up: the mock panics if it's called,
+        // proving invalid input is rejected before storage is touched.
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .start_change_password(Uuid::now_v7(), b"")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_change_password_rejects_an_oversized_encrypted_master_key() {
+        let storage = MockUsersStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let clock_provider = MockClockProvider::new();
+        // No `expect_registration_finish()` set up: the mock panics if it's
+        // called, proving invalid input is rejected before the OPAQUE
+        // server is reached.
+        let opaque = MockOpaqueServer::new();
+
+        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_change_password(
+                Uuid::now_v7(),
+                b"the-upload",
+                vec![0u8; MAX_ENCRYPTED_MASTER_KEY_LEN + 1],
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidInput(_)));
     }
 }

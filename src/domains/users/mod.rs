@@ -26,6 +26,8 @@ pub enum UsersError {
     InvalidCredentials,
     #[error("user not found")]
     NotFound,
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
