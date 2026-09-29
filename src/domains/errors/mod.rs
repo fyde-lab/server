@@ -131,3 +131,99 @@ impl From<std::borrow::Cow<'_, str>> for ErrorCode {
 pub trait ErrorsService: Send + Sync {
     fn validate<T: validator::Validate>(&self, input: &T, user: &User) -> Error;
 }
+
+impl From<ErrorType> for tonic::Code {
+    fn from(code: ErrorType) -> Self {
+        match code {
+            ErrorType::Validation => Self::InvalidArgument,
+            ErrorType::NotFound => Self::NotFound,
+            ErrorType::Unauthorized => Self::Unauthenticated,
+            ErrorType::Forbidden => Self::PermissionDenied,
+            ErrorType::Conflict => Self::AlreadyExists,
+            ErrorType::Unknown => Self::Internal,
+        }
+    }
+}
+
+/// Turns a sanitized [`Error`] into the `tonic::Status` sent back to the
+/// client, translating its [`ErrorType`] into the matching gRPC status code
+/// and, for [`ErrorDetails::ValidationError`], attaching a standard
+/// `google.rpc.BadRequest` detail so a client can programmatically read
+/// which fields failed and why.
+impl From<Error> for tonic::Status {
+    fn from(error: Error) -> Self {
+        use tonic_types::{ErrorDetails as GrpcErrorDetails, FieldViolation, StatusExt};
+
+        let code = tonic::Code::from(error.code);
+
+        match error.details {
+            Some(ErrorDetails::ValidationError(field_errors)) => {
+                let mut details = GrpcErrorDetails::new();
+                details.set_bad_request(
+                    field_errors
+                        .into_iter()
+                        .map(|field_error| FieldViolation {
+                            field: field_error.field,
+                            description: field_error.message,
+                            reason: field_error.code.message(),
+                            localized_message: None,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+
+                tonic::Status::with_error_details(code, "validation failed", details)
+            }
+            None => tonic::Status::new(code, "an error occurred"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_each_error_type_to_the_matching_grpc_code() {
+        let cases = [
+            (ErrorType::Validation, tonic::Code::InvalidArgument),
+            (ErrorType::NotFound, tonic::Code::NotFound),
+            (ErrorType::Unauthorized, tonic::Code::Unauthenticated),
+            (ErrorType::Forbidden, tonic::Code::PermissionDenied),
+            (ErrorType::Conflict, tonic::Code::AlreadyExists),
+            (ErrorType::Unknown, tonic::Code::Internal),
+        ];
+
+        for (error_type, expected_code) in cases {
+            let status = tonic::Status::from(Error {
+                code: error_type,
+                details: None,
+            });
+
+            assert_eq!(status.code(), expected_code);
+        }
+    }
+
+    #[test]
+    fn attaches_a_bad_request_detail_for_validation_errors() {
+        let status = tonic::Status::from(Error {
+            code: ErrorType::Validation,
+            details: Some(ErrorDetails::ValidationError(vec![FieldError {
+                field: "username".to_string(),
+                code: ErrorCode::StringTooShort,
+                raw_code: "string_too_short".to_string(),
+                message: ErrorCode::StringTooShort.message(),
+            }])),
+        });
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        let details = <tonic::Status as tonic_types::StatusExt>::get_details_bad_request(&status)
+            .expect("expected a BadRequest detail");
+        assert_eq!(details.field_violations.len(), 1);
+        assert_eq!(details.field_violations[0].field, "username");
+        assert_eq!(
+            details.field_violations[0].description,
+            ErrorCode::StringTooShort.message()
+        );
+    }
+}
