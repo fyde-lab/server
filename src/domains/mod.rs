@@ -1,4 +1,5 @@
 pub(crate) mod changelog;
+pub(crate) mod errors;
 pub(crate) mod scripts;
 pub(crate) mod sessions;
 pub(crate) mod status;
