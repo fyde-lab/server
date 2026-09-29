@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use super::{LoggedInUser, NewUser, UsersError, UsersService};
+use super::{
+    FinishChangePassword, FinishLogin, LoggedInUser, NewUser, StartChangePassword, StartLogin,
+    StartRegistration, UsersError, UsersService,
+};
 use crate::domains::sessions::{SessionsError, SessionsService};
 use crate::tools::auth;
 
@@ -55,7 +58,10 @@ impl UsersServiceTrait for UsersGrpcService {
 
         match self
             .service
-            .start_registration(&request.username, &request.opaque_request)
+            .start_registration(StartRegistration {
+                username: request.username,
+                opaque_request: request.opaque_request,
+            })
             .await
         {
             Ok(opaque_response) => Ok(Response::new(StartRegistrationResponse { opaque_response })),
@@ -110,7 +116,10 @@ impl UsersServiceTrait for UsersGrpcService {
 
         match self
             .service
-            .start_login(&request.username, &request.opaque_request)
+            .start_login(StartLogin {
+                username: request.username,
+                opaque_request: request.opaque_request,
+            })
             .await
         {
             Ok((login_id, opaque_response)) => Ok(Response::new(StartLoginResponse {
@@ -139,11 +148,11 @@ impl UsersServiceTrait for UsersGrpcService {
 
         match self
             .service
-            .finish_login(
-                &request.login_id,
-                &request.opaque_upload,
-                &request.device_name,
-            )
+            .finish_login(FinishLogin {
+                login_id: request.login_id,
+                opaque_upload: request.opaque_upload,
+                device_name: request.device_name,
+            })
             .await
         {
             Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishLoginResponse {
@@ -196,7 +205,10 @@ impl UsersServiceTrait for UsersGrpcService {
 
         match self
             .service
-            .start_change_password(user_id, &opaque_request)
+            .start_change_password(StartChangePassword {
+                user_id,
+                opaque_request,
+            })
             .await
         {
             Ok(opaque_response) => Ok(Response::new(StartChangePasswordResponse {
@@ -225,11 +237,11 @@ impl UsersServiceTrait for UsersGrpcService {
 
         match self
             .service
-            .finish_change_password(
+            .finish_change_password(FinishChangePassword {
                 user_id,
-                &request.opaque_upload,
-                request.encrypted_master_key,
-            )
+                opaque_upload: request.opaque_upload,
+                encrypted_master_key: request.encrypted_master_key,
+            })
             .await
         {
             Ok(()) => Ok(Response::new(FinishChangePasswordResponse {})),
@@ -574,7 +586,9 @@ mod tests {
 
     async fn user_id_for(grpc: &UsersGrpcService, username: &str) -> uuid::Uuid {
         grpc.service
-            .fetch_by_username(username)
+            .fetch_by_username(crate::domains::users::FetchByUsername {
+                username: username.to_string(),
+            })
             .await
             .unwrap()
             .unwrap()

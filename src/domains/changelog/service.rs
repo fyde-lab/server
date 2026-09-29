@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
-use crate::domains::users::UsersService;
+use crate::domains::users::{AddToTotalSize, UsersService};
 use crate::tools::uuid::UuidProvider;
 
 use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::ChangelogStorage};
@@ -112,7 +112,10 @@ impl Service for DefaultService {
         drop(guard);
 
         self.users
-            .add_to_total_size(user_id, entry.size_byte)
+            .add_to_total_size(AddToTotalSize {
+                user_id,
+                delta_bytes: entry.size_byte,
+            })
             .await
             .map_err(|err| {
                 ChangelogError::Storage(format!("failed to update user total size: {err}"))
@@ -200,12 +203,12 @@ mod tests {
             .return_once(|_| Ok(()));
         users
             .expect_add_to_total_size()
-            .with(
-                eq(entry.user_id()),
-                eq(entry.encrypted_content().len() as u64),
-            )
+            .with(eq(AddToTotalSize {
+                user_id: entry.user_id(),
+                delta_bytes: entry.encrypted_content().len() as u64,
+            }))
             .times(1)
-            .return_once(|_, _| Ok(()));
+            .return_once(|_| Ok(()));
 
         // Run
         let recorded =
@@ -246,12 +249,12 @@ mod tests {
             .return_once(|_| Ok(()));
         users
             .expect_add_to_total_size()
-            .with(
-                eq(entry.user_id()),
-                eq(entry.encrypted_content().len() as u64),
-            )
+            .with(eq(AddToTotalSize {
+                user_id: entry.user_id(),
+                delta_bytes: entry.encrypted_content().len() as u64,
+            }))
             .times(1)
-            .return_once(|_, _| Ok(()));
+            .return_once(|_| Ok(()));
 
         // Run
         let service =
@@ -463,12 +466,12 @@ mod tests {
             .return_once(|_| Ok(()));
         users
             .expect_add_to_total_size()
-            .with(
-                eq(live_entry.user_id()),
-                eq(live_entry.encrypted_content().len() as u64),
-            )
+            .with(eq(AddToTotalSize {
+                user_id: live_entry.user_id(),
+                delta_bytes: live_entry.encrypted_content().len() as u64,
+            }))
             .times(1)
-            .return_once(|_, _| Ok(()));
+            .return_once(|_| Ok(()));
 
         // Run
         let service =
@@ -505,7 +508,7 @@ mod tests {
         storage.expect_latest_id_for_user().returning(|_| Ok(None));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
-        users.expect_add_to_total_size().returning(|_, _| Ok(()));
+        users.expect_add_to_total_size().returning(|_| Ok(()));
 
         // Run
         let service =

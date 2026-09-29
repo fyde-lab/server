@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use garde::Validate;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::domains::sessions::{NewSession, SessionsService};
@@ -10,82 +12,13 @@ use crate::tools::opaque::OpaqueServer;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    LoggedInUser, NewUser, Result, User, UsersError, UsersService, storage_sqlite::UsersStorage,
+    AddToTotalSize, FetchByUsername, FinishChangePassword, FinishLogin, LoggedInUser, NewUser,
+    Result, StartChangePassword, StartLogin, StartRegistration, User, UsersError, UsersService,
+    storage_sqlite::UsersStorage,
 };
 
-/// Bounds every field on the trait's inputs. See `validate_*` below for
-/// individual constraints; the values here are generous upper bounds on
-/// what a legitimate client ever sends, not a completeness check on the
-/// OPAQUE protocol itself (malformed protocol messages are rejected by
-/// `tools::opaque`'s own `deserialize` calls regardless).
-const MIN_USERNAME_LEN: usize = 3;
-const MAX_USERNAME_LEN: usize = 32;
-const MAX_DEVICE_NAME_LEN: usize = 128;
-const MAX_LOGIN_ID_LEN: usize = 64;
-const MAX_OPAQUE_MESSAGE_LEN: usize = 4096;
-const MAX_ENCRYPTED_MASTER_KEY_LEN: usize = 4096;
-const LANGUAGE_LEN: usize = 2;
-
-fn validate_username(username: &str) -> Result<()> {
-    if !(MIN_USERNAME_LEN..=MAX_USERNAME_LEN).contains(&username.len()) {
-        return Err(UsersError::InvalidInput(format!(
-            "username must be between {MIN_USERNAME_LEN} and {MAX_USERNAME_LEN} characters"
-        )));
-    }
-    if !username
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
-    {
-        return Err(UsersError::InvalidInput(
-            "username must only contain ASCII letters, digits, '_', '-' or '.'".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_device_name(device_name: &str) -> Result<()> {
-    if device_name.is_empty() || device_name.len() > MAX_DEVICE_NAME_LEN {
-        return Err(UsersError::InvalidInput(format!(
-            "device_name must be between 1 and {MAX_DEVICE_NAME_LEN} bytes"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_language(language: &str) -> Result<()> {
-    if language.len() != LANGUAGE_LEN || !language.bytes().all(|b| b.is_ascii_lowercase()) {
-        return Err(UsersError::InvalidInput(format!(
-            "language must be a {LANGUAGE_LEN}-letter lowercase ASCII code"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_login_id(login_id: &str) -> Result<()> {
-    if login_id.is_empty() || login_id.len() > MAX_LOGIN_ID_LEN {
-        return Err(UsersError::InvalidInput(format!(
-            "login_id must be between 1 and {MAX_LOGIN_ID_LEN} bytes"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_opaque_message(field: &str, message: &[u8]) -> Result<()> {
-    if message.is_empty() || message.len() > MAX_OPAQUE_MESSAGE_LEN {
-        return Err(UsersError::InvalidInput(format!(
-            "{field} must be between 1 and {MAX_OPAQUE_MESSAGE_LEN} bytes"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_encrypted_master_key(encrypted_master_key: &[u8]) -> Result<()> {
-    if encrypted_master_key.len() > MAX_ENCRYPTED_MASTER_KEY_LEN {
-        return Err(UsersError::InvalidInput(format!(
-            "encrypted_master_key must be at most {MAX_ENCRYPTED_MASTER_KEY_LEN} bytes"
-        )));
-    }
-    Ok(())
+fn invalid_input(report: garde::Report) -> UsersError {
+    UsersError::InvalidInput(report.to_string())
 }
 
 /// Protocol state accumulated by `start_login`, round-tripped back through
@@ -132,16 +65,20 @@ impl DefaultUsersService {
 
 #[async_trait]
 impl UsersService for DefaultUsersService {
-    async fn start_registration(&self, username: &str, opaque_request: &[u8]) -> Result<Vec<u8>> {
-        validate_username(username)?;
-        validate_opaque_message("opaque_request", opaque_request)?;
+    async fn start_registration(&self, input: StartRegistration) -> Result<Vec<u8>> {
+        input.validate().map_err(invalid_input)?;
+        let StartRegistration {
+            username,
+            opaque_request,
+        } = input;
 
         self.opaque
-            .registration_start(username.as_bytes(), opaque_request)
+            .registration_start(username.as_bytes(), &opaque_request)
             .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
     }
 
     async fn finish_registration(&self, new_user: NewUser) -> Result<LoggedInUser> {
+        new_user.validate().map_err(invalid_input)?;
         let NewUser {
             username,
             opaque_upload,
@@ -149,12 +86,6 @@ impl UsersService for DefaultUsersService {
             encrypted_master_key,
             language,
         } = new_user;
-
-        validate_username(&username)?;
-        validate_device_name(&device_name)?;
-        validate_language(&language)?;
-        validate_opaque_message("opaque_upload", &opaque_upload)?;
-        validate_encrypted_master_key(&encrypted_master_key)?;
 
         let opaque_record = self
             .opaque
@@ -185,28 +116,31 @@ impl UsersService for DefaultUsersService {
         Ok(LoggedInUser { user, session })
     }
 
-    async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
-        validate_username(username)?;
+    async fn fetch_by_username(&self, input: FetchByUsername) -> Result<Option<User>> {
+        input.validate().map_err(invalid_input)?;
 
-        self.storage.fetch_by_username(username).await
+        self.storage.fetch_by_username(&input.username).await
     }
 
-    async fn start_login(
-        &self,
-        username: &str,
-        opaque_request: &[u8],
-    ) -> Result<(String, Vec<u8>)> {
-        validate_username(username)?;
-        validate_opaque_message("opaque_request", opaque_request)?;
+    async fn start_login(&self, input: StartLogin) -> Result<(String, Vec<u8>)> {
+        input.validate().map_err(invalid_input)?;
+        let StartLogin {
+            username,
+            opaque_request,
+        } = input;
 
-        let user = self.fetch_by_username(username).await?;
+        let user = self
+            .fetch_by_username(FetchByUsername {
+                username: username.clone(),
+            })
+            .await?;
 
         let (response, opaque_state) = self
             .opaque
             .login_start(
                 username.as_bytes(),
                 user.as_ref().map(|user| user.opaque_record()),
-                opaque_request,
+                &opaque_request,
             )
             .map_err(|err| UsersError::Storage(format!("failed to start login: {err}")))?;
 
@@ -214,7 +148,7 @@ impl UsersService for DefaultUsersService {
         self.pending_logins.lock().unwrap().insert(
             login_id.clone(),
             PendingLogin {
-                username: username.to_string(),
+                username,
                 opaque_state,
             },
         );
@@ -222,32 +156,32 @@ impl UsersService for DefaultUsersService {
         Ok((login_id, response))
     }
 
-    async fn finish_login(
-        &self,
-        login_id: &str,
-        opaque_upload: &[u8],
-        device_name: &str,
-    ) -> Result<LoggedInUser> {
-        validate_login_id(login_id)?;
-        validate_opaque_message("opaque_upload", opaque_upload)?;
-        validate_device_name(device_name)?;
+    async fn finish_login(&self, input: FinishLogin) -> Result<LoggedInUser> {
+        input.validate().map_err(invalid_input)?;
+        let FinishLogin {
+            login_id,
+            opaque_upload,
+            device_name,
+        } = input;
 
         let pending = self
             .pending_logins
             .lock()
             .unwrap()
-            .remove(login_id)
+            .remove(&login_id)
             .ok_or(UsersError::InvalidCredentials)?;
 
         self.opaque
-            .login_finish(&pending.opaque_state, opaque_upload)
+            .login_finish(&pending.opaque_state, &opaque_upload)
             .map_err(|_| UsersError::InvalidCredentials)?;
 
         // Re-fetches rather than reusing anything cached from `start_login`:
         // guards against the (unlikely, but not impossible) case of the
         // account having been removed in between the two calls.
         let user = self
-            .fetch_by_username(&pending.username)
+            .fetch_by_username(FetchByUsername {
+                username: pending.username,
+            })
             .await?
             .ok_or(UsersError::InvalidCredentials)?;
 
@@ -255,7 +189,7 @@ impl UsersService for DefaultUsersService {
             .sessions
             .create(NewSession {
                 user_id: user.id(),
-                name: device_name.to_string(),
+                name: device_name,
             })
             .await
             .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
@@ -263,16 +197,18 @@ impl UsersService for DefaultUsersService {
         Ok(LoggedInUser { user, session })
     }
 
-    // No input validation here: `delta_bytes` is never client-supplied — it's
-    // `changelog::DefaultService::record`'s own count of bytes it just wrote,
-    // computed server-side from `encrypted_content.len()`, not a field lifted
-    // from a request.
-    async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
-        self.storage.add_to_total_size(user_id, delta_bytes).await
+    async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()> {
+        self.storage
+            .add_to_total_size(input.user_id, input.delta_bytes)
+            .await
     }
 
-    async fn start_change_password(&self, user_id: Uuid, opaque_request: &[u8]) -> Result<Vec<u8>> {
-        validate_opaque_message("opaque_request", opaque_request)?;
+    async fn start_change_password(&self, input: StartChangePassword) -> Result<Vec<u8>> {
+        input.validate().map_err(invalid_input)?;
+        let StartChangePassword {
+            user_id,
+            opaque_request,
+        } = input;
 
         let user = self
             .storage
@@ -281,22 +217,21 @@ impl UsersService for DefaultUsersService {
             .ok_or(UsersError::NotFound)?;
 
         self.opaque
-            .registration_start(user.username().as_bytes(), opaque_request)
+            .registration_start(user.username().as_bytes(), &opaque_request)
             .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
     }
 
-    async fn finish_change_password(
-        &self,
-        user_id: Uuid,
-        opaque_upload: &[u8],
-        encrypted_master_key: Vec<u8>,
-    ) -> Result<()> {
-        validate_opaque_message("opaque_upload", opaque_upload)?;
-        validate_encrypted_master_key(&encrypted_master_key)?;
+    async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+        let FinishChangePassword {
+            user_id,
+            opaque_upload,
+            encrypted_master_key,
+        } = input;
 
         let opaque_record = self
             .opaque
-            .registration_finish(opaque_upload)
+            .registration_finish(&opaque_upload)
             .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
         self.storage
@@ -348,7 +283,10 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
 
         let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration("alice", b"the-request")
+            .start_registration(StartRegistration {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap();
 
@@ -468,7 +406,9 @@ mod tests {
             .return_once(|_| Ok(None));
 
         let fetched = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .fetch_by_username("nobody")
+            .fetch_by_username(FetchByUsername {
+                username: "nobody".to_string(),
+            })
             .await
             .unwrap();
 
@@ -509,7 +449,10 @@ mod tests {
 
         let (login_id, response) =
             service(storage, uuid_provider, sessions, clock_provider, opaque)
-                .start_login("alice", b"the-request")
+                .start_login(StartLogin {
+                    username: "alice".to_string(),
+                    opaque_request: b"the-request".to_vec(),
+                })
                 .await
                 .unwrap();
 
@@ -544,7 +487,10 @@ mod tests {
 
         let (login_id, response) =
             service(storage, uuid_provider, sessions, clock_provider, opaque)
-                .start_login("nobody", b"the-request")
+                .start_login(StartLogin {
+                    username: "nobody".to_string(),
+                    opaque_request: b"the-request".to_vec(),
+                })
                 .await
                 .unwrap();
 
@@ -596,10 +542,20 @@ mod tests {
             .return_once(move |_| Ok(created_session));
 
         let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
-        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
+        let (login_id, _response) = service
+            .start_login(StartLogin {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap();
 
         let logged_in = service
-            .finish_login(&login_id, b"the-upload", session.name())
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: session.name().to_string(),
+            })
             .await
             .unwrap();
 
@@ -619,7 +575,11 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login("unknown-login-id", b"the-upload", "device")
+            .finish_login(FinishLogin {
+                login_id: "unknown-login-id".to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+            })
             .await
             .unwrap_err();
 
@@ -655,10 +615,20 @@ mod tests {
         // A failed OPAQUE verification never reaches sessions creation: no
         // expectation set up on it, so it panics if called.
         let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
-        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
+        let (login_id, _response) = service
+            .start_login(StartLogin {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap();
 
         let err = service
-            .finish_login(&login_id, b"wrong-upload", "device")
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: b"wrong-upload".to_vec(),
+                device_name: "device".to_string(),
+            })
             .await
             .unwrap_err();
 
@@ -703,14 +673,28 @@ mod tests {
             .returning(move |_| Ok(FakeSession::new().with_user_id(user.id()).build()));
 
         let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
-        let (login_id, _response) = service.start_login("alice", b"the-request").await.unwrap();
+        let (login_id, _response) = service
+            .start_login(StartLogin {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap();
 
         service
-            .finish_login(&login_id, b"the-upload", "device")
+            .finish_login(FinishLogin {
+                login_id: login_id.clone(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+            })
             .await
             .unwrap();
         let err = service
-            .finish_login(&login_id, b"the-upload", "device")
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+            })
             .await
             .unwrap_err();
 
@@ -742,7 +726,10 @@ mod tests {
             .returning(|_, _| Ok(b"the-response".to_vec()));
 
         let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(user.id(), b"the-request")
+            .start_change_password(StartChangePassword {
+                user_id: user.id(),
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap();
 
@@ -768,7 +755,10 @@ mod tests {
             .return_once(|_| Ok(None));
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(user_id, b"the-request")
+            .start_change_password(StartChangePassword {
+                user_id,
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap_err();
 
@@ -798,7 +788,11 @@ mod tests {
             .return_once(|_, _, _| Ok(()));
 
         service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_change_password(user_id, b"the-upload", b"the-new-key".to_vec())
+            .finish_change_password(FinishChangePassword {
+                user_id,
+                opaque_upload: b"the-upload".to_vec(),
+                encrypted_master_key: b"the-new-key".to_vec(),
+            })
             .await
             .unwrap();
     }
@@ -819,7 +813,10 @@ mod tests {
             .return_once(|_, _| Ok(()));
 
         service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .add_to_total_size(user_id, 42)
+            .add_to_total_size(AddToTotalSize {
+                user_id,
+                delta_bytes: 42,
+            })
             .await
             .unwrap();
     }
@@ -836,7 +833,10 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration("ab", b"the-request")
+            .start_registration(StartRegistration {
+                username: "ab".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap_err();
 
@@ -852,7 +852,10 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration("bad username!", b"the-request")
+            .start_registration(StartRegistration {
+                username: "bad username!".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap_err();
 
@@ -868,7 +871,10 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration("alice", b"")
+            .start_registration(StartRegistration {
+                username: "alice".to_string(),
+                opaque_request: Vec::new(),
+            })
             .await
             .unwrap_err();
 
@@ -935,7 +941,7 @@ mod tests {
                 username: "alice".to_string(),
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
-                encrypted_master_key: vec![0u8; MAX_ENCRYPTED_MASTER_KEY_LEN + 1],
+                encrypted_master_key: vec![0u8; 4097],
                 language: "en".to_string(),
             })
             .await
@@ -953,7 +959,9 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .fetch_by_username("x")
+            .fetch_by_username(FetchByUsername {
+                username: "x".to_string(),
+            })
             .await
             .unwrap_err();
 
@@ -972,7 +980,10 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_login("no", b"the-request")
+            .start_login(StartLogin {
+                username: "no".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
             .await
             .unwrap_err();
 
@@ -987,10 +998,14 @@ mod tests {
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let oversized_login_id = "x".repeat(MAX_LOGIN_ID_LEN + 1);
+        let oversized_login_id = "x".repeat(65);
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login(&oversized_login_id, b"the-upload", "device")
+            .finish_login(FinishLogin {
+                login_id: oversized_login_id,
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+            })
             .await
             .unwrap_err();
 
@@ -1006,7 +1021,11 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login("some-login-id", b"the-upload", "")
+            .finish_login(FinishLogin {
+                login_id: "some-login-id".to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: String::new(),
+            })
             .await
             .unwrap_err();
 
@@ -1024,7 +1043,10 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(Uuid::now_v7(), b"")
+            .start_change_password(StartChangePassword {
+                user_id: Uuid::now_v7(),
+                opaque_request: Vec::new(),
+            })
             .await
             .unwrap_err();
 
@@ -1043,11 +1065,11 @@ mod tests {
         let opaque = MockOpaqueServer::new();
 
         let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_change_password(
-                Uuid::now_v7(),
-                b"the-upload",
-                vec![0u8; MAX_ENCRYPTED_MASTER_KEY_LEN + 1],
-            )
+            .finish_change_password(FinishChangePassword {
+                user_id: Uuid::now_v7(),
+                opaque_upload: b"the-upload".to_vec(),
+                encrypted_master_key: vec![0u8; 4097],
+            })
             .await
             .unwrap_err();
 
