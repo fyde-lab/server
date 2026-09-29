@@ -84,6 +84,22 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// A stable, `SCREAMING_SNAKE_CASE` identifier for this code (e.g.
+    /// `"STRING_TOO_LONG"`), suitable for a gRPC `BadRequest.FieldViolation`
+    /// `reason` — a client should switch on this, never on [`Self::message`].
+    pub fn code(&self) -> String {
+        match self {
+            Self::MissingField => "MISSING_FIELD".to_string(),
+            Self::StringTooLong => "STRING_TOO_LONG".to_string(),
+            Self::StringTooShort => "STRING_TOO_SHORT".to_string(),
+            Self::OutOfRange => "OUT_OF_RANGE".to_string(),
+            Self::InvalidCharacter => "INVALID_CHARACTER".to_string(),
+            Self::InvalidFormat => "INVALID_FORMAT".to_string(),
+            Self::InvalidPassword => "INVALID_PASSWORD".to_string(),
+            Self::Custom(code) => code.to_uppercase(),
+        }
+    }
+
     /// The fixed, user-facing wording for this code. Independent of
     /// whatever message a validator call site attached to its
     /// `ValidationError` — that message is for developers/logs, this one
@@ -191,6 +207,28 @@ mod tests {
         assert_eq!(
             ErrorCode::Custom("some_code".to_string()).message(),
             "invalid value (some_code)"
+        );
+    }
+
+    #[test]
+    fn returns_a_screaming_snake_case_identifier_for_each_error_code() {
+        let cases = [
+            (ErrorCode::MissingField, "MISSING_FIELD"),
+            (ErrorCode::StringTooLong, "STRING_TOO_LONG"),
+            (ErrorCode::StringTooShort, "STRING_TOO_SHORT"),
+            (ErrorCode::OutOfRange, "OUT_OF_RANGE"),
+            (ErrorCode::InvalidCharacter, "INVALID_CHARACTER"),
+            (ErrorCode::InvalidFormat, "INVALID_FORMAT"),
+            (ErrorCode::InvalidPassword, "INVALID_PASSWORD"),
+        ];
+
+        for (code, expected) in cases {
+            assert_eq!(code.code(), expected);
+        }
+
+        assert_eq!(
+            ErrorCode::Custom("some_code".to_string()).code(),
+            "SOME_CODE"
         );
     }
 

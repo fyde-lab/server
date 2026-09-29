@@ -51,8 +51,8 @@ impl ErrorsService for DefaultErrorsService {
                         .into_iter()
                         .map(|field_error| FieldViolation {
                             field: field_error.field,
-                            description: i18n::localize(&field_error.code, user.language()),
-                            reason: field_error.code.message(),
+                            description: field_error.code.message(),
+                            reason: field_error.code.code(),
                             localized_message: Some(LocalizedMessage {
                                 locale: user.language().to_string(),
                                 message: i18n::localize(&field_error.code, user.language()),
@@ -146,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn localizes_field_errors_into_the_user_language() {
+    fn uses_the_fixed_english_message_and_code_regardless_of_user_language() {
         // Variables
         let user = FakeUser::new().with_language("fr").build();
 
@@ -170,33 +170,7 @@ mod tests {
         assert_eq!(details.field_violations.len(), 1);
         assert_eq!(
             details.field_violations[0].description,
-            i18n::localize(&ErrorCode::StringTooShort, "fr")
-        );
-    }
-
-    #[test]
-    fn falls_back_to_english_for_a_user_with_an_unsupported_language() {
-        // Variables
-        let user = FakeUser::new().with_language("xx").build();
-
-        // Run
-        let status = DefaultErrorsService::new().to_grpc_error(
-            Error {
-                code: ErrorType::Validation,
-                details: Some(ErrorDetails::ValidationError(vec![FieldError {
-                    field: "username".to_string(),
-                    code: ErrorCode::StringTooShort,
-                }])),
-            },
-            &user,
-        );
-
-        // Asserts
-        let details = <tonic::Status as tonic_types::StatusExt>::get_details_bad_request(&status)
-            .expect("expected a BadRequest detail");
-        assert_eq!(
-            details.field_violations[0].description,
-            i18n::localize(&ErrorCode::StringTooShort, "en")
+            ErrorCode::StringTooShort.message()
         );
     }
 
