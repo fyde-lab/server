@@ -52,4 +52,8 @@ pub trait ScriptsService: Send + Sync {
 
     /// Lists the scripts currently enabled for `user_id`.
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
+
+    /// Lists every script marked public, regardless of who owns it or
+    /// whether the caller has it enabled.
+    async fn list_public(&self) -> Result<Vec<Script>>;
 }

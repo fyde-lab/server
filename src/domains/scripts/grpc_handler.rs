@@ -13,7 +13,8 @@ pub mod proto {
 use proto::{
     CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
     EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
-    ListUserScriptsRequest, ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
+    ListPublicScriptsRequest, ListPublicScriptsResponse, ListUserScriptsRequest,
+    ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -176,6 +177,24 @@ impl ScriptsServiceTrait for GrpcService {
         })?;
 
         Ok(Response::new(ListUserScriptsResponse {
+            scripts: scripts.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    /// Lists every script marked public, regardless of who owns it or
+    /// whether the authenticated user has it enabled.
+    async fn list_public_scripts(
+        &self,
+        request: Request<ListPublicScriptsRequest>,
+    ) -> Result<Response<ListPublicScriptsResponse>, Status> {
+        auth::session(&request)?;
+
+        let scripts = self.service.list_public().await.map_err(|err| {
+            tracing::error!("failed to list public scripts: {err}");
+            Status::internal("failed to list scripts")
+        })?;
+
+        Ok(Response::new(ListPublicScriptsResponse {
             scripts: scripts.into_iter().map(Into::into).collect(),
         }))
     }
@@ -398,6 +417,67 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, script_id);
+    }
+
+    #[tokio::test]
+    async fn lists_only_the_public_scripts() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut public_request = Request::new(CreateScriptRequest {
+            name: "Public Script".to_string(),
+            is_public: true,
+            icon: vec![],
+            script: "echo hello".to_string(),
+        });
+        public_request.extensions_mut().insert(session.clone());
+        let public_script = grpc
+            .create_script(public_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let mut private_request = Request::new(CreateScriptRequest {
+            name: "Private Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+        });
+        private_request.extensions_mut().insert(session.clone());
+        grpc.create_script(private_request).await.unwrap();
+
+        let mut list_request = Request::new(ListPublicScriptsRequest {});
+        list_request.extensions_mut().insert(session);
+        let listed = grpc
+            .list_public_scripts(list_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, public_script.id);
+    }
+
+    #[tokio::test]
+    async fn listing_public_scripts_with_none_returns_empty() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut list_request = Request::new(ListPublicScriptsRequest {});
+        list_request.extensions_mut().insert(session);
+        let listed = grpc
+            .list_public_scripts(list_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+
+        assert!(listed.is_empty());
     }
 
     #[tokio::test]
