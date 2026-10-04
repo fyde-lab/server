@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
@@ -9,6 +10,16 @@ use super::{
     NewScript, Result, Script, ScriptsError, ScriptsService, UpdateScript,
     storage_sqlite::ScriptsStorage,
 };
+
+/// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
+/// doc comment for why this is computed here rather than accepted from the
+/// caller.
+fn compute_checksum(script: &str) -> String {
+    Sha256::digest(script.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// The default [`ScriptsService`] implementation: generates a script's id
 /// and assigns its initial version, delegating persistence to an injected
@@ -44,6 +55,7 @@ impl ScriptsService for DefaultScriptsService {
             script,
         } = new_script;
 
+        let checksum = compute_checksum(&script);
         let script = Script {
             id: self.uuid_provider.generate(),
             user_id,
@@ -52,6 +64,7 @@ impl ScriptsService for DefaultScriptsService {
             icon,
             version: 1,
             script,
+            checksum,
             last_updated: self.clock_provider.now(),
         };
 
@@ -93,6 +106,7 @@ impl ScriptsService for DefaultScriptsService {
             return Err(ScriptsError::Forbidden);
         }
 
+        let checksum = compute_checksum(&update.script);
         let script = Script {
             id: existing.id,
             user_id: existing.user_id,
@@ -101,6 +115,7 @@ impl ScriptsService for DefaultScriptsService {
             icon: update.icon,
             version: existing.version + 1,
             script: update.script,
+            checksum,
             last_updated: self.clock_provider.now(),
         };
 
@@ -127,8 +142,11 @@ mod tests {
         let mut uuid_provider = MockUuidProvider::new();
         let mut clock_provider = MockClockProvider::new();
 
-        // Variables
-        let script = FakeScript::new().build();
+        // Variables — checksum is overwritten to the value the service
+        // itself will compute from `script.script`, since create() derives
+        // it rather than taking FakeScript's random default.
+        let mut script = FakeScript::new().build();
+        script.checksum = compute_checksum(&script.script);
 
         // Mocks
         uuid_provider
@@ -400,6 +418,7 @@ mod tests {
         assert_eq!(updated.version(), 2);
         assert_eq!(updated.name(), "New Name");
         assert_eq!(updated.last_updated(), now);
+        assert_eq!(updated.checksum(), compute_checksum("echo updated"));
     }
 
     #[tokio::test]
@@ -476,5 +495,23 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, ScriptsError::Forbidden));
+    }
+
+    #[test]
+    fn compute_checksum_is_deterministic() {
+        assert_eq!(compute_checksum("return 1"), compute_checksum("return 1"));
+    }
+
+    #[test]
+    fn compute_checksum_differs_for_different_content() {
+        assert_ne!(compute_checksum("return 1"), compute_checksum("return 2"));
+    }
+
+    #[test]
+    fn compute_checksum_is_a_64_char_hex_string() {
+        let checksum = compute_checksum("return 1");
+
+        assert_eq!(checksum.len(), 64);
+        assert!(checksum.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
