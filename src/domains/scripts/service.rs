@@ -78,6 +78,10 @@ impl ScriptsService for DefaultScriptsService {
         self.storage.list_enabled(user_id).await
     }
 
+    async fn list_public(&self) -> Result<Vec<Script>> {
+        self.storage.list_public().await
+    }
+
     async fn update(&self, update: UpdateScript) -> Result<Script> {
         let existing = self
             .storage
@@ -309,6 +313,40 @@ mod tests {
             Arc::new(clock_provider),
         )
         .list_enabled(user.id())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(listed, scripts);
+    }
+
+    #[tokio::test]
+    async fn lists_the_public_scripts() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let scripts = vec![
+            FakeScript::new().with_is_public(true).build(),
+            FakeScript::new().with_is_public(true).build(),
+        ];
+
+        // Mocks
+        let returned_scripts = scripts.clone();
+        storage
+            .expect_list_public()
+            .times(1)
+            .return_once(move || Ok(returned_scripts));
+
+        // Run
+        let listed = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .list_public()
         .await
         .unwrap();
 

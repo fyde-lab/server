@@ -54,6 +54,9 @@ pub trait ScriptsStorage: Send + Sync {
     /// Lists the scripts currently enabled for `user_id`, most recently
     /// enabled first.
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
+
+    /// Lists every script marked public, most recently updated first.
+    async fn list_public(&self) -> Result<Vec<Script>>;
 }
 
 /// A [`ScriptsStorage`] backed by a SQLite database.
@@ -170,6 +173,22 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .map_err(storage_err)?;
 
         Ok(())
+    }
+
+    async fn list_public(&self) -> Result<Vec<Script>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, name, is_public, icon, version, script, last_updated \
+             FROM scripts \
+             WHERE is_public = TRUE \
+             ORDER BY last_updated DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        rows.into_iter()
+            .map(|row| self.row_to_script(row))
+            .collect()
     }
 }
 
@@ -412,6 +431,31 @@ mod tests {
         insert_user(&pool, user_id).await;
 
         let listed = storage.list_enabled(user_id).await.unwrap();
+
+        assert_eq!(listed, vec![]);
+    }
+
+    #[tokio::test]
+    async fn lists_only_the_public_scripts() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut public_script = script(Uuid::now_v7(), user_id);
+        public_script.is_public = true;
+        let private_script = script(Uuid::now_v7(), user_id);
+        storage.insert(&public_script).await.unwrap();
+        storage.insert(&private_script).await.unwrap();
+
+        let listed = storage.list_public().await.unwrap();
+
+        assert_eq!(listed, vec![public_script]);
+    }
+
+    #[tokio::test]
+    async fn listing_public_scripts_with_none_returns_empty() {
+        let (storage, _pool) = storage().await;
+
+        let listed = storage.list_public().await.unwrap();
 
         assert_eq!(listed, vec![]);
     }
