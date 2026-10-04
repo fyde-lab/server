@@ -115,17 +115,32 @@ impl ChangelogStorage for SqliteChangelogStorage {
 mod tests {
     use super::*;
 
-    async fn storage() -> SqliteChangelogStorage {
+    async fn storage() -> (SqliteChangelogStorage, SqlitePool) {
         let pool = crate::tools::sqlite::connect("sqlite::memory:")
             .await
             .unwrap();
-        SqliteChangelogStorage::new(pool)
+        (SqliteChangelogStorage::new(pool.clone()), pool)
     }
 
-    fn entry(id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
+    /// Inserts a fixture user row so entries referencing `id` satisfy the
+    /// `changelog.user_id` foreign key.
+    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(format!("user-{id}"))
+        .bind(vec![1u8, 2, 3])
+        .bind(1_700_000_000_i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn entry(id: Uuid, user_id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
         ChangelogEntry {
             id,
-            user_id: Uuid::new_v4(),
+            user_id,
             size_byte: encrypted_content.len() as u64,
             encrypted_content: encrypted_content.to_vec(),
             previous_id: None,
@@ -134,8 +149,10 @@ mod tests {
 
     #[tokio::test]
     async fn inserts_and_lists_entries() {
-        let storage = storage().await;
-        let inserted = entry(Uuid::now_v7(), b"hello");
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        let inserted = entry(Uuid::now_v7(), user_id, b"hello");
 
         storage.insert(&inserted).await.unwrap();
 
@@ -146,10 +163,12 @@ mod tests {
 
     #[tokio::test]
     async fn inserts_and_lists_an_entry_with_a_previous_id() {
-        let storage = storage().await;
-        let first = entry(Uuid::now_v7(), b"one");
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, b"one");
         storage.insert(&first).await.unwrap();
-        let mut second = entry(Uuid::from_u128(first.id.as_u128() + 1), b"two");
+        let mut second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
         second.previous_id = Some(first.id);
         storage.insert(&second).await.unwrap();
 
@@ -160,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn latest_id_for_user_is_none_when_that_user_has_no_entries() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         assert_eq!(
             storage.latest_id_for_user(Uuid::new_v4()).await.unwrap(),
@@ -170,40 +189,50 @@ mod tests {
 
     #[tokio::test]
     async fn latest_id_for_user_is_that_users_most_recently_inserted_entry() {
-        let storage = storage().await;
-        let mut first = entry(Uuid::now_v7(), b"one");
-        first.user_id = Uuid::new_v4();
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, b"one");
         storage.insert(&first).await.unwrap();
-        let mut second = entry(Uuid::from_u128(first.id.as_u128() + 1), b"two");
-        second.user_id = first.user_id;
+        let second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
         storage.insert(&second).await.unwrap();
 
         assert_eq!(
-            storage.latest_id_for_user(first.user_id).await.unwrap(),
+            storage.latest_id_for_user(user_id).await.unwrap(),
             Some(second.id)
         );
     }
 
     #[tokio::test]
     async fn latest_id_for_user_ignores_other_users_entries() {
-        let storage = storage().await;
-        let other_user = entry(Uuid::now_v7(), b"one");
+        let (storage, pool) = storage().await;
+        let other_user_id = Uuid::new_v4();
+        let this_user_id = Uuid::new_v4();
+        insert_user(&pool, other_user_id).await;
+        insert_user(&pool, this_user_id).await;
+        let other_user = entry(Uuid::now_v7(), other_user_id, b"one");
         storage.insert(&other_user).await.unwrap();
-        let this_user = entry(Uuid::from_u128(other_user.id.as_u128() + 1), b"two");
+        let this_user = entry(
+            Uuid::from_u128(other_user.id.as_u128() + 1),
+            this_user_id,
+            b"two",
+        );
         storage.insert(&this_user).await.unwrap();
 
         assert_eq!(
-            storage.latest_id_for_user(this_user.user_id).await.unwrap(),
+            storage.latest_id_for_user(this_user_id).await.unwrap(),
             Some(this_user.id)
         );
     }
 
     #[tokio::test]
     async fn list_since_excludes_entries_before_the_requested_id() {
-        let storage = storage().await;
-        let first = entry(Uuid::now_v7(), b"one");
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, b"one");
         storage.insert(&first).await.unwrap();
-        let second = entry(Uuid::from_u128(first.id.as_u128() + 1), b"two");
+        let second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
         storage.insert(&second).await.unwrap();
 
         let page = storage.list_since(Some(second.id), 10).await.unwrap();
@@ -213,11 +242,17 @@ mod tests {
 
     #[tokio::test]
     async fn list_since_honors_the_limit() {
-        let storage = storage().await;
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
         let base = Uuid::now_v7().as_u128();
         for (offset, content) in [(0, "one"), (1, "two"), (2, "three")] {
             storage
-                .insert(&entry(Uuid::from_u128(base + offset), content.as_bytes()))
+                .insert(&entry(
+                    Uuid::from_u128(base + offset),
+                    user_id,
+                    content.as_bytes(),
+                ))
                 .await
                 .unwrap();
         }
