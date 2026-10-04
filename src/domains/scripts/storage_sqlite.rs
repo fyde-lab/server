@@ -238,7 +238,7 @@ impl SqliteScriptsStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::scripts::{ScriptParameter, ScriptParameterType};
+    use crate::domains::scripts::models::{ScriptParameter, ScriptParameterType};
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn storage() -> (SqliteScriptsStorage, SqlitePool) {

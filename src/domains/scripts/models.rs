@@ -70,6 +70,10 @@ impl Script {
         &self.name
     }
 
+    /// Only read by test fixtures today — not yet exposed over gRPC (see
+    /// the `scripts` domain's `CLAUDE.md` section), so production code
+    /// never needs it back.
+    #[cfg(test)]
     pub fn description(&self) -> &str {
         &self.description
     }
@@ -83,7 +87,10 @@ impl Script {
     }
 
     /// The script's marketplace banner/logo image — distinct from
-    /// [`Self::icon`] (its small UI icon).
+    /// [`Self::icon`] (its small UI icon). Only read by test fixtures
+    /// today — not yet exposed over gRPC, so production code never needs
+    /// it back.
+    #[cfg(test)]
     pub fn logo(&self) -> &[u8] {
         &self.logo
     }
@@ -96,6 +103,9 @@ impl Script {
         &self.script
     }
 
+    /// Only read by test fixtures today — not yet exposed over gRPC, so
+    /// production code never needs it back.
+    #[cfg(test)]
     pub fn settings(&self) -> &ScriptSettings {
         &self.settings
     }
@@ -103,7 +113,9 @@ impl Script {
     /// Hex-encoded SHA-256 digest of [`Self::script`], computed by the
     /// server on create/update (see `ScriptsService::create`/`update`) —
     /// never caller-supplied, so there's no setter for it on [`NewScript`]/
-    /// [`UpdateScript`].
+    /// [`UpdateScript`]. Only read by test fixtures today — not yet
+    /// exposed over gRPC, so production code never needs it back.
+    #[cfg(test)]
     pub fn checksum(&self) -> &str {
         &self.checksum
     }
