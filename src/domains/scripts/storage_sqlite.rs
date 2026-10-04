@@ -9,10 +9,22 @@ use uuid::Uuid;
 
 use crate::tools::uuid::UuidProvider;
 
-use super::{Result, Script, ScriptsError};
+use super::{Result, Script, ScriptSettings, ScriptsError};
 
 fn storage_err(err: impl std::fmt::Display) -> ScriptsError {
     ScriptsError::Storage(err.to_string())
+}
+
+/// Serializes a [`ScriptSettings`] to the JSON representation stored in
+/// the `settings` column — see [`ScriptSettings`]'s doc comment for why
+/// it's stored whole rather than normalized into its own table.
+fn to_settings_json(settings: &ScriptSettings) -> Result<String> {
+    serde_json::to_string(settings).map_err(storage_err)
+}
+
+/// Deserializes a `settings` column value back into a [`ScriptSettings`].
+fn from_settings_json(json: &str) -> Result<ScriptSettings> {
+    serde_json::from_str(json).map_err(storage_err)
 }
 
 /// Converts a [`SystemTime`] to the Unix-seconds representation stored in
@@ -81,15 +93,18 @@ impl SqliteScriptsStorage {
 impl ScriptsStorage for SqliteScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, name, is_public, icon, version, script, checksum, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scripts (id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(script.id.to_string())
         .bind(script.user_id.to_string())
         .bind(&script.name)
+        .bind(&script.description)
         .bind(script.is_public)
         .bind(&script.icon)
+        .bind(&script.logo)
         .bind(script.version as i64)
         .bind(&script.script)
+        .bind(to_settings_json(&script.settings)?)
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .execute(&self.pool)
@@ -101,7 +116,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let row = sqlx::query(
-            "SELECT id, user_id, name, is_public, icon, version, script, checksum, last_updated FROM scripts WHERE id = ?",
+            "SELECT id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated FROM scripts WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -142,7 +157,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.checksum, scripts.last_updated \
+            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.is_public, scripts.icon, scripts.logo, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = ? \
@@ -160,13 +175,16 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn update(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "UPDATE scripts SET name = ?, is_public = ?, icon = ?, version = ?, script = ?, checksum = ?, last_updated = ? WHERE id = ?",
+            "UPDATE scripts SET name = ?, description = ?, is_public = ?, icon = ?, logo = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ? WHERE id = ?",
         )
         .bind(&script.name)
+        .bind(&script.description)
         .bind(script.is_public)
         .bind(&script.icon)
+        .bind(&script.logo)
         .bind(script.version as i64)
         .bind(&script.script)
+        .bind(to_settings_json(&script.settings)?)
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .bind(script.id.to_string())
@@ -179,7 +197,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_public(&self) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, name, is_public, icon, version, script, checksum, last_updated \
+            "SELECT id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated \
              FROM scripts \
              WHERE is_public = TRUE \
              ORDER BY last_updated DESC",
@@ -199,14 +217,18 @@ impl SqliteScriptsStorage {
         let id: String = row.try_get("id").map_err(storage_err)?;
         let user_id: String = row.try_get("user_id").map_err(storage_err)?;
         let version: i64 = row.try_get("version").map_err(storage_err)?;
+        let settings: String = row.try_get("settings").map_err(storage_err)?;
         Ok(Script {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
             name: row.try_get("name").map_err(storage_err)?,
+            description: row.try_get("description").map_err(storage_err)?,
             is_public: row.try_get("is_public").map_err(storage_err)?,
             icon: row.try_get("icon").map_err(storage_err)?,
+            logo: row.try_get("logo").map_err(storage_err)?,
             version: version as u64,
             script: row.try_get("script").map_err(storage_err)?,
+            settings: from_settings_json(&settings)?,
             checksum: row.try_get("checksum").map_err(storage_err)?,
             last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
         })
@@ -216,6 +238,7 @@ impl SqliteScriptsStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::scripts::{ScriptParameter, ScriptParameterType};
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn storage() -> (SqliteScriptsStorage, SqlitePool) {
@@ -246,10 +269,13 @@ mod tests {
             id,
             user_id,
             name: "My Script".to_string(),
+            description: "A script that does things".to_string(),
             is_public: false,
             icon: None,
+            logo: Vec::new(),
             version: 1,
             script: "echo hello".to_string(),
+            settings: ScriptSettings::default(),
             checksum: "checksum-1".to_string(),
             last_updated: from_unix_secs(1_700_000_000),
         }
@@ -416,10 +442,20 @@ mod tests {
 
         let mut updated = script.clone();
         updated.name = "New Name".to_string();
+        updated.description = "New description".to_string();
         updated.is_public = true;
         updated.icon = Some(vec![9, 9, 9]);
+        updated.logo = vec![7, 7, 7];
         updated.version = 2;
         updated.script = "echo updated".to_string();
+        updated.settings = ScriptSettings {
+            parameters: vec![ScriptParameter {
+                label: "API key".to_string(),
+                description: "Your provider API key".to_string(),
+                validation_rule: "^[a-zA-Z0-9]+$".to_string(),
+                parameter_type: ScriptParameterType::String,
+            }],
+        };
         updated.checksum = "checksum-2".to_string();
         updated.last_updated = from_unix_secs(1_800_000_000);
         storage.update(&updated).await.unwrap();

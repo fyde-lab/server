@@ -1,6 +1,41 @@
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// The kind of value a [`ScriptParameter`] expects, so a client can render
+/// the right form control (text field, number field, toggle) and coerce
+/// the entered value before sending it back to the script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptParameterType {
+    String,
+    Number,
+    Boolean,
+}
+
+/// A single configurable parameter a script declares it needs from the
+/// user (e.g. a login username, an API key) before it can run.
+/// [`ScriptSettings::parameters`] is a list of these, one per required
+/// input — the client renders a form from them before enabling/running the
+/// script, validating each entered value against [`Self::validation_rule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptParameter {
+    pub label: String,
+    pub description: String,
+    pub validation_rule: String,
+    pub parameter_type: ScriptParameterType,
+}
+
+/// A script's declared configuration schema: the parameters it needs from
+/// the user before it can run. Persisted as JSON (see
+/// `storage_sqlite.rs`'s `settings` column) rather than normalized into its
+/// own table, since it's only ever read/written whole, never queried by
+/// field.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScriptSettings {
+    pub parameters: Vec<ScriptParameter>,
+}
 
 /// A user-authored script.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,10 +43,13 @@ pub struct Script {
     pub(super) id: Uuid,
     pub(super) user_id: Uuid,
     pub(super) name: String,
+    pub(super) description: String,
     pub(super) is_public: bool,
     pub(super) icon: Option<Vec<u8>>,
+    pub(super) logo: Vec<u8>,
     pub(super) version: u64,
     pub(super) script: String,
+    pub(super) settings: ScriptSettings,
     pub(super) checksum: String,
     pub(super) last_updated: SystemTime,
 }
@@ -32,6 +70,10 @@ impl Script {
         &self.name
     }
 
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
     pub fn is_public(&self) -> bool {
         self.is_public
     }
@@ -40,12 +82,22 @@ impl Script {
         self.icon.as_deref()
     }
 
+    /// The script's marketplace banner/logo image — distinct from
+    /// [`Self::icon`] (its small UI icon).
+    pub fn logo(&self) -> &[u8] {
+        &self.logo
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
 
     pub fn script(&self) -> &str {
         &self.script
+    }
+
+    pub fn settings(&self) -> &ScriptSettings {
+        &self.settings
     }
 
     /// Hex-encoded SHA-256 digest of [`Self::script`], computed by the
@@ -66,9 +118,12 @@ impl Script {
 pub struct NewScript {
     pub user_id: Uuid,
     pub name: String,
+    pub description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
+    pub logo: Vec<u8>,
     pub script: String,
+    pub settings: ScriptSettings,
 }
 
 /// A request to update an existing script, made by `user_id`.
@@ -77,9 +132,12 @@ pub struct UpdateScript {
     pub id: Uuid,
     pub user_id: Uuid,
     pub name: String,
+    pub description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
+    pub logo: Vec<u8>,
     pub script: String,
+    pub settings: ScriptSettings,
 }
 
 /// Builds a [`Script`] filled with random-but-plausible data, overridable
@@ -97,10 +155,20 @@ impl FakeScript {
                 id: Uuid::now_v7(),
                 user_id: Uuid::now_v7(),
                 name: crate::testing::random_hex(8),
+                description: crate::testing::random_hex(16),
                 is_public: crate::testing::random_bool(),
                 icon: Some(crate::testing::random_bytes(16)),
+                logo: crate::testing::random_bytes(16),
                 version: 1,
                 script: crate::testing::random_hex(64),
+                settings: ScriptSettings {
+                    parameters: vec![ScriptParameter {
+                        label: crate::testing::random_hex(6),
+                        description: crate::testing::random_hex(16),
+                        validation_rule: crate::testing::random_hex(8),
+                        parameter_type: ScriptParameterType::String,
+                    }],
+                },
                 checksum: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
             },
@@ -122,6 +190,11 @@ impl FakeScript {
         self
     }
 
+    pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.script.description = description.into();
+        self
+    }
+
     pub(crate) fn with_is_public(mut self, is_public: bool) -> Self {
         self.script.is_public = is_public;
         self
@@ -129,6 +202,16 @@ impl FakeScript {
 
     pub(crate) fn with_icon(mut self, icon: Option<Vec<u8>>) -> Self {
         self.script.icon = icon;
+        self
+    }
+
+    pub(crate) fn with_logo(mut self, logo: Vec<u8>) -> Self {
+        self.script.logo = logo;
+        self
+    }
+
+    pub(crate) fn with_settings(mut self, settings: ScriptSettings) -> Self {
+        self.script.settings = settings;
         self
     }
 
@@ -176,14 +259,26 @@ mod tests {
         let user_id = Uuid::now_v7();
         let last_updated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
+        let settings = ScriptSettings {
+            parameters: vec![ScriptParameter {
+                label: "API key".to_string(),
+                description: "Your provider API key".to_string(),
+                validation_rule: "^[a-zA-Z0-9]+$".to_string(),
+                parameter_type: ScriptParameterType::String,
+            }],
+        };
+
         let script = FakeScript::new()
             .with_id(id)
             .with_user_id(user_id)
             .with_name("My Script")
+            .with_description("Does something useful")
             .with_is_public(true)
             .with_icon(Some(vec![1, 2, 3]))
+            .with_logo(vec![4, 5, 6])
             .with_version(3)
             .with_script("echo hello")
+            .with_settings(settings.clone())
             .with_checksum("abc123")
             .with_last_updated(last_updated)
             .build();
@@ -194,10 +289,13 @@ mod tests {
                 id,
                 user_id,
                 name: "My Script".to_string(),
+                description: "Does something useful".to_string(),
                 is_public: true,
                 icon: Some(vec![1, 2, 3]),
+                logo: vec![4, 5, 6],
                 version: 3,
                 script: "echo hello".to_string(),
+                settings,
                 checksum: "abc123".to_string(),
                 last_updated,
             }

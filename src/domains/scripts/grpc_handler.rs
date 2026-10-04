@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{NewScript, Script, ScriptsError, ScriptsService, UpdateScript};
+use super::{NewScript, Script, ScriptSettings, ScriptsError, ScriptsService, UpdateScript};
 use crate::tools::auth;
 
 pub mod proto {
@@ -50,9 +50,15 @@ impl ScriptsServiceTrait for GrpcService {
             .create(NewScript {
                 user_id,
                 name: request.name,
+                // Not yet carried by CreateScriptRequest — see Script::description/
+                // settings/logo's doc comments for why these fields are internal
+                // to the server for now.
+                description: String::new(),
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
+                logo: Vec::new(),
                 script: request.script,
+                settings: ScriptSettings::default(),
             })
             .await
             .map_err(|err| {
@@ -143,9 +149,17 @@ impl ScriptsServiceTrait for GrpcService {
                 id,
                 user_id,
                 name: request.name,
+                // Not yet carried by UpdateScriptRequest — see Script::description/
+                // settings/logo's doc comments for why these fields are internal
+                // to the server for now. Going through this RPC always resets
+                // them to empty, same as it already does for any field this
+                // request doesn't carry.
+                description: String::new(),
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
+                logo: Vec::new(),
                 script: request.script,
+                settings: ScriptSettings::default(),
             })
             .await
             .map_err(|err| match err {

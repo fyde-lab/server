@@ -50,9 +50,12 @@ impl ScriptsService for DefaultScriptsService {
         let NewScript {
             user_id,
             name,
+            description,
             is_public,
             icon,
+            logo,
             script,
+            settings,
         } = new_script;
 
         let checksum = compute_checksum(&script);
@@ -60,10 +63,13 @@ impl ScriptsService for DefaultScriptsService {
             id: self.uuid_provider.generate(),
             user_id,
             name,
+            description,
             is_public,
             icon,
+            logo,
             version: 1,
             script,
+            settings,
             checksum,
             last_updated: self.clock_provider.now(),
         };
@@ -111,10 +117,13 @@ impl ScriptsService for DefaultScriptsService {
             id: existing.id,
             user_id: existing.user_id,
             name: update.name,
+            description: update.description,
             is_public: update.is_public,
             icon: update.icon,
+            logo: update.logo,
             version: existing.version + 1,
             script: update.script,
+            settings: update.settings,
             checksum,
             last_updated: self.clock_provider.now(),
         };
@@ -128,8 +137,8 @@ impl ScriptsService for DefaultScriptsService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::scripts::FakeScript;
     use crate::domains::scripts::storage_sqlite::MockScriptsStorage;
+    use crate::domains::scripts::{FakeScript, ScriptSettings};
     use crate::domains::users::FakeUser;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::uuid::MockUuidProvider;
@@ -172,9 +181,12 @@ mod tests {
         .create(NewScript {
             user_id: script.user_id(),
             name: script.name().to_string(),
+            description: script.description().to_string(),
             is_public: script.is_public(),
             icon: script.icon().map(|icon| icon.to_vec()),
+            logo: script.logo().to_vec(),
             script: script.script().to_string(),
+            settings: script.settings().clone(),
         })
         .await
         .unwrap();
@@ -407,9 +419,12 @@ mod tests {
             id: existing.id(),
             user_id: existing.user_id(),
             name: "New Name".to_string(),
+            description: "New description".to_string(),
             is_public: true,
             icon: Some(vec![9, 9, 9]),
+            logo: vec![7, 7, 7],
             script: "echo updated".to_string(),
+            settings: ScriptSettings::default(),
         })
         .await
         .unwrap();
@@ -446,9 +461,12 @@ mod tests {
             id,
             user_id: Uuid::now_v7(),
             name: "New Name".to_string(),
+            description: "New description".to_string(),
             is_public: false,
             icon: None,
+            logo: Vec::new(),
             script: "echo updated".to_string(),
+            settings: ScriptSettings::default(),
         })
         .await
         .unwrap_err();
@@ -486,9 +504,12 @@ mod tests {
             id: existing.id(),
             user_id: other_user_id,
             name: "New Name".to_string(),
+            description: "New description".to_string(),
             is_public: false,
             icon: None,
+            logo: Vec::new(),
             script: "echo updated".to_string(),
+            settings: ScriptSettings::default(),
         })
         .await
         .unwrap_err();
