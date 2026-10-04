@@ -12,6 +12,7 @@ pub struct Script {
     pub(super) icon: Option<Vec<u8>>,
     pub(super) version: u64,
     pub(super) script: String,
+    pub(super) checksum: String,
     pub(super) last_updated: SystemTime,
 }
 
@@ -45,6 +46,14 @@ impl Script {
 
     pub fn script(&self) -> &str {
         &self.script
+    }
+
+    /// Hex-encoded SHA-256 digest of [`Self::script`], computed by the
+    /// server on create/update (see `ScriptsService::create`/`update`) —
+    /// never caller-supplied, so there's no setter for it on [`NewScript`]/
+    /// [`UpdateScript`].
+    pub fn checksum(&self) -> &str {
+        &self.checksum
     }
 
     pub fn last_updated(&self) -> SystemTime {
@@ -92,6 +101,7 @@ impl FakeScript {
                 icon: Some(crate::testing::random_bytes(16)),
                 version: 1,
                 script: crate::testing::random_hex(64),
+                checksum: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
             },
         }
@@ -132,6 +142,11 @@ impl FakeScript {
         self
     }
 
+    pub(crate) fn with_checksum(mut self, checksum: impl Into<String>) -> Self {
+        self.script.checksum = checksum.into();
+        self
+    }
+
     pub(crate) fn with_last_updated(mut self, last_updated: SystemTime) -> Self {
         self.script.last_updated = last_updated;
         self
@@ -169,6 +184,7 @@ mod tests {
             .with_icon(Some(vec![1, 2, 3]))
             .with_version(3)
             .with_script("echo hello")
+            .with_checksum("abc123")
             .with_last_updated(last_updated)
             .build();
 
@@ -182,6 +198,7 @@ mod tests {
                 icon: Some(vec![1, 2, 3]),
                 version: 3,
                 script: "echo hello".to_string(),
+                checksum: "abc123".to_string(),
                 last_updated,
             }
         );
