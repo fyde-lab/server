@@ -186,9 +186,6 @@ impl User {
         self.id
     }
 
-    /// Only read by tests today — nothing yet exposes a user's role over
-    /// gRPC or branches on it in production code.
-    #[cfg(test)]
     pub fn role(&self) -> Role {
         self.role
     }

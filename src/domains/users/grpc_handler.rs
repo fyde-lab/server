@@ -18,10 +18,19 @@ pub mod proto {
 use proto::{
     FinishChangePasswordRequest, FinishChangePasswordResponse, FinishLoginRequest,
     FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse, LogoutRequest,
-    LogoutResponse, StartChangePasswordRequest, StartChangePasswordResponse, StartLoginRequest,
-    StartLoginResponse, StartRegistrationRequest, StartRegistrationResponse,
+    LogoutResponse, Role as ProtoRole, StartChangePasswordRequest, StartChangePasswordResponse,
+    StartLoginRequest, StartLoginResponse, StartRegistrationRequest, StartRegistrationResponse,
     users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
+
+impl From<Role> for ProtoRole {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Admin => ProtoRole::Admin,
+            Role::User => ProtoRole::User,
+        }
+    }
+}
 
 /// Builds the gRPC server for the users API. `service` is the sole
 /// business-logic dependency; `sessions` opens a session at login and
@@ -134,6 +143,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishRegistrationResponse {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
+                role: ProtoRole::from(user.role()) as i32,
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
@@ -198,6 +208,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishLoginResponse {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
+                role: ProtoRole::from(user.role()) as i32,
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
