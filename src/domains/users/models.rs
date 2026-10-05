@@ -118,6 +118,43 @@ pub struct FinishChangePassword {
     pub encrypted_master_key: Vec<u8>,
 }
 
+/// A user account's privilege level. The very first account ever
+/// registered is promoted to [`Role::Admin`] by
+/// [`super::UsersService::finish_registration`]; every account after that
+/// defaults to [`Role::User`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    User,
+}
+
+impl Role {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::User => "user",
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Role {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "admin" => Ok(Role::Admin),
+            "user" => Ok(Role::User),
+            other => Err(format!("unknown role: {other}")),
+        }
+    }
+}
+
 /// A user account managed by the users service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -141,11 +178,19 @@ pub struct User {
     /// creation.
     pub(super) language: LanguageIdentifier,
     pub(super) created_at: SystemTime,
+    pub(super) role: Role,
 }
 
 impl User {
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// Only read by tests today — nothing yet exposes a user's role over
+    /// gRPC or branches on it in production code.
+    #[cfg(test)]
+    pub fn role(&self) -> Role {
+        self.role
     }
 
     /// Read by `start_change_password` to recover the OPAQUE credential
@@ -234,6 +279,7 @@ impl FakeUser {
                     .parse()
                     .expect("random_language must produce a well-formed BCP 47 tag"),
                 created_at: crate::testing::random_past_time(),
+                role: Role::User,
             },
         }
     }
@@ -272,6 +318,11 @@ impl FakeUser {
 
     pub fn with_created_at(mut self, created_at: SystemTime) -> Self {
         self.user.created_at = created_at;
+        self
+    }
+
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.user.role = role;
         self
     }
 
@@ -364,6 +415,7 @@ mod tests {
                 total_size: 42,
                 language: "fr".parse().unwrap(),
                 created_at,
+                role: Role::User,
             }
         );
     }

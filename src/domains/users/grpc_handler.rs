@@ -4,8 +4,8 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    FinishChangePassword, FinishLogin, LoggedInUser, NewUser, StartChangePassword, StartLogin,
-    StartRegistration, User, UsersError, UsersService,
+    FinishChangePassword, FinishLogin, LoggedInUser, NewUser, Role, StartChangePassword,
+    StartLogin, StartRegistration, User, UsersError, UsersService,
 };
 use crate::domains::errors::ErrorsService;
 use crate::domains::sessions::{SessionsError, SessionsService};
@@ -79,6 +79,7 @@ fn anonymous_user() -> User {
         total_size: 0,
         language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
         created_at: std::time::UNIX_EPOCH,
+        role: Role::User,
     }
 }
 

@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use crate::tools::uuid::UuidProvider;
 
+#[cfg(test)]
+use super::Role;
 use super::{Result, User, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
@@ -51,6 +53,12 @@ pub trait UsersStorage: Send + Sync {
     /// Fetches a user by id, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>>;
 
+    /// Counts every registered user. Used by
+    /// `UsersService::finish_registration` to decide whether the account
+    /// being created is the very first one, and so should be promoted to
+    /// [`super::Role::Admin`].
+    async fn count(&self) -> Result<u64>;
+
     /// Atomically adds `delta_bytes` to `user_id`'s `total_size`.
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 
@@ -87,7 +95,7 @@ impl SqliteUsersStorage {
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.username)
@@ -96,6 +104,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(user.total_size as i64)
         .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
+        .bind(user.role.to_string())
         .execute(&self.pool)
         .await
         .map_err(|err| {
@@ -111,7 +120,7 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -125,6 +134,7 @@ impl UsersStorage for SqliteUsersStorage {
         let id: String = row.try_get("id").map_err(storage_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
         let language: String = row.try_get("language").map_err(storage_err)?;
+        let role: String = row.try_get("role").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
@@ -133,12 +143,13 @@ impl UsersStorage for SqliteUsersStorage {
             total_size: total_size as u64,
             language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+            role: role.parse().map_err(storage_err)?,
         }))
     }
 
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at FROM users WHERE id = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role FROM users WHERE id = ?",
         )
         .bind(user_id.to_string())
         .fetch_optional(&self.pool)
@@ -152,6 +163,7 @@ impl UsersStorage for SqliteUsersStorage {
         let id: String = row.try_get("id").map_err(storage_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
         let language: String = row.try_get("language").map_err(storage_err)?;
+        let role: String = row.try_get("role").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
@@ -160,7 +172,18 @@ impl UsersStorage for SqliteUsersStorage {
             total_size: total_size as u64,
             language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+            role: role.parse().map_err(storage_err)?,
         }))
+    }
+
+    async fn count(&self) -> Result<u64> {
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage_err)?;
+
+        let count: i64 = row.try_get("count").map_err(storage_err)?;
+        Ok(count as u64)
     }
 
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
@@ -219,6 +242,7 @@ mod tests {
             total_size: 0,
             language: "en".parse().unwrap(),
             created_at: from_unix_secs(1_700_000_000),
+            role: Role::User,
         }
     }
 
@@ -314,5 +338,29 @@ mod tests {
 
         let fetched = storage.fetch_by_username("alice").await.unwrap().unwrap();
         assert_eq!(fetched.total_size, 15);
+    }
+
+    #[tokio::test]
+    async fn count_reflects_the_number_of_inserted_users() {
+        let storage = storage().await;
+
+        assert_eq!(storage.count().await.unwrap(), 0);
+
+        storage.insert(&user("alice")).await.unwrap();
+        storage.insert(&user("bob")).await.unwrap();
+
+        assert_eq!(storage.count().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn inserts_and_fetches_a_user_with_an_admin_role() {
+        let storage = storage().await;
+        let mut user = user("alice");
+        user.role = Role::Admin;
+
+        storage.insert(&user).await.unwrap();
+
+        let fetched = storage.fetch_by_username("alice").await.unwrap().unwrap();
+        assert_eq!(fetched.role, Role::Admin);
     }
 }

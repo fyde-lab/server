@@ -6,7 +6,7 @@ mod storage_sqlite;
 pub use grpc_handler::server;
 pub use models::{
     AddToTotalSize, FetchByUsername, FinishChangePassword, FinishLogin, LoggedInUser, NewUser,
-    StartChangePassword, StartLogin, StartRegistration, User,
+    Role, StartChangePassword, StartLogin, StartRegistration, User,
 };
 pub use service::DefaultUsersService;
 pub use storage_sqlite::SqliteUsersStorage;

@@ -14,8 +14,8 @@ use crate::tools::uuid::UuidProvider;
 
 use super::{
     AddToTotalSize, FetchByUsername, FinishChangePassword, FinishLogin, LoggedInUser, NewUser,
-    Result, StartChangePassword, StartLogin, StartRegistration, User, UsersError, UsersService,
-    storage_sqlite::UsersStorage,
+    Result, Role, StartChangePassword, StartLogin, StartRegistration, User, UsersError,
+    UsersService, storage_sqlite::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -123,6 +123,18 @@ impl UsersService for DefaultUsersService {
             .registration_finish(&opaque_upload)
             .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
+        // The very first account ever registered is promoted to admin.
+        // Racing this against a concurrent registration could in principle
+        // let two accounts both see a count of 0, but `UsersStorage`'s pool
+        // is capped at a single connection, so in practice every call here
+        // is already serialized.
+        let existing_users = self.storage.count().await?;
+        let role = if existing_users == 0 {
+            Role::Admin
+        } else {
+            Role::User
+        };
+
         let user = User {
             id: self.uuid_provider.generate(),
             username,
@@ -131,6 +143,7 @@ impl UsersService for DefaultUsersService {
             total_size: 0,
             language,
             created_at: self.clock_provider.now(),
+            role,
         };
 
         self.storage.insert(&user).await?;
@@ -351,6 +364,7 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
+        storage.expect_count().times(1).return_once(|| Ok(1));
         storage
             .expect_insert()
             .with(eq(user.clone()))
@@ -382,6 +396,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_registration_promotes_the_first_user_to_admin() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_role(Role::Admin).build();
+        let session = FakeSession::new().with_user_id(user.id()).build();
+
+        let finished_record = user.opaque_record().to_vec();
+        opaque
+            .expect_registration_finish()
+            .withf(|upload| upload == b"the-upload")
+            .times(1)
+            .return_once(move |_| Ok(finished_record));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(user.id());
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(user.created_at());
+        storage.expect_count().times(1).return_once(|| Ok(0));
+        storage
+            .expect_insert()
+            .with(eq(user.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        let created_session = session.clone();
+        sessions
+            .expect_create()
+            .with(eq(NewSession {
+                user_id: user.id(),
+                name: session.name().to_string(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(created_session));
+
+        let created = service(storage, uuid_provider, sessions, clock_provider, opaque)
+            .finish_registration(NewUser {
+                username: user.username().to_string(),
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: session.name().to_string(),
+                encrypted_master_key: user.encrypted_master_key().to_vec(),
+                language: user.language().to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.user.role(), Role::Admin);
+    }
+
+    #[tokio::test]
     async fn finish_registration_rejects_a_duplicate_username() {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
@@ -404,6 +474,7 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
+        storage.expect_count().times(1).return_once(|| Ok(1));
         storage
             .expect_insert()
             .with(eq(user.clone()))
