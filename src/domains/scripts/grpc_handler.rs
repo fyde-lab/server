@@ -50,13 +50,11 @@ impl ScriptsServiceTrait for GrpcService {
             .create(NewScript {
                 user_id,
                 name: request.name,
-                // Not yet carried by CreateScriptRequest — see Script::description/
-                // settings/logo's doc comments for why these fields are internal
-                // to the server for now.
-                description: String::new(),
+                description: request.description,
+                short_description: request.short_description,
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
-                logo: Vec::new(),
+                logo: request.logo,
                 script: request.script,
                 settings: ScriptSettings::default(),
             })
@@ -149,15 +147,11 @@ impl ScriptsServiceTrait for GrpcService {
                 id,
                 user_id,
                 name: request.name,
-                // Not yet carried by UpdateScriptRequest — see Script::description/
-                // settings/logo's doc comments for why these fields are internal
-                // to the server for now. Going through this RPC always resets
-                // them to empty, same as it already does for any field this
-                // request doesn't carry.
-                description: String::new(),
+                description: request.description,
+                short_description: request.short_description,
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
-                logo: Vec::new(),
+                logo: request.logo,
                 script: request.script,
                 settings: ScriptSettings::default(),
             })
@@ -230,6 +224,9 @@ impl From<Script> for proto::Script {
             version: script.version(),
             script: script.script().to_string(),
             last_updated,
+            description: script.description().to_string(),
+            short_description: script.short_description().to_string(),
+            logo: script.logo().to_vec(),
         }
     }
 }
@@ -281,6 +278,9 @@ mod tests {
             is_public: true,
             icon: vec![1, 2, 3],
             script: "echo hello".to_string(),
+            description: "Does something useful".to_string(),
+            short_description: "Does something".to_string(),
+            logo: vec![4, 5, 6],
         });
         request.extensions_mut().insert(session.clone());
 
@@ -292,6 +292,9 @@ mod tests {
         assert_eq!(script.icon, vec![1, 2, 3]);
         assert_eq!(script.version, 1);
         assert!(Uuid::parse_str(&script.id).is_ok());
+        assert_eq!(script.description, "Does something useful");
+        assert_eq!(script.short_description, "Does something");
+        assert_eq!(script.logo, vec![4, 5, 6]);
     }
 
     #[tokio::test]
@@ -305,6 +308,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -368,6 +374,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -403,6 +412,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -444,6 +456,9 @@ mod tests {
             is_public: true,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         public_request.extensions_mut().insert(session.clone());
         let public_script = grpc
@@ -459,6 +474,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
@@ -505,6 +523,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -521,6 +542,9 @@ mod tests {
             is_public: true,
             icon: vec![9, 9, 9],
             script: "echo updated".to_string(),
+            description: "New description".to_string(),
+            short_description: "New short description".to_string(),
+            logo: vec![7, 7, 7],
         });
         update_request.extensions_mut().insert(session);
 
@@ -537,6 +561,9 @@ mod tests {
         assert!(updated.is_public);
         assert_eq!(updated.icon, vec![9, 9, 9]);
         assert_eq!(updated.script, "echo updated");
+        assert_eq!(updated.description, "New description");
+        assert_eq!(updated.short_description, "New short description");
+        assert_eq!(updated.logo, vec![7, 7, 7]);
         assert_eq!(updated.version, 2);
     }
 
@@ -549,6 +576,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo updated".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         request.extensions_mut().insert(FakeSession::new().build());
 
@@ -570,6 +600,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         create_request.extensions_mut().insert(owner);
         let created = grpc
@@ -586,6 +619,9 @@ mod tests {
             is_public: false,
             icon: vec![],
             script: "echo updated".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            logo: Vec::new(),
         });
         update_request.extensions_mut().insert(other_user);
 

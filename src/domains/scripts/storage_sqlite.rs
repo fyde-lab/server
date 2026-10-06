@@ -93,12 +93,13 @@ impl SqliteScriptsStorage {
 impl ScriptsStorage for SqliteScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, logo, version, script, settings, checksum, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(script.id.to_string())
         .bind(script.user_id.to_string())
         .bind(&script.name)
         .bind(&script.description)
+        .bind(&script.short_description)
         .bind(script.is_public)
         .bind(&script.icon)
         .bind(&script.logo)
@@ -116,7 +117,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let row = sqlx::query(
-            "SELECT id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated FROM scripts WHERE id = ?",
+            "SELECT id, user_id, name, description, short_description, is_public, icon, logo, version, script, settings, checksum, last_updated FROM scripts WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -157,7 +158,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.is_public, scripts.icon, scripts.logo, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated \
+            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.logo, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = ? \
@@ -175,10 +176,11 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn update(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "UPDATE scripts SET name = ?, description = ?, is_public = ?, icon = ?, logo = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ? WHERE id = ?",
+            "UPDATE scripts SET name = ?, description = ?, short_description = ?, is_public = ?, icon = ?, logo = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ? WHERE id = ?",
         )
         .bind(&script.name)
         .bind(&script.description)
+        .bind(&script.short_description)
         .bind(script.is_public)
         .bind(&script.icon)
         .bind(&script.logo)
@@ -197,7 +199,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_public(&self) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, name, description, is_public, icon, logo, version, script, settings, checksum, last_updated \
+            "SELECT id, user_id, name, description, short_description, is_public, icon, logo, version, script, settings, checksum, last_updated \
              FROM scripts \
              WHERE is_public = TRUE \
              ORDER BY last_updated DESC",
@@ -223,6 +225,7 @@ impl SqliteScriptsStorage {
             user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
             name: row.try_get("name").map_err(storage_err)?,
             description: row.try_get("description").map_err(storage_err)?,
+            short_description: row.try_get("short_description").map_err(storage_err)?,
             is_public: row.try_get("is_public").map_err(storage_err)?,
             icon: row.try_get("icon").map_err(storage_err)?,
             logo: row.try_get("logo").map_err(storage_err)?,
@@ -270,6 +273,7 @@ mod tests {
             user_id,
             name: "My Script".to_string(),
             description: "A script that does things".to_string(),
+            short_description: "Does things".to_string(),
             is_public: false,
             icon: None,
             logo: Vec::new(),
@@ -443,6 +447,7 @@ mod tests {
         let mut updated = script.clone();
         updated.name = "New Name".to_string();
         updated.description = "New description".to_string();
+        updated.short_description = "New short description".to_string();
         updated.is_public = true;
         updated.icon = Some(vec![9, 9, 9]);
         updated.logo = vec![7, 7, 7];

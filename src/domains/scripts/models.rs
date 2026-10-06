@@ -44,6 +44,7 @@ pub struct Script {
     pub(super) user_id: Uuid,
     pub(super) name: String,
     pub(super) description: String,
+    pub(super) short_description: String,
     pub(super) is_public: bool,
     pub(super) icon: Option<Vec<u8>>,
     pub(super) logo: Vec<u8>,
@@ -70,12 +71,14 @@ impl Script {
         &self.name
     }
 
-    /// Only read by test fixtures today — not yet exposed over gRPC (see
-    /// the `scripts` domain's `CLAUDE.md` section), so production code
-    /// never needs it back.
-    #[cfg(test)]
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// A one-line summary, shorter than [`Self::description`], for display
+    /// where space is limited (e.g. a marketplace list row).
+    pub fn short_description(&self) -> &str {
+        &self.short_description
     }
 
     pub fn is_public(&self) -> bool {
@@ -87,10 +90,7 @@ impl Script {
     }
 
     /// The script's marketplace banner/logo image — distinct from
-    /// [`Self::icon`] (its small UI icon). Only read by test fixtures
-    /// today — not yet exposed over gRPC, so production code never needs
-    /// it back.
-    #[cfg(test)]
+    /// [`Self::icon`] (its small UI icon).
     pub fn logo(&self) -> &[u8] {
         &self.logo
     }
@@ -131,6 +131,7 @@ pub struct NewScript {
     pub user_id: Uuid,
     pub name: String,
     pub description: String,
+    pub short_description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
     pub logo: Vec<u8>,
@@ -145,6 +146,7 @@ pub struct UpdateScript {
     pub user_id: Uuid,
     pub name: String,
     pub description: String,
+    pub short_description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
     pub logo: Vec<u8>,
@@ -168,6 +170,7 @@ impl FakeScript {
                 user_id: Uuid::now_v7(),
                 name: crate::testing::random_hex(8),
                 description: crate::testing::random_hex(16),
+                short_description: crate::testing::random_hex(16),
                 is_public: crate::testing::random_bool(),
                 icon: Some(crate::testing::random_bytes(16)),
                 logo: crate::testing::random_bytes(16),
@@ -204,6 +207,11 @@ impl FakeScript {
 
     pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
         self.script.description = description.into();
+        self
+    }
+
+    pub(crate) fn with_short_description(mut self, short_description: impl Into<String>) -> Self {
+        self.script.short_description = short_description.into();
         self
     }
 
@@ -285,6 +293,7 @@ mod tests {
             .with_user_id(user_id)
             .with_name("My Script")
             .with_description("Does something useful")
+            .with_short_description("Does something")
             .with_is_public(true)
             .with_icon(Some(vec![1, 2, 3]))
             .with_logo(vec![4, 5, 6])
@@ -302,6 +311,7 @@ mod tests {
                 user_id,
                 name: "My Script".to_string(),
                 description: "Does something useful".to_string(),
+                short_description: "Does something".to_string(),
                 is_public: true,
                 icon: Some(vec![1, 2, 3]),
                 logo: vec![4, 5, 6],
