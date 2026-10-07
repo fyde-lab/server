@@ -54,7 +54,6 @@ impl ScriptsService for DefaultScriptsService {
             short_description,
             is_public,
             icon,
-            logo,
             script,
             settings,
         } = new_script;
@@ -68,7 +67,6 @@ impl ScriptsService for DefaultScriptsService {
             short_description,
             is_public,
             icon,
-            logo,
             version: 1,
             script,
             settings,
@@ -123,7 +121,6 @@ impl ScriptsService for DefaultScriptsService {
             short_description: update.short_description,
             is_public: update.is_public,
             icon: update.icon,
-            logo: update.logo,
             version: existing.version + 1,
             script: update.script,
             settings: update.settings,
@@ -188,7 +185,6 @@ mod tests {
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
             icon: script.icon().map(|icon| icon.to_vec()),
-            logo: script.logo().to_vec(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
         })
@@ -427,7 +423,6 @@ mod tests {
             short_description: "New short description".to_string(),
             is_public: true,
             icon: Some(vec![9, 9, 9]),
-            logo: vec![7, 7, 7],
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
         })
@@ -470,7 +465,6 @@ mod tests {
             short_description: "New short description".to_string(),
             is_public: false,
             icon: None,
-            logo: Vec::new(),
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
         })
@@ -514,7 +508,6 @@ mod tests {
             short_description: "New short description".to_string(),
             is_public: false,
             icon: None,
-            logo: Vec::new(),
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
         })

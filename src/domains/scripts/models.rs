@@ -35,6 +35,11 @@ pub struct ScriptParameter {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScriptSettings {
     pub parameters: Vec<ScriptParameter>,
+    /// The only hosts (or subdomains of them) this script's HTTP/browser
+    /// calls may reach. Empty means unrestricted. `#[serde(default)]` so
+    /// rows persisted before this field existed still deserialize.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
 }
 
 /// A user-authored script.
@@ -47,7 +52,6 @@ pub struct Script {
     pub(super) short_description: String,
     pub(super) is_public: bool,
     pub(super) icon: Option<Vec<u8>>,
-    pub(super) logo: Vec<u8>,
     pub(super) version: u64,
     pub(super) script: String,
     pub(super) settings: ScriptSettings,
@@ -89,10 +93,10 @@ impl Script {
         self.icon.as_deref()
     }
 
-    /// The script's marketplace banner/logo image — distinct from
-    /// [`Self::icon`] (its small UI icon).
-    pub fn logo(&self) -> &[u8] {
-        &self.logo
+    /// The only hosts (or subdomains of them) this script's HTTP/browser
+    /// calls may reach. Empty means unrestricted.
+    pub fn allowed_domains(&self) -> &[String] {
+        &self.settings.allowed_domains
     }
 
     pub fn version(&self) -> u64 {
@@ -134,7 +138,6 @@ pub struct NewScript {
     pub short_description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
-    pub logo: Vec<u8>,
     pub script: String,
     pub settings: ScriptSettings,
 }
@@ -149,7 +152,6 @@ pub struct UpdateScript {
     pub short_description: String,
     pub is_public: bool,
     pub icon: Option<Vec<u8>>,
-    pub logo: Vec<u8>,
     pub script: String,
     pub settings: ScriptSettings,
 }
@@ -173,7 +175,6 @@ impl FakeScript {
                 short_description: crate::testing::random_hex(16),
                 is_public: crate::testing::random_bool(),
                 icon: Some(crate::testing::random_bytes(16)),
-                logo: crate::testing::random_bytes(16),
                 version: 1,
                 script: crate::testing::random_hex(64),
                 settings: ScriptSettings {
@@ -183,6 +184,7 @@ impl FakeScript {
                         validation_rule: crate::testing::random_hex(8),
                         parameter_type: ScriptParameterType::String,
                     }],
+                    allowed_domains: vec![format!("{}.example.com", crate::testing::random_hex(6))],
                 },
                 checksum: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
@@ -222,11 +224,6 @@ impl FakeScript {
 
     pub(crate) fn with_icon(mut self, icon: Option<Vec<u8>>) -> Self {
         self.script.icon = icon;
-        self
-    }
-
-    pub(crate) fn with_logo(mut self, logo: Vec<u8>) -> Self {
-        self.script.logo = logo;
         self
     }
 
@@ -286,6 +283,7 @@ mod tests {
                 validation_rule: "^[a-zA-Z0-9]+$".to_string(),
                 parameter_type: ScriptParameterType::String,
             }],
+            allowed_domains: vec!["example.com".to_string()],
         };
 
         let script = FakeScript::new()
@@ -296,7 +294,6 @@ mod tests {
             .with_short_description("Does something")
             .with_is_public(true)
             .with_icon(Some(vec![1, 2, 3]))
-            .with_logo(vec![4, 5, 6])
             .with_version(3)
             .with_script("echo hello")
             .with_settings(settings.clone())
@@ -314,7 +311,6 @@ mod tests {
                 short_description: "Does something".to_string(),
                 is_public: true,
                 icon: Some(vec![1, 2, 3]),
-                logo: vec![4, 5, 6],
                 version: 3,
                 script: "echo hello".to_string(),
                 settings,

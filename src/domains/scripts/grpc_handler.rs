@@ -54,9 +54,11 @@ impl ScriptsServiceTrait for GrpcService {
                 short_description: request.short_description,
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
-                logo: request.logo,
                 script: request.script,
-                settings: ScriptSettings::default(),
+                settings: ScriptSettings {
+                    allowed_domains: request.allowed_domains,
+                    ..Default::default()
+                },
             })
             .await
             .map_err(|err| {
@@ -151,9 +153,11 @@ impl ScriptsServiceTrait for GrpcService {
                 short_description: request.short_description,
                 is_public: request.is_public,
                 icon: (!request.icon.is_empty()).then_some(request.icon),
-                logo: request.logo,
                 script: request.script,
-                settings: ScriptSettings::default(),
+                settings: ScriptSettings {
+                    allowed_domains: request.allowed_domains,
+                    ..Default::default()
+                },
             })
             .await
             .map_err(|err| match err {
@@ -226,7 +230,7 @@ impl From<Script> for proto::Script {
             last_updated,
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
-            logo: script.logo().to_vec(),
+            allowed_domains: script.allowed_domains().to_vec(),
         }
     }
 }
@@ -280,7 +284,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: "Does something useful".to_string(),
             short_description: "Does something".to_string(),
-            logo: vec![4, 5, 6],
+            allowed_domains: vec!["example.com".to_string()],
         });
         request.extensions_mut().insert(session.clone());
 
@@ -294,7 +298,7 @@ mod tests {
         assert!(Uuid::parse_str(&script.id).is_ok());
         assert_eq!(script.description, "Does something useful");
         assert_eq!(script.short_description, "Does something");
-        assert_eq!(script.logo, vec![4, 5, 6]);
+        assert_eq!(script.allowed_domains, vec!["example.com".to_string()]);
     }
 
     #[tokio::test]
@@ -310,7 +314,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -376,7 +380,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -414,7 +418,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -458,7 +462,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         public_request.extensions_mut().insert(session.clone());
         let public_script = grpc
@@ -476,7 +480,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
@@ -525,7 +529,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -544,7 +548,7 @@ mod tests {
             script: "echo updated".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
-            logo: vec![7, 7, 7],
+            allowed_domains: vec!["updated.example.com".to_string()],
         });
         update_request.extensions_mut().insert(session);
 
@@ -563,7 +567,10 @@ mod tests {
         assert_eq!(updated.script, "echo updated");
         assert_eq!(updated.description, "New description");
         assert_eq!(updated.short_description, "New short description");
-        assert_eq!(updated.logo, vec![7, 7, 7]);
+        assert_eq!(
+            updated.allowed_domains,
+            vec!["updated.example.com".to_string()]
+        );
         assert_eq!(updated.version, 2);
     }
 
@@ -578,7 +585,7 @@ mod tests {
             script: "echo updated".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         request.extensions_mut().insert(FakeSession::new().build());
 
@@ -602,7 +609,7 @@ mod tests {
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         create_request.extensions_mut().insert(owner);
         let created = grpc
@@ -621,7 +628,7 @@ mod tests {
             script: "echo updated".to_string(),
             description: String::new(),
             short_description: String::new(),
-            logo: Vec::new(),
+            allowed_domains: Vec::new(),
         });
         update_request.extensions_mut().insert(other_user);
 
