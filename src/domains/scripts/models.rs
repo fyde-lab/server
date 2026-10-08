@@ -57,6 +57,11 @@ pub struct Script {
     pub(super) settings: ScriptSettings,
     pub(super) checksum: String,
     pub(super) last_updated: SystemTime,
+    /// The kind of script this is. Only `"parser"` is accepted today — see
+    /// `ScriptsService::create`/`update`'s validation — but it's a `String`
+    /// rather than a single-variant enum since more kinds are expected
+    /// later.
+    pub(super) r#type: String,
 }
 
 impl Script {
@@ -127,6 +132,10 @@ impl Script {
     pub fn last_updated(&self) -> SystemTime {
         self.last_updated
     }
+
+    pub fn r#type(&self) -> &str {
+        &self.r#type
+    }
 }
 
 /// A new script to be created by the scripts service.
@@ -140,6 +149,7 @@ pub struct NewScript {
     pub icon: Option<Vec<u8>>,
     pub script: String,
     pub settings: ScriptSettings,
+    pub r#type: String,
 }
 
 /// A request to update an existing script, made by `user_id`.
@@ -154,6 +164,7 @@ pub struct UpdateScript {
     pub icon: Option<Vec<u8>>,
     pub script: String,
     pub settings: ScriptSettings,
+    pub r#type: String,
 }
 
 /// Builds a [`Script`] filled with random-but-plausible data, overridable
@@ -188,6 +199,7 @@ impl FakeScript {
                 },
                 checksum: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
+                r#type: "parser".to_string(),
             },
         }
     }
@@ -252,6 +264,11 @@ impl FakeScript {
         self
     }
 
+    pub(crate) fn with_type(mut self, r#type: impl Into<String>) -> Self {
+        self.script.r#type = r#type.into();
+        self
+    }
+
     pub(crate) fn build(self) -> Script {
         self.script
     }
@@ -299,6 +316,7 @@ mod tests {
             .with_settings(settings.clone())
             .with_checksum("abc123")
             .with_last_updated(last_updated)
+            .with_type("parser")
             .build();
 
         assert_eq!(
@@ -316,6 +334,7 @@ mod tests {
                 settings,
                 checksum: "abc123".to_string(),
                 last_updated,
+                r#type: "parser".to_string(),
             }
         );
     }

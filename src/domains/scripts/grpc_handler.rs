@@ -59,11 +59,15 @@ impl ScriptsServiceTrait for GrpcService {
                     allowed_domains: request.allowed_domains,
                     ..Default::default()
                 },
+                r#type: request.r#type,
             })
             .await
-            .map_err(|err| {
-                tracing::error!("failed to create script: {err}");
-                Status::internal("failed to create script")
+            .map_err(|err| match err {
+                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
+                err => {
+                    tracing::error!("failed to create script: {err}");
+                    Status::internal("failed to create script")
+                }
             })?;
 
         Ok(Response::new(CreateScriptResponse {
@@ -158,6 +162,7 @@ impl ScriptsServiceTrait for GrpcService {
                     allowed_domains: request.allowed_domains,
                     ..Default::default()
                 },
+                r#type: request.r#type,
             })
             .await
             .map_err(|err| match err {
@@ -165,6 +170,7 @@ impl ScriptsServiceTrait for GrpcService {
                 ScriptsError::Forbidden => {
                     Status::permission_denied("user is not the owner of this script")
                 }
+                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
                 ScriptsError::Storage(err) => {
                     tracing::error!("failed to update script {id}: {err}");
                     Status::internal("failed to update script")
@@ -231,6 +237,7 @@ impl From<Script> for proto::Script {
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
             allowed_domains: script.allowed_domains().to_vec(),
+            r#type: script.r#type().to_string(),
         }
     }
 }

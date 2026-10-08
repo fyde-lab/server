@@ -23,6 +23,8 @@ pub enum ScriptsError {
     NotFound,
     #[error("user is not the owner of this script")]
     Forbidden,
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 pub type Result<T> = std::result::Result<T, ScriptsError>;
