@@ -93,7 +93,7 @@ impl SqliteScriptsStorage {
 impl ScriptsStorage for SqliteScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(script.id.to_string())
         .bind(script.user_id.to_string())
@@ -107,6 +107,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .bind(to_settings_json(&script.settings)?)
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
+        .bind(&script.r#type)
         .execute(&self.pool)
         .await
         .map_err(storage_err)?;
@@ -116,7 +117,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let row = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated FROM scripts WHERE id = ?",
+            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type FROM scripts WHERE id = ?",
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -157,7 +158,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated \
+            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated, scripts.type \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = ? \
@@ -175,7 +176,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn update(&self, script: &Script) -> Result<()> {
         sqlx::query(
-            "UPDATE scripts SET name = ?, description = ?, short_description = ?, is_public = ?, icon = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ? WHERE id = ?",
+            "UPDATE scripts SET name = ?, description = ?, short_description = ?, is_public = ?, icon = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ?, type = ? WHERE id = ?",
         )
         .bind(&script.name)
         .bind(&script.description)
@@ -187,6 +188,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .bind(to_settings_json(&script.settings)?)
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
+        .bind(&script.r#type)
         .bind(script.id.to_string())
         .execute(&self.pool)
         .await
@@ -197,7 +199,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn list_public(&self) -> Result<Vec<Script>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated \
+            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type \
              FROM scripts \
              WHERE is_public = TRUE \
              ORDER BY last_updated DESC",
@@ -231,6 +233,7 @@ impl SqliteScriptsStorage {
             settings: from_settings_json(&settings)?,
             checksum: row.try_get("checksum").map_err(storage_err)?,
             last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
+            r#type: row.try_get("type").map_err(storage_err)?,
         })
     }
 }
@@ -278,6 +281,7 @@ mod tests {
             settings: ScriptSettings::default(),
             checksum: "checksum-1".to_string(),
             last_updated: from_unix_secs(1_700_000_000),
+            r#type: "parser".to_string(),
         }
     }
 

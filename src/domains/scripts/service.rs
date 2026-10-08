@@ -21,6 +21,28 @@ fn compute_checksum(script: &str) -> String {
         .collect()
 }
 
+/// The only [`Script::type`] value accepted today.
+const SCRIPT_TYPE_PARSER: &str = "parser";
+
+/// Validates a script's `type` field: must be non-empty and, for now, equal
+/// to `"parser"` — see [`Script::type`]'s doc comment for why it's a
+/// `String` rather than a single-variant enum.
+fn validate_script_type(script_type: &str) -> Result<()> {
+    if script_type.is_empty() {
+        return Err(ScriptsError::InvalidInput(
+            "type must not be empty".to_string(),
+        ));
+    }
+
+    if script_type != SCRIPT_TYPE_PARSER {
+        return Err(ScriptsError::InvalidInput(format!(
+            "type must be '{SCRIPT_TYPE_PARSER}', got '{script_type}'"
+        )));
+    }
+
+    Ok(())
+}
+
 /// The default [`ScriptsService`] implementation: generates a script's id
 /// and assigns its initial version, delegating persistence to an injected
 /// [`ScriptsStorage`].
@@ -56,7 +78,10 @@ impl ScriptsService for DefaultScriptsService {
             icon,
             script,
             settings,
+            r#type,
         } = new_script;
+
+        validate_script_type(&r#type)?;
 
         let checksum = compute_checksum(&script);
         let script = Script {
@@ -72,6 +97,7 @@ impl ScriptsService for DefaultScriptsService {
             settings,
             checksum,
             last_updated: self.clock_provider.now(),
+            r#type,
         };
 
         self.storage.insert(&script).await?;
@@ -112,6 +138,8 @@ impl ScriptsService for DefaultScriptsService {
             return Err(ScriptsError::Forbidden);
         }
 
+        validate_script_type(&update.r#type)?;
+
         let checksum = compute_checksum(&update.script);
         let script = Script {
             id: existing.id,
@@ -126,6 +154,7 @@ impl ScriptsService for DefaultScriptsService {
             settings: update.settings,
             checksum,
             last_updated: self.clock_provider.now(),
+            r#type: update.r#type,
         };
 
         self.storage.update(&script).await?;
@@ -187,6 +216,7 @@ mod tests {
             icon: script.icon().map(|icon| icon.to_vec()),
             script: script.script().to_string(),
             settings: script.settings().clone(),
+            r#type: script.r#type().to_string(),
         })
         .await
         .unwrap();
@@ -425,6 +455,7 @@ mod tests {
             icon: Some(vec![9, 9, 9]),
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
+            r#type: "parser".to_string(),
         })
         .await
         .unwrap();
@@ -467,6 +498,7 @@ mod tests {
             icon: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
+            r#type: "parser".to_string(),
         })
         .await
         .unwrap_err();
@@ -510,12 +542,118 @@ mod tests {
             icon: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
+            r#type: "parser".to_string(),
         })
         .await
         .unwrap_err();
 
         // Asserts
         assert!(matches!(err, ScriptsError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn creating_a_script_with_an_empty_type_fails_with_invalid_input() {
+        // Init
+        let storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+        let script = FakeScript::new().build();
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .create(NewScript {
+            user_id: script.user_id(),
+            name: script.name().to_string(),
+            description: script.description().to_string(),
+            short_description: script.short_description().to_string(),
+            is_public: script.is_public(),
+            icon: script.icon().map(|icon| icon.to_vec()),
+            script: script.script().to_string(),
+            settings: script.settings().clone(),
+            r#type: String::new(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn creating_a_script_with_an_unsupported_type_fails_with_invalid_input() {
+        // Init
+        let storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+        let script = FakeScript::new().build();
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .create(NewScript {
+            user_id: script.user_id(),
+            name: script.name().to_string(),
+            description: script.description().to_string(),
+            short_description: script.short_description().to_string(),
+            is_public: script.is_public(),
+            icon: script.icon().map(|icon| icon.to_vec()),
+            script: script.script().to_string(),
+            settings: script.settings().clone(),
+            r#type: "scraper".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn updating_a_script_with_an_unsupported_type_fails_with_invalid_input() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let clock_provider = MockClockProvider::new();
+        let existing = FakeScript::new().build();
+
+        // Mocks
+        let returned_existing = existing.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(existing.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_existing)));
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+        .update(UpdateScript {
+            id: existing.id(),
+            user_id: existing.user_id(),
+            name: "New Name".to_string(),
+            description: "New description".to_string(),
+            short_description: "New short description".to_string(),
+            is_public: true,
+            icon: None,
+            script: "echo updated".to_string(),
+            settings: ScriptSettings::default(),
+            r#type: String::new(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::InvalidInput(_)));
     }
 
     #[test]
