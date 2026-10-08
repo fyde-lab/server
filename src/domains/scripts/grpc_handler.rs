@@ -292,6 +292,7 @@ mod tests {
             description: "Does something useful".to_string(),
             short_description: "Does something".to_string(),
             allowed_domains: vec!["example.com".to_string()],
+            r#type: "parser".to_string(),
         });
         request.extensions_mut().insert(session.clone());
 
@@ -322,6 +323,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -388,6 +390,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -426,6 +429,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -470,6 +474,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         public_request.extensions_mut().insert(session.clone());
         let public_script = grpc
@@ -488,6 +493,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
@@ -537,6 +543,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -556,6 +563,7 @@ mod tests {
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
             allowed_domains: vec!["updated.example.com".to_string()],
+            r#type: "parser".to_string(),
         });
         update_request.extensions_mut().insert(session);
 
@@ -593,6 +601,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         request.extensions_mut().insert(FakeSession::new().build());
 
@@ -617,6 +626,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         create_request.extensions_mut().insert(owner);
         let created = grpc
@@ -636,6 +646,7 @@ mod tests {
             description: String::new(),
             short_description: String::new(),
             allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
         });
         update_request.extensions_mut().insert(other_user);
 
