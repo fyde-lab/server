@@ -25,25 +25,73 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
+      # fyde-sdk's dependency tree (wry/webkitgtk, for the scrapers domain's
+      # embedded browser; wreq/BoringSSL, for its HTTP client) doesn't fit
+      # in ubuntu-latest's default free disk alongside its preinstalled
+      # toolchains — free up the ones this job doesn't need.
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
       - uses: actions/checkout@v4
+        with:
+          path: server
+
+      # fyde-sdk is a dev-dependency (used by tests/), checked out as a
+      # sibling so `../sdk` resolves the same way it does locally (see
+      # ../CLAUDE.md).
+      - uses: actions/checkout@v4
+        with:
+          repository: fyde-lab/sdk
+          path: sdk
+
       - uses: bufbuild/buf-setup-action@v1
+
       - uses: cachix/install-nix-action@v30
         with:
           # cachix/install-nix-action doesn't set up NIX_PATH on its own, so
           # `<nixpkgs>` (used by shell.nix) fails to resolve without this.
           nix_path: nixpkgs=channel:nixos-unstable
+
       - name: cargo clippy
+        working-directory: server
         run: nix-shell --run "cargo clippy --all-targets -- -D warnings"
 
   test:
     runs-on: ubuntu-latest
     steps:
+      # See the clippy job's comment on this step.
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
       - uses: actions/checkout@v4
+        with:
+          path: server
+
+      - uses: actions/checkout@v4
+        with:
+          repository: fyde-lab/sdk
+          path: sdk
+
       - uses: bufbuild/buf-setup-action@v1
+
       - uses: cachix/install-nix-action@v30
         with:
           # cachix/install-nix-action doesn't set up NIX_PATH on its own, so
           # `<nixpkgs>` (used by shell.nix) fails to resolve without this.
           nix_path: nixpkgs=channel:nixos-unstable
+
       - name: cargo test
+        working-directory: server
         run: nix-shell --run "cargo test"
