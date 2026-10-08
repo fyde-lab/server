@@ -15,6 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: bufbuild/buf-setup-action@v1
       - uses: cachix/install-nix-action@v30
+        with:
+          # cachix/install-nix-action doesn't set up NIX_PATH on its own, so
+          # `<nixpkgs>` (used by shell.nix) fails to resolve without this.
+          nix_path: nixpkgs=channel:nixos-unstable
       - name: cargo fmt --check
         run: nix-shell --run "cargo fmt --check"
 
@@ -24,6 +28,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: bufbuild/buf-setup-action@v1
       - uses: cachix/install-nix-action@v30
+        with:
+          # cachix/install-nix-action doesn't set up NIX_PATH on its own, so
+          # `<nixpkgs>` (used by shell.nix) fails to resolve without this.
+          nix_path: nixpkgs=channel:nixos-unstable
       - name: cargo clippy
         run: nix-shell --run "cargo clippy --all-targets -- -D warnings"
 
@@ -33,5 +41,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: bufbuild/buf-setup-action@v1
       - uses: cachix/install-nix-action@v30
+        with:
+          # cachix/install-nix-action doesn't set up NIX_PATH on its own, so
+          # `<nixpkgs>` (used by shell.nix) fails to resolve without this.
+          nix_path: nixpkgs=channel:nixos-unstable
       - name: cargo test
         run: nix-shell --run "cargo test"
