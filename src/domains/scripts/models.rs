@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -16,15 +17,22 @@ pub enum ScriptParameterType {
 
 /// A single configurable parameter a script declares it needs from the
 /// user (e.g. a login username, an API key) before it can run.
-/// [`ScriptSettings::parameters`] is a list of these, one per required
-/// input — the client renders a form from them before enabling/running the
-/// script, validating each entered value against [`Self::validation_rule`].
+/// [`ScriptSettings::parameters`] is a map of these, keyed by the
+/// parameter's machine name (e.g. `"username"`, `"password"`) as the
+/// script itself refers to it — the client renders a form from them
+/// before enabling/running the script.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptParameter {
     pub label: String,
-    pub description: String,
-    pub validation_rule: String,
+    pub placeholder: String,
+    #[serde(rename = "type")]
     pub parameter_type: ScriptParameterType,
+    pub required: bool,
+    /// Whether the value is sensitive (e.g. a password) and should be
+    /// masked/stored accordingly by the client. Opaque to the server
+    /// beyond storage: it never sees the value either way.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// A script's declared configuration schema: the parameters it needs from
@@ -34,7 +42,8 @@ pub struct ScriptParameter {
 /// field.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScriptSettings {
-    pub parameters: Vec<ScriptParameter>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, ScriptParameter>,
     /// The only hosts (or subdomains of them) this script's HTTP/browser
     /// calls may reach. Empty means unrestricted. `#[serde(default)]` so
     /// rows persisted before this field existed still deserialize.
@@ -102,6 +111,12 @@ impl Script {
     /// calls may reach. Empty means unrestricted.
     pub fn allowed_domains(&self) -> &[String] {
         &self.settings.allowed_domains
+    }
+
+    /// The parameters this script needs from the user before it can run,
+    /// keyed by the parameter's machine name.
+    pub fn parameters(&self) -> &BTreeMap<String, ScriptParameter> {
+        &self.settings.parameters
     }
 
     pub fn version(&self) -> u64 {
@@ -189,12 +204,16 @@ impl FakeScript {
                 version: 1,
                 script: crate::testing::random_hex(64),
                 settings: ScriptSettings {
-                    parameters: vec![ScriptParameter {
-                        label: crate::testing::random_hex(6),
-                        description: crate::testing::random_hex(16),
-                        validation_rule: crate::testing::random_hex(8),
-                        parameter_type: ScriptParameterType::String,
-                    }],
+                    parameters: BTreeMap::from([(
+                        crate::testing::random_hex(6),
+                        ScriptParameter {
+                            label: crate::testing::random_hex(6),
+                            placeholder: crate::testing::random_hex(8),
+                            parameter_type: ScriptParameterType::String,
+                            required: crate::testing::random_bool(),
+                            secret: crate::testing::random_bool(),
+                        },
+                    )]),
                     allowed_domains: vec![format!("{}.example.com", crate::testing::random_hex(6))],
                 },
                 checksum: crate::testing::random_hex(64),
@@ -294,12 +313,16 @@ mod tests {
         let last_updated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let settings = ScriptSettings {
-            parameters: vec![ScriptParameter {
-                label: "API key".to_string(),
-                description: "Your provider API key".to_string(),
-                validation_rule: "^[a-zA-Z0-9]+$".to_string(),
-                parameter_type: ScriptParameterType::String,
-            }],
+            parameters: BTreeMap::from([(
+                "api_key".to_string(),
+                ScriptParameter {
+                    label: "API key".to_string(),
+                    placeholder: "sk-...".to_string(),
+                    parameter_type: ScriptParameterType::String,
+                    required: true,
+                    secret: true,
+                },
+            )]),
             allowed_domains: vec!["example.com".to_string()],
         };
 

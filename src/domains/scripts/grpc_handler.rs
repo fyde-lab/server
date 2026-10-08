@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{NewScript, Script, ScriptSettings, ScriptsError, ScriptsService, UpdateScript};
+use super::{
+    NewScript, Script, ScriptParameter, ScriptParameterType, ScriptSettings, ScriptsError,
+    ScriptsService, UpdateScript,
+};
 use crate::tools::auth;
 
 pub mod proto {
@@ -35,6 +39,59 @@ fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
         .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
 }
 
+fn parse_parameter_type(value: i32) -> Result<ScriptParameterType, Status> {
+    match proto::script_parameter::Type::try_from(value) {
+        Ok(proto::script_parameter::Type::String) => Ok(ScriptParameterType::String),
+        Ok(proto::script_parameter::Type::Number) => Ok(ScriptParameterType::Number),
+        Ok(proto::script_parameter::Type::Boolean) => Ok(ScriptParameterType::Boolean),
+        Ok(proto::script_parameter::Type::Unspecified) | Err(_) => {
+            Err(Status::invalid_argument("invalid parameter type"))
+        }
+    }
+}
+
+fn parse_parameters(
+    parameters: std::collections::HashMap<String, proto::ScriptParameter>,
+) -> Result<BTreeMap<String, ScriptParameter>, Status> {
+    parameters
+        .into_iter()
+        .map(|(key, value)| {
+            Ok((
+                key,
+                ScriptParameter {
+                    label: value.label,
+                    placeholder: value.placeholder,
+                    parameter_type: parse_parameter_type(value.r#type)?,
+                    required: value.required,
+                    secret: value.secret,
+                },
+            ))
+        })
+        .collect()
+}
+
+impl From<ScriptParameterType> for proto::script_parameter::Type {
+    fn from(parameter_type: ScriptParameterType) -> Self {
+        match parameter_type {
+            ScriptParameterType::String => proto::script_parameter::Type::String,
+            ScriptParameterType::Number => proto::script_parameter::Type::Number,
+            ScriptParameterType::Boolean => proto::script_parameter::Type::Boolean,
+        }
+    }
+}
+
+impl From<ScriptParameter> for proto::ScriptParameter {
+    fn from(parameter: ScriptParameter) -> Self {
+        Self {
+            label: parameter.label,
+            placeholder: parameter.placeholder,
+            r#type: proto::script_parameter::Type::from(parameter.parameter_type) as i32,
+            required: parameter.required,
+            secret: parameter.secret,
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl ScriptsServiceTrait for GrpcService {
     /// Creates a new script owned by the authenticated user, at version 1.
@@ -44,6 +101,7 @@ impl ScriptsServiceTrait for GrpcService {
     ) -> Result<Response<CreateScriptResponse>, Status> {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
+        let parameters = parse_parameters(request.parameters)?;
 
         let script = self
             .service
@@ -57,7 +115,7 @@ impl ScriptsServiceTrait for GrpcService {
                 script: request.script,
                 settings: ScriptSettings {
                     allowed_domains: request.allowed_domains,
-                    ..Default::default()
+                    parameters,
                 },
                 r#type: request.r#type,
             })
@@ -146,6 +204,7 @@ impl ScriptsServiceTrait for GrpcService {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
         let id = parse_uuid("id", &request.id)?;
+        let parameters = parse_parameters(request.parameters)?;
 
         let script = self
             .service
@@ -160,7 +219,7 @@ impl ScriptsServiceTrait for GrpcService {
                 script: request.script,
                 settings: ScriptSettings {
                     allowed_domains: request.allowed_domains,
-                    ..Default::default()
+                    parameters,
                 },
                 r#type: request.r#type,
             })
@@ -238,6 +297,11 @@ impl From<Script> for proto::Script {
             short_description: script.short_description().to_string(),
             allowed_domains: script.allowed_domains().to_vec(),
             r#type: script.r#type().to_string(),
+            parameters: script
+                .parameters()
+                .iter()
+                .map(|(key, parameter)| (key.clone(), parameter.clone().into()))
+                .collect(),
         }
     }
 }
@@ -293,6 +357,7 @@ mod tests {
             short_description: "Does something".to_string(),
             allowed_domains: vec!["example.com".to_string()],
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         request.extensions_mut().insert(session.clone());
 
@@ -310,6 +375,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn creates_a_script_with_parameters() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::from([(
+                "password".to_string(),
+                proto::ScriptParameter {
+                    label: "Mot de passe".to_string(),
+                    placeholder: "••••••••".to_string(),
+                    r#type: proto::script_parameter::Type::String as i32,
+                    required: true,
+                    secret: true,
+                },
+            )]),
+        });
+        request.extensions_mut().insert(session.clone());
+
+        let response = grpc.create_script(request).await.unwrap().into_inner();
+        let script = response.script.unwrap();
+
+        assert_eq!(script.parameters.len(), 1);
+        let parameter = &script.parameters["password"];
+        assert_eq!(parameter.label, "Mot de passe");
+        assert_eq!(parameter.placeholder, "••••••••");
+        assert_eq!(
+            parameter.r#type,
+            proto::script_parameter::Type::String as i32
+        );
+        assert!(parameter.required);
+        assert!(parameter.secret);
+    }
+
+    #[tokio::test]
+    async fn creating_a_script_with_an_invalid_parameter_type_is_rejected() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: false,
+            icon: vec![],
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::from([(
+                "password".to_string(),
+                proto::ScriptParameter {
+                    label: "Mot de passe".to_string(),
+                    placeholder: "••••••••".to_string(),
+                    r#type: proto::script_parameter::Type::Unspecified as i32,
+                    required: true,
+                    secret: true,
+                },
+            )]),
+        });
+        request.extensions_mut().insert(session);
+
+        let err = grpc.create_script(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn fetches_an_existing_script() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
@@ -324,6 +465,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -391,6 +533,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -430,6 +573,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -475,6 +619,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         public_request.extensions_mut().insert(session.clone());
         let public_script = grpc
@@ -494,6 +639,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
@@ -544,6 +690,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -564,6 +711,7 @@ mod tests {
             short_description: "New short description".to_string(),
             allowed_domains: vec!["updated.example.com".to_string()],
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         update_request.extensions_mut().insert(session);
 
@@ -602,6 +750,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         request.extensions_mut().insert(FakeSession::new().build());
 
@@ -627,6 +776,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         create_request.extensions_mut().insert(owner);
         let created = grpc
@@ -647,6 +797,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: std::collections::HashMap::new(),
         });
         update_request.extensions_mut().insert(other_user);
 

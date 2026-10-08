@@ -453,12 +453,16 @@ mod tests {
         updated.version = 2;
         updated.script = "echo updated".to_string();
         updated.settings = ScriptSettings {
-            parameters: vec![ScriptParameter {
-                label: "API key".to_string(),
-                description: "Your provider API key".to_string(),
-                validation_rule: "^[a-zA-Z0-9]+$".to_string(),
-                parameter_type: ScriptParameterType::String,
-            }],
+            parameters: std::collections::BTreeMap::from([(
+                "api_key".to_string(),
+                ScriptParameter {
+                    label: "API key".to_string(),
+                    placeholder: "sk-...".to_string(),
+                    parameter_type: ScriptParameterType::String,
+                    required: true,
+                    secret: true,
+                },
+            )]),
             allowed_domains: vec!["example.com".to_string()],
         };
         updated.checksum = "checksum-2".to_string();

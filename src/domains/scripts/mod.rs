@@ -6,7 +6,9 @@ mod storage_sqlite;
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
-pub use models::{NewScript, Script, ScriptSettings, UpdateScript};
+pub use models::{
+    NewScript, Script, ScriptParameter, ScriptParameterType, ScriptSettings, UpdateScript,
+};
 pub use service::DefaultScriptsService;
 pub use storage_sqlite::SqliteScriptsStorage;
 
