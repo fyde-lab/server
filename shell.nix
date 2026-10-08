@@ -28,6 +28,21 @@ pkgs.mkShell {
     clang
     # Sets up LIBCLANG_PATH/BINDGEN_EXTRA_CLANG_ARGS correctly for bindgen.
     rustPlatform.bindgenHook
+
+    # required (via pkg-config) to build wry/tao, the real embedded webview
+    # behind ../sdk's fyde.browser — see ../sdk/shell.nix's matching comment.
+    # webkitgtk_4_1/gtk3 are wry's WebKitGTK backend on Linux; dbus is tao's
+    # optional single-instance/app-id support, pulled in by its "dbus"
+    # feature.
+    pkg-config
+    webkitgtk_4_1
+    gtk3
+    dbus
+
+    # See ../sdk/shell.nix's matching comment: without this, webkitgtk's
+    # HTTPS support (GIO's TLS backend) is missing, and every HTTPS
+    # navigation inside the webview fails outright.
+    glib-networking
   ];
 
   # direnv (`use nix`) caches the env from the nix-shell invocation that computed it,
@@ -40,5 +55,10 @@ pkgs.mkShell {
     export SCCACHE_DIR="$HOME/.cache/sccache"
     export CC="${pkgs.sccache}/bin/sccache ${pkgs.clang}/bin/clang"
     export CXX="${pkgs.sccache}/bin/sccache ${pkgs.clang}/bin/clang++"
+
+    # See ../sdk/shell.nix's matching comment - GIO only looks for TLS/proxy
+    # backend modules on this path, which nixpkgs never adds to a plain
+    # shell's environment on its own.
+    export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
   '';
 }
