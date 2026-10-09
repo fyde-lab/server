@@ -238,6 +238,10 @@ impl From<Script> for proto::Script {
             short_description: script.short_description().to_string(),
             allowed_domains: script.allowed_domains().to_vec(),
             r#type: script.r#type().to_string(),
+            // Not yet exposed by the domain `Script` model — no caller can supply this
+            // today, so sending an empty map preserves current behavior rather than
+            // guessing at an API for a feature nothing here uses yet.
+            parameters: Default::default(),
         }
     }
 }
@@ -293,6 +297,7 @@ mod tests {
             short_description: "Does something".to_string(),
             allowed_domains: vec!["example.com".to_string()],
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         request.extensions_mut().insert(session.clone());
 
@@ -324,6 +329,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -391,6 +397,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -430,6 +437,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
         let script_id = grpc
@@ -475,6 +483,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         public_request.extensions_mut().insert(session.clone());
         let public_script = grpc
@@ -494,6 +503,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
@@ -544,6 +554,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
         let created = grpc
@@ -564,6 +575,7 @@ mod tests {
             short_description: "New short description".to_string(),
             allowed_domains: vec!["updated.example.com".to_string()],
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         update_request.extensions_mut().insert(session);
 
@@ -602,6 +614,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         request.extensions_mut().insert(FakeSession::new().build());
 
@@ -627,6 +640,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         create_request.extensions_mut().insert(owner);
         let created = grpc
@@ -647,6 +661,7 @@ mod tests {
             short_description: String::new(),
             allowed_domains: Vec::new(),
             r#type: "parser".to_string(),
+            parameters: Default::default(),
         });
         update_request.extensions_mut().insert(other_user);
 
