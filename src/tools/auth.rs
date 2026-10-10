@@ -9,6 +9,7 @@ use tonic::body::Body;
 use tower::{Layer, Service};
 
 use crate::domains::sessions::{Session, SessionsService};
+use crate::tools::logging;
 
 /// gRPC method paths exempt from authentication: the four OPAQUE
 /// registration/login steps are how a caller establishes a session in the
@@ -81,6 +82,7 @@ where
         Box::pin(async move {
             match authenticate(&sessions, request.uri().path(), request.headers()).await {
                 Ok(Some(session)) => {
+                    logging::record_user_id(session.user_id());
                     request.extensions_mut().insert(session);
                     inner.call(request).await
                 }

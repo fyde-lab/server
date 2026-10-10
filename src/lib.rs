@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
+use tower_http::trace::TraceLayer;
 
 use domains::accounts::{self, DefaultAccountsService, SqliteAccountsStorage};
 use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
@@ -19,11 +20,14 @@ use domains::status;
 use domains::users::{self, DefaultUsersService, SqliteUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
+use tools::logging;
 use tools::opaque::{DefaultOpaqueServer, OpaqueServer};
 use tools::sqlite;
 use tools::token::{DefaultTokenProvider, TokenProvider};
 use tools::transactor::{SqliteTransactor, Transactor};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
+
+pub use tools::logging::init as init_logging;
 
 /// Connects to `database_url`, wires up every domain service exactly like
 /// the real server does, and serves the gRPC API on `listener`. Shared by
@@ -101,6 +105,14 @@ async fn serve(
     ));
 
     tonic::transport::Server::builder()
+        // Outermost, so a call `AuthLayer` rejects is still logged.
+        .layer(
+            TraceLayer::new_for_grpc()
+                .make_span_with(logging::make_span)
+                .on_response(logging::on_response)
+                .on_eos(logging::on_eos)
+                .on_failure(logging::on_failure),
+        )
         .layer(AuthLayer::new(sessions_service.clone()))
         .add_service(users::server(
             users_service,
@@ -123,7 +135,10 @@ pub async fn run(
     addr: SocketAddr,
     database_url: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|err| format!("failed to bind {addr}: {err}"))?;
+    tracing::info!(%addr, "gRPC listening");
     serve(listener, database_url).await
 }
 

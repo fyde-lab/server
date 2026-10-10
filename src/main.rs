@@ -1,18 +1,18 @@
-use tracing_subscriber::EnvFilter;
-
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    if let Err(err) = fyde_server::init_logging() {
+        eprintln!("fyde-server: {err}");
+        std::process::exit(1);
+    }
 
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://fyde.db".to_string());
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
 
-    tracing::info!("gRPC listening on {grpc_addr}");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting fyde-server");
 
-    fyde_server::run(grpc_addr, &database_url)
-        .await
-        .expect("server failed");
+    if let Err(err) = fyde_server::run(grpc_addr, &database_url).await {
+        tracing::error!(error = %err, "server stopped");
+        std::process::exit(1);
+    }
 }

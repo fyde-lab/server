@@ -23,7 +23,7 @@ cargo clippy              # lint
 
 There is no separate integration test suite; unit tests live inline in each module under `#[cfg(test)] mod tests`, exercising the service layer against an in-memory SQLite database (`sqlite::memory:`).
 
-Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. The SQLite database path defaults to `sqlite://fyde.db` (created on demand) and can be overridden with `DATABASE_URL`.
+Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. The SQLite database path defaults to `sqlite://fyde.db` (created on demand) and can be overridden with `DATABASE_URL`. Log verbosity comes from `RUST_LOG` (`EnvFilter` directives, default `info`, e.g. `RUST_LOG=fyde_server=debug,info`) and the format from `LOG_FORMAT` (`text`, the default, or `json` for one object per line) — see the Logging section below.
 
 The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files, and `buf` (on `PATH`) is required for `build.rs` to fetch them from the BSR — `cargo build` needs network access to `buf.build` as a result.
 
@@ -83,6 +83,17 @@ The server has no documents domain of its own: it only relays opaque, client-enc
 ### Testing: `Fake*` builders for fixture data
 
 Every domain struct in a `models.rs` that isn't itself a request/input type passed into a `Service` trait method (i.e. every entity a domain returns rather than takes as a parameter — `ChangelogEntry`, `Session`, `User`, `LoggedInUser`; not `NewSession`/`NewUser`) has a matching `Fake*` builder in the same file, behind `#[cfg(test)]`: `FakeChangelogEntry`, `FakeSession`, `FakeUser`, `FakeLoggedInUser`. `FakeX::new()` fills every field with random-but-plausible data (via `src/testing.rs`'s primitives — `random_bytes`, `random_hex`, `random_username`, `random_device_name`, `random_past_timestamp`, all backed by `Uuid::new_v4()` rather than a dedicated `rand` dependency), `.with_<field>(value)` overrides one field at a time, and `.build()` consumes the builder into the real struct. Use these instead of hand-writing struct literals in new tests. Where one entity embeds another's id (`LoggedInUser.session.user_id` must equal `LoggedInUser.user.id`), the builder keeps them in sync by default (see `FakeLoggedInUser::new`/`with_user` in `users/models.rs`) — don't bypass that by constructing the embedded struct separately unless the test specifically wants an incoherent pair. `Fake*` types and their builder methods are `pub(crate)`, re-exported from `mod.rs` only when another domain's tests need them (e.g. `sessions::FakeSession` used by `users/models.rs`); don't export one pre-emptively before something outside its own file needs it, since an unused `pub(crate) use` fails the crate's clean-clippy bar.
+
+### Logging (`src/tools/logging.rs`)
+
+`main.rs` calls `fyde_server::init_logging` (`tools::logging::init`) once at startup, before anything else: a `tracing_subscriber::fmt` subscriber on stdout, filtered by `RUST_LOG` and formatted per `LOG_FORMAT` (ANSI colors only on a terminal, never with `NO_COLOR`). An invalid `RUST_LOG` or `LOG_FORMAT` fails startup instead of silently logging less. `spawn_test_server` never installs a subscriber — its caller owns the process's logging.
+
+Every RPC is logged by a `tower_http` `TraceLayer` wired in `lib.rs`'s `serve`, outermost (before `AuthLayer`, so rejected calls are logged too), with the callbacks in `tools::logging`:
+
+- `make_span` opens an `rpc{id, method, user_id, latency_ms}` span around the whole call, response body included, so every line logged while serving it — handlers' own error logs too — carries the same random `id`. `user_id` is recorded by `tools::auth` once the session resolves; `latency_ms` (time to response headers) by `on_response`. **Never add request headers to the span**: `authorization` carries the session token.
+- Exactly one `rpc finished` line per call, with `grpc.code`/`grpc.message`/`stream_ms`: from `on_response` for a Trailers-Only response (every error tonic returns from a unary call), otherwise from `on_eos` once the trailers are sent. Its level follows the code, mirroring go-grpc-middleware's defaults: caller mistakes (`InvalidArgument`, `NotFound`, `Unauthenticated`, ...) are `INFO`, refusals (`PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, ...) `WARN`, server faults (`Internal`, `Unknown`, `Unavailable`, `DataLoss`, `Unimplemented`) `ERROR`. A stream the client drops mid-way (e.g. a `ConsumeSince` live tail) gets no finishing line. `on_failure` only logs transport/body errors, since non-`Ok` codes are already covered.
+
+Handlers still log the detail of a server fault themselves, before mapping it to a generic `Status::internal`, since that detail never reaches the client. Use structured fields, not interpolation: `tracing::error!(error = %err, %script_id, "failed to fetch script")`, never `tracing::error!("failed to fetch script {id}: {err}")` — `LOG_FORMAT=json` turns each field into its own JSON key.
 
 ### Errors
 
