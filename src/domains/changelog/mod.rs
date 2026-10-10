@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use tokio_stream::Stream;
 use uuid::Uuid;
 
+use crate::tools::transactor::TransactorError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChangelogError {
     #[error("storage error: {0}")]
@@ -26,6 +28,12 @@ pub enum ChangelogError {
 }
 
 pub type Result<T> = std::result::Result<T, ChangelogError>;
+
+impl From<TransactorError> for ChangelogError {
+    fn from(err: TransactorError) -> Self {
+        ChangelogError::Storage(err.to_string())
+    }
+}
 
 /// Relays opaque, client-encrypted write events. The server has no
 /// visibility into their contents.

@@ -113,6 +113,7 @@ mod tests {
     use crate::domains::changelog::{DefaultService, SqliteChangelogStorage};
     use crate::domains::sessions::FakeSession;
     use crate::domains::users::MockUsersService;
+    use crate::tools::transactor::SqliteTransactor;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> (GrpcService, SqlitePool) {
@@ -127,6 +128,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(DefaultUuidProvider),
             Arc::new(users),
+            Arc::new(SqliteTransactor::new(pool.clone())),
         ));
 
         (GrpcService { service }, pool)

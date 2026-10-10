@@ -7,6 +7,7 @@ use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
 use crate::domains::users::{AddToTotalSize, UsersService};
+use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::ChangelogStorage};
@@ -24,12 +25,13 @@ const MAX_PAGE_SIZE: u32 = 1000;
 
 /// The default [`Service`] implementation: generates each entry's id and
 /// delegates persistence of the (still opaque) entry to an injected
-/// [`ChangelogStorage`], broadcasting each recorded entry to live
-/// subscribers.
+/// [`ChangelogStorage`] (through an injected [`Transactor`]), broadcasting
+/// each recorded entry to live subscribers.
 pub struct DefaultService {
     storage: Arc<dyn ChangelogStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     users: Arc<dyn UsersService>,
+    transactor: Arc<dyn Transactor>,
     events: broadcast::Sender<ChangelogEntry>,
     /// One lock per user, serializing [`Self::record`]'s read of
     /// [`ChangelogStorage::latest_id_for_user`] against its own insert for
@@ -47,12 +49,14 @@ impl DefaultService {
         storage: Arc<dyn ChangelogStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         users: Arc<dyn UsersService>,
+        transactor: Arc<dyn Transactor>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self {
             storage,
             uuid_provider,
             users,
+            transactor,
             events,
             record_locks: Mutex::new(HashMap::new()),
         }
@@ -87,35 +91,51 @@ impl DefaultService {
 #[async_trait]
 impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
-        // Held across the latest-id read and the insert — see `record_locks`.
+        // Held across the latest-id read and the insert — see
+        // `record_locks`. Taken before the transaction begins, and released
+        // only once it's committed: the transaction holds the pool's only
+        // connection, so waiting on this lock from inside it could deadlock
+        // against a holder waiting for that connection.
         let lock = self.record_lock_for_user(user_id).await;
         let guard = lock.lock().await;
 
-        let previous_id = self.storage.latest_id_for_user(user_id).await?;
+        // The entry and the user's total size are updated in one
+        // transaction, so the total never drifts from the entries actually
+        // recorded.
+        let entry = self
+            .transactor
+            .transaction(async {
+                let previous_id = self.storage.latest_id_for_user(user_id).await?;
 
-        // Must be time-ordered (UUIDv7) — see `ChangelogEntry::id`.
-        let entry = ChangelogEntry {
-            id: self.uuid_provider.generate(),
-            user_id,
-            size_byte: encrypted_content.len() as u64,
-            encrypted_content,
-            previous_id,
-        };
+                // Must be time-ordered (UUIDv7) — see `ChangelogEntry::id`.
+                let entry = ChangelogEntry {
+                    id: self.uuid_provider.generate(),
+                    user_id,
+                    size_byte: encrypted_content.len() as u64,
+                    encrypted_content,
+                    previous_id,
+                };
 
-        self.storage.insert(&entry).await?;
+                self.storage.insert(&entry).await?;
+
+                self.users
+                    .add_to_total_size(AddToTotalSize {
+                        user_id,
+                        delta_bytes: entry.size_byte,
+                    })
+                    .await
+                    .map_err(|err| {
+                        ChangelogError::Storage(format!("failed to update user total size: {err}"))
+                    })?;
+
+                Ok::<_, ChangelogError>(entry)
+            })
+            .await?;
         drop(guard);
 
-        self.users
-            .add_to_total_size(AddToTotalSize {
-                user_id,
-                delta_bytes: entry.size_byte,
-            })
-            .await
-            .map_err(|err| {
-                ChangelogError::Storage(format!("failed to update user total size: {err}"))
-            })?;
-
-        // No subscriber is not an error: it just means nobody is watching.
+        // Only broadcast once committed, so no subscriber ever sees an
+        // entry that was rolled back. No subscriber is not an error: it just
+        // means nobody is watching.
         let _ = self.events.send(entry.clone());
 
         Ok(entry)
@@ -165,7 +185,8 @@ mod tests {
     use super::*;
     use crate::domains::changelog::FakeChangelogEntry;
     use crate::domains::changelog::storage_sqlite::MockChangelogStorage;
-    use crate::domains::users::MockUsersService;
+    use crate::domains::users::{MockUsersService, UsersError};
+    use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
@@ -205,14 +226,63 @@ mod tests {
             .return_once(|_| Ok(()));
 
         // Run
-        let recorded =
-            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users))
-                .record(entry.user_id(), entry.encrypted_content().to_vec())
-                .await
-                .unwrap();
+        let recorded = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        )
+        .record(entry.user_id(), entry.encrypted_content().to_vec())
+        .await
+        .unwrap();
 
         // Asserts
         assert_eq!(recorded, entry);
+    }
+
+    #[tokio::test]
+    async fn rolls_back_and_broadcasts_nothing_if_the_total_size_cant_be_updated() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let entry = FakeChangelogEntry::new().build();
+
+        // Mocks
+        storage
+            .expect_latest_id_for_user()
+            .times(1)
+            .return_once(|_| Ok(None));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(entry.id());
+        storage.expect_insert().times(1).return_once(|_| Ok(()));
+        users
+            .expect_add_to_total_size()
+            .times(1)
+            .return_once(|_| Err(UsersError::Storage("boom".to_string())));
+
+        // Run
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            transactor.clone(),
+        );
+        let mut subscriber = service.events.subscribe();
+        let err = service
+            .record(entry.user_id(), entry.encrypted_content().to_vec())
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ChangelogError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+        assert!(subscriber.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -251,8 +321,12 @@ mod tests {
             .return_once(|_| Ok(()));
 
         // Run
-        let service =
-            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
         let mut subscriber = service.events.subscribe();
         let recorded = service
             .record(entry.user_id(), entry.encrypted_content().to_vec())
@@ -290,6 +364,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
         )
         .list_since(Some(id), 10)
         .await
@@ -320,6 +395,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
         )
         .list_since(Some(id), 0)
         .await
@@ -347,6 +423,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
         )
         .list_since(Some(id), MAX_PAGE_SIZE + 500)
         .await
@@ -399,6 +476,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
         )
         .consume_since(None)
         .await
@@ -468,8 +546,12 @@ mod tests {
             .return_once(|_| Ok(()));
 
         // Run
-        let service =
-            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
         let mut stream = service.consume_since(None).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
@@ -505,8 +587,12 @@ mod tests {
         users.expect_add_to_total_size().returning(|_| Ok(()));
 
         // Run
-        let service =
-            DefaultService::new(Arc::new(storage), Arc::new(uuid_provider), Arc::new(users));
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
         let mut stream = service.consume_since(None).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {

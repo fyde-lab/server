@@ -80,6 +80,7 @@ async fn serve(
         Arc::new(changelog_storage),
         uuid_provider.clone(),
         users_service.clone(),
+        transactor.clone(),
     ));
 
     let scripts_storage = SqliteScriptsStorage::new(pool, uuid_provider.clone());
