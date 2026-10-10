@@ -1,3 +1,21 @@
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    -- Total size, in bytes, of everything stored by this account's users.
+    total_size INTEGER NOT NULL DEFAULT 0,
+    -- Upper bound on `total_size`, in bytes. NULL when the account has no
+    -- limit.
+    max_size INTEGER NULL,
+    -- The account's subscription plan, e.g. "free".
+    plan TEXT NOT NULL DEFAULT 'free',
+    created_at INTEGER NOT NULL,
+    -- The user owning this account. Deliberately not a FOREIGN KEY: it and
+    -- `users.account_id` reference each other, and both are NOT NULL, so
+    -- no insertion order could satisfy both constraints across the two
+    -- separate (autocommit) inserts registration performs. `users.account_id`
+    -- carries the enforced side of the relationship.
+    principal_user_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
@@ -14,5 +32,9 @@ CREATE TABLE IF NOT EXISTS users (
     total_size INTEGER NOT NULL DEFAULT 0,
     -- The user's preferred interface language, given by the SDK at account
     -- creation.
-    language TEXT NOT NULL DEFAULT ''
+    language TEXT NOT NULL DEFAULT '',
+    -- The account this user belongs to. Every user has exactly one.
+    account_id TEXT NOT NULL REFERENCES accounts (id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_users_account_id ON users (account_id);
