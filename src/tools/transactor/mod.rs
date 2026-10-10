@@ -69,7 +69,7 @@ impl dyn Transactor {
         match (run, outcome) {
             (run, Some(Err(err))) => {
                 if let Err(rollback_err) = run {
-                    tracing::error!("failed to roll back a failed unit of work: {rollback_err}");
+                    tracing::error!(error = %rollback_err, "failed to roll back a failed unit of work");
                 }
                 Err(err)
             }

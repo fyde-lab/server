@@ -115,7 +115,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(opaque_response) => Ok(Response::new(StartRegistrationResponse { opaque_response })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to start registration: {msg}");
+                    tracing::error!(error = %msg, "failed to start registration");
                 }
                 Err(self.to_status(err))
             }
@@ -148,7 +148,7 @@ impl UsersServiceTrait for UsersGrpcService {
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to finish registration: {msg}");
+                    tracing::error!(error = %msg, "failed to finish registration");
                 }
                 Err(self.to_status(err))
             }
@@ -178,7 +178,7 @@ impl UsersServiceTrait for UsersGrpcService {
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to start login: {msg}");
+                    tracing::error!(error = %msg, "failed to start login");
                 }
                 Err(self.to_status(err))
             }
@@ -213,7 +213,7 @@ impl UsersServiceTrait for UsersGrpcService {
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to finish login: {msg}");
+                    tracing::error!(error = %msg, "failed to finish login");
                 }
                 Err(self.to_status(err))
             }
@@ -235,7 +235,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 Err(Status::unauthenticated("invalid authorization token"))
             }
             Err(err) => {
-                tracing::error!("failed to close session: {err}");
+                tracing::error!(error = %err, "failed to close session");
                 Err(Status::internal("failed to close session"))
             }
         }
@@ -266,7 +266,7 @@ impl UsersServiceTrait for UsersGrpcService {
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to start change password: {msg}");
+                    tracing::error!(error = %msg, "failed to start change password");
                 }
                 // A session's `user_id` naming no known account is reported
                 // the same way as an outright invalid session, rather than
@@ -303,7 +303,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(()) => Ok(Response::new(FinishChangePasswordResponse {})),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
-                    tracing::error!("failed to finish change password: {msg}");
+                    tracing::error!(error = %msg, "failed to finish change password");
                 }
                 // See `start_change_password`: an unknown `user_id` is
                 // reported the same way as an invalid session.

@@ -116,7 +116,7 @@ async fn authenticate(
         Ok(Some(session)) => Ok(Some(session)),
         Ok(None) => Err(Status::unauthenticated("invalid authorization token")),
         Err(err) => {
-            tracing::error!("failed to authenticate request: {err}");
+            tracing::error!(error = %err, "failed to authenticate request");
             Err(Status::internal("failed to authenticate request"))
         }
     }

@@ -65,7 +65,7 @@ impl ScriptsServiceTrait for GrpcService {
             .map_err(|err| match err {
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
                 err => {
-                    tracing::error!("failed to create script: {err}");
+                    tracing::error!(error = %err, "failed to create script");
                     Status::internal("failed to create script")
                 }
             })?;
@@ -85,7 +85,7 @@ impl ScriptsServiceTrait for GrpcService {
         let id = parse_uuid("id", &request.into_inner().id)?;
 
         let script = self.service.fetch_by_id(id).await.map_err(|err| {
-            tracing::error!("failed to fetch script {id}: {err}");
+            tracing::error!(error = %err, script_id = %id, "failed to fetch script");
             Status::internal("failed to fetch script")
         })?;
 
@@ -114,7 +114,10 @@ impl ScriptsServiceTrait for GrpcService {
                 ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
                 err => {
                     tracing::error!(
-                        "failed to enable script {script_id} for user {user_id}: {err}"
+                        error = %err,
+                        %script_id,
+                        %user_id,
+                        "failed to enable script"
                     );
                     Status::internal("failed to enable script")
                 }
@@ -136,7 +139,7 @@ impl ScriptsServiceTrait for GrpcService {
             .disable(user_id, script_id)
             .await
             .map_err(|err| {
-                tracing::error!("failed to disable script {script_id} for user {user_id}: {err}");
+                tracing::error!(error = %err, %script_id, %user_id, "failed to disable script");
                 Status::internal("failed to disable script")
             })?;
 
@@ -179,7 +182,7 @@ impl ScriptsServiceTrait for GrpcService {
                 }
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
                 err @ (ScriptsError::Storage(_) | ScriptsError::QuotaExceeded(_)) => {
-                    tracing::error!("failed to update script {id}: {err}");
+                    tracing::error!(error = %err, script_id = %id, "failed to update script");
                     Status::internal("failed to update script")
                 }
             })?;
@@ -197,7 +200,7 @@ impl ScriptsServiceTrait for GrpcService {
         let user_id = auth::session(&request)?.user_id();
 
         let scripts = self.service.list_enabled(user_id).await.map_err(|err| {
-            tracing::error!("failed to list enabled scripts for user {user_id}: {err}");
+            tracing::error!(error = %err, %user_id, "failed to list enabled scripts");
             Status::internal("failed to list scripts")
         })?;
 
@@ -215,7 +218,7 @@ impl ScriptsServiceTrait for GrpcService {
         auth::session(&request)?;
 
         let scripts = self.service.list_public().await.map_err(|err| {
-            tracing::error!("failed to list public scripts: {err}");
+            tracing::error!(error = %err, "failed to list public scripts");
             Status::internal("failed to list scripts")
         })?;
 

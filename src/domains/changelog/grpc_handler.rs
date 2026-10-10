@@ -52,7 +52,7 @@ impl ChangelogServiceTrait for GrpcService {
             })),
             Err(ChangelogError::QuotaExceeded(message)) => Err(Status::resource_exhausted(message)),
             Err(err) => {
-                tracing::error!("failed to record changelog event: {err}");
+                tracing::error!(error = %err, "failed to record changelog event");
                 Err(Status::internal("failed to record changelog event"))
             }
         }
@@ -76,7 +76,7 @@ impl ChangelogServiceTrait for GrpcService {
         };
 
         let stream = self.service.consume_since(id).await.map_err(|err| {
-            tracing::error!("failed to consume changelog since {id:?}: {err}");
+            tracing::error!(error = %err, since = ?id, "failed to consume changelog");
             Status::internal("failed to consume changelog")
         })?;
 
@@ -84,7 +84,7 @@ impl ChangelogServiceTrait for GrpcService {
             Ok(entry) => Ok(ConsumeSinceResponse::from(entry)),
             Err(ChangelogError::Lagged(message)) => Err(Status::data_loss(message)),
             Err(err) => {
-                tracing::error!("failed to consume changelog: {err}");
+                tracing::error!(error = %err, "failed to consume changelog");
                 Err(Status::internal("failed to consume changelog"))
             }
         });
