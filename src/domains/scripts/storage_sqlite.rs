@@ -7,6 +7,7 @@ use mockall::automock;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
+use crate::tools::transactor::{self, Connection};
 use crate::tools::uuid::UuidProvider;
 
 use super::{Result, Script, ScriptSettings, ScriptsError};
@@ -87,11 +88,20 @@ impl SqliteScriptsStorage {
             uuid_provider,
         }
     }
+
+    /// The connection every query in this storage runs on — see
+    /// [`transactor::acquire`] for why it isn't `self.pool` directly.
+    async fn connection(&self) -> Result<Connection> {
+        transactor::acquire(&self.pool).await.map_err(|err| {
+            ScriptsError::Storage(format!("failed to acquire a database connection: {err}"))
+        })
+    }
 }
 
 #[async_trait]
 impl ScriptsStorage for SqliteScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -108,7 +118,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .bind(&script.r#type)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -116,11 +126,12 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query(
             "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type FROM scripts WHERE id = ?",
         )
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -132,13 +143,14 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT OR IGNORE INTO user_scripts (user_id, script_id, enabled_at) VALUES (?, ?, ?)",
         )
         .bind(user_id.to_string())
         .bind(script_id.to_string())
         .bind(to_unix_secs(enabled_at)?)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -146,10 +158,11 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query("DELETE FROM user_scripts WHERE user_id = ? AND script_id = ?")
             .bind(user_id.to_string())
             .bind(script_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
 
@@ -157,6 +170,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
+        let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated, scripts.type \
              FROM scripts \
@@ -165,7 +179,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
              ORDER BY user_scripts.enabled_at DESC",
         )
         .bind(user_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -175,6 +189,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn update(&self, script: &Script) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "UPDATE scripts SET name = ?, description = ?, short_description = ?, is_public = ?, icon = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ?, type = ? WHERE id = ?",
         )
@@ -190,7 +205,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .bind(to_unix_secs(script.last_updated)?)
         .bind(&script.r#type)
         .bind(script.id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -198,13 +213,14 @@ impl ScriptsStorage for SqliteScriptsStorage {
     }
 
     async fn list_public(&self) -> Result<Vec<Script>> {
+        let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type \
              FROM scripts \
              WHERE is_public = TRUE \
              ORDER BY last_updated DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage_err)?;
 

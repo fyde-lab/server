@@ -4,6 +4,8 @@ use mockall::automock;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
+use crate::tools::transactor::{self, Connection};
+
 use super::{ChangelogEntry, ChangelogError, Result};
 
 fn storage_err(err: impl std::fmt::Display) -> ChangelogError {
@@ -44,11 +46,20 @@ impl SqliteChangelogStorage {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
+
+    /// The connection every query in this storage runs on — see
+    /// [`transactor::acquire`] for why it isn't `self.pool` directly.
+    async fn connection(&self) -> Result<Connection> {
+        transactor::acquire(&self.pool).await.map_err(|err| {
+            ChangelogError::Storage(format!("failed to acquire a database connection: {err}"))
+        })
+    }
 }
 
 #[async_trait]
 impl ChangelogStorage for SqliteChangelogStorage {
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT INTO changelog (id, user_id, encrypted_content, size_byte, previous_id) VALUES (?, ?, ?, ?, ?)",
         )
@@ -57,7 +68,7 @@ impl ChangelogStorage for SqliteChangelogStorage {
         .bind(&entry.encrypted_content)
         .bind(entry.size_byte as i64)
         .bind(entry.previous_id.map(|id| id.to_string()))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -65,13 +76,14 @@ impl ChangelogStorage for SqliteChangelogStorage {
     }
 
     async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>> {
+        let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT id, user_id, encrypted_content, size_byte, previous_id FROM changelog
              WHERE id >= ? ORDER BY id ASC LIMIT ?",
         )
         .bind(id.unwrap_or(Uuid::nil()).to_string())
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -96,10 +108,11 @@ impl ChangelogStorage for SqliteChangelogStorage {
     }
 
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>> {
+        let mut conn = self.connection().await?;
         let row =
             sqlx::query("SELECT id FROM changelog WHERE user_id = ? ORDER BY id DESC LIMIT 1")
                 .bind(user_id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(storage_err)?;
 

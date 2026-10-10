@@ -7,6 +7,7 @@ use mockall::automock;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
+use crate::tools::transactor::{self, Connection};
 use crate::tools::uuid::UuidProvider;
 
 use super::{Account, AccountsError, Result};
@@ -69,11 +70,20 @@ impl SqliteAccountsStorage {
             uuid_provider,
         }
     }
+
+    /// The connection every query in this storage runs on — see
+    /// [`transactor::acquire`] for why it isn't `self.pool` directly.
+    async fn connection(&self) -> Result<Connection> {
+        transactor::acquire(&self.pool).await.map_err(|err| {
+            AccountsError::Storage(format!("failed to acquire a database connection: {err}"))
+        })
+    }
 }
 
 #[async_trait]
 impl AccountsStorage for SqliteAccountsStorage {
     async fn insert(&self, account: &Account) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT INTO accounts (id, total_size, max_size, plan, created_at, principal_user_id) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -83,7 +93,7 @@ impl AccountsStorage for SqliteAccountsStorage {
         .bind(account.plan.to_string())
         .bind(to_unix_secs(account.created_at)?)
         .bind(account.principal_user_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(|err| storage_err("failed to insert account", err))?;
 
@@ -91,11 +101,12 @@ impl AccountsStorage for SqliteAccountsStorage {
     }
 
     async fn fetch_by_id(&self, account_id: Uuid) -> Result<Option<Account>> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query(
             "SELECT id, total_size, max_size, plan, created_at, principal_user_id FROM accounts WHERE id = ?",
         )
         .bind(account_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|err| storage_err("failed to fetch account", err))?;
 
@@ -107,9 +118,10 @@ impl AccountsStorage for SqliteAccountsStorage {
     }
 
     async fn delete(&self, account_id: Uuid) -> Result<bool> {
+        let mut conn = self.connection().await?;
         let result = sqlx::query("DELETE FROM accounts WHERE id = ?")
             .bind(account_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|err| {
                 if is_foreign_key_violation(&err) {

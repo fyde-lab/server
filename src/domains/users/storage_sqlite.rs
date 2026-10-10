@@ -7,6 +7,7 @@ use mockall::automock;
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
+use crate::tools::transactor::{self, Connection};
 use crate::tools::uuid::UuidProvider;
 
 #[cfg(test)]
@@ -89,11 +90,20 @@ impl SqliteUsersStorage {
             uuid_provider,
         }
     }
+
+    /// The connection every query in this storage runs on — see
+    /// [`transactor::acquire`] for why it isn't `self.pool` directly.
+    async fn connection(&self) -> Result<Connection> {
+        transactor::acquire(&self.pool).await.map_err(|err| {
+            UsersError::Storage(format!("failed to acquire a database connection: {err}"))
+        })
+    }
 }
 
 #[async_trait]
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -106,7 +116,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(to_unix_secs(user.created_at)?)
         .bind(user.role.to_string())
         .bind(user.account_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(|err| {
             if is_unique_violation(&err) {
@@ -120,11 +130,12 @@ impl UsersStorage for SqliteUsersStorage {
     }
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query(
             "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE username = ?",
         )
         .bind(username)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -151,11 +162,12 @@ impl UsersStorage for SqliteUsersStorage {
     }
 
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query(
             "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE id = ?",
         )
         .bind(user_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -182,8 +194,9 @@ impl UsersStorage for SqliteUsersStorage {
     }
 
     async fn count(&self) -> Result<u64> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query("SELECT COUNT(*) AS count FROM users")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await
             .map_err(storage_err)?;
 
@@ -192,10 +205,11 @@ impl UsersStorage for SqliteUsersStorage {
     }
 
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query("UPDATE users SET total_size = total_size + ? WHERE id = ?")
             .bind(delta_bytes as i64)
             .bind(user_id.to_string())
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
 
@@ -208,13 +222,14 @@ impl UsersStorage for SqliteUsersStorage {
         opaque_record: Vec<u8>,
         encrypted_master_key: Vec<u8>,
     ) -> Result<()> {
+        let mut conn = self.connection().await?;
         let result = sqlx::query(
             "UPDATE users SET opaque_record = ?, encrypted_master_key = ? WHERE id = ?",
         )
         .bind(opaque_record)
         .bind(encrypted_master_key)
         .bind(user_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 

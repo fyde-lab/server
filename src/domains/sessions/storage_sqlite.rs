@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use mockall::automock;
 use sqlx::{Row, SqlitePool};
 
+use crate::tools::transactor::{self, Connection};
 use crate::tools::uuid::UuidProvider;
 
 use super::{Result, Session, SessionsError};
@@ -60,11 +61,20 @@ impl SqliteSessionsStorage {
             uuid_provider,
         }
     }
+
+    /// The connection every query in this storage runs on — see
+    /// [`transactor::acquire`] for why it isn't `self.pool` directly.
+    async fn connection(&self) -> Result<Connection> {
+        transactor::acquire(&self.pool).await.map_err(|err| {
+            SessionsError::Storage(format!("failed to acquire a database connection: {err}"))
+        })
+    }
 }
 
 #[async_trait]
 impl SessionsStorage for SqliteSessionsStorage {
     async fn insert(&self, session: &Session) -> Result<()> {
+        let mut conn = self.connection().await?;
         sqlx::query(
             "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES (?, ?, ?, ?, ?)",
         )
@@ -73,7 +83,7 @@ impl SessionsStorage for SqliteSessionsStorage {
         .bind(&session.name)
         .bind(&session.token)
         .bind(to_unix_secs(session.created_at)?)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -81,11 +91,12 @@ impl SessionsStorage for SqliteSessionsStorage {
     }
 
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>> {
+        let mut conn = self.connection().await?;
         let row = sqlx::query(
             "SELECT id, user_id, name, token, created_at FROM sessions WHERE token = ?",
         )
         .bind(token)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
 
@@ -97,9 +108,10 @@ impl SessionsStorage for SqliteSessionsStorage {
     }
 
     async fn delete_by_token(&self, token: &str) -> Result<bool> {
+        let mut conn = self.connection().await?;
         let result = sqlx::query("DELETE FROM sessions WHERE token = ?")
             .bind(token)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
 
