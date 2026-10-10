@@ -88,6 +88,7 @@ async fn serve(
         Arc::new(scripts_storage),
         uuid_provider,
         clock_provider,
+        transactor,
     ));
 
     tonic::transport::Server::builder()

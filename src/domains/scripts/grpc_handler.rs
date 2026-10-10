@@ -252,6 +252,7 @@ mod tests {
     use crate::domains::scripts::{DefaultScriptsService, SqliteScriptsStorage};
     use crate::domains::sessions::FakeSession;
     use crate::tools::clock::DefaultClockProvider;
+    use crate::tools::transactor::SqliteTransactor;
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> (GrpcService, sqlx::SqlitePool) {
@@ -264,6 +265,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
+            Arc::new(SqliteTransactor::new(pool.clone())),
         ));
 
         (GrpcService { service }, pool)

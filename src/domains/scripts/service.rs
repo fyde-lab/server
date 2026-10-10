@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
+use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
     NewScript, Result, Script, ScriptsError, ScriptsService, UpdateScript,
@@ -45,11 +45,13 @@ fn validate_script_type(script_type: &str) -> Result<()> {
 
 /// The default [`ScriptsService`] implementation: generates a script's id
 /// and assigns its initial version, delegating persistence to an injected
-/// [`ScriptsStorage`].
+/// [`ScriptsStorage`] (through an injected [`Transactor`] where several
+/// storage calls must be atomic).
 pub struct DefaultScriptsService {
     storage: Arc<dyn ScriptsStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
+    transactor: Arc<dyn Transactor>,
 }
 
 impl DefaultScriptsService {
@@ -57,11 +59,13 @@ impl DefaultScriptsService {
         storage: Arc<dyn ScriptsStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
+        transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             storage,
             uuid_provider,
             clock_provider,
+            transactor,
         }
     }
 }
@@ -128,38 +132,44 @@ impl ScriptsService for DefaultScriptsService {
     }
 
     async fn update(&self, update: UpdateScript) -> Result<Script> {
-        let existing = self
-            .storage
-            .fetch_by_id(update.id)
-            .await?
-            .ok_or(ScriptsError::NotFound)?;
+        // Read-modify-write in one transaction, so two concurrent updates
+        // can't both read the same version and assign the same next one.
+        self.transactor
+            .transaction(async {
+                let existing = self
+                    .storage
+                    .fetch_by_id(update.id)
+                    .await?
+                    .ok_or(ScriptsError::NotFound)?;
 
-        if existing.user_id != update.user_id {
-            return Err(ScriptsError::Forbidden);
-        }
+                if existing.user_id != update.user_id {
+                    return Err(ScriptsError::Forbidden);
+                }
 
-        validate_script_type(&update.r#type)?;
+                validate_script_type(&update.r#type)?;
 
-        let checksum = compute_checksum(&update.script);
-        let script = Script {
-            id: existing.id,
-            user_id: existing.user_id,
-            name: update.name,
-            description: update.description,
-            short_description: update.short_description,
-            is_public: update.is_public,
-            icon: update.icon,
-            version: existing.version + 1,
-            script: update.script,
-            settings: update.settings,
-            checksum,
-            last_updated: self.clock_provider.now(),
-            r#type: update.r#type,
-        };
+                let checksum = compute_checksum(&update.script);
+                let script = Script {
+                    id: existing.id,
+                    user_id: existing.user_id,
+                    name: update.name,
+                    description: update.description,
+                    short_description: update.short_description,
+                    is_public: update.is_public,
+                    icon: update.icon,
+                    version: existing.version + 1,
+                    script: update.script,
+                    settings: update.settings,
+                    checksum,
+                    last_updated: self.clock_provider.now(),
+                    r#type: update.r#type,
+                };
 
-        self.storage.update(&script).await?;
+                self.storage.update(&script).await?;
 
-        Ok(script)
+                Ok(script)
+            })
+            .await
     }
 }
 
@@ -170,6 +180,7 @@ mod tests {
     use crate::domains::scripts::{FakeScript, ScriptSettings};
     use crate::domains::users::FakeUser;
     use crate::tools::clock::MockClockProvider;
+    use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
@@ -206,6 +217,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .create(NewScript {
             user_id: script.user_id(),
@@ -249,6 +261,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .fetch_by_id(script.id())
         .await
@@ -278,6 +291,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .fetch_by_id(id)
         .await
@@ -312,6 +326,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .enable(user.id(), script.id())
         .await
@@ -341,6 +356,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .disable(user.id(), script.id())
         .await
@@ -371,6 +387,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .list_enabled(user.id())
         .await
@@ -405,6 +422,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .list_public()
         .await
@@ -440,10 +458,12 @@ mod tests {
             .return_once(|_| Ok(()));
 
         // Run
+        let transactor = Arc::new(FakeTransactor::new());
         let updated = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            transactor.clone(),
         )
         .update(UpdateScript {
             id: existing.id(),
@@ -461,6 +481,7 @@ mod tests {
         .unwrap();
 
         // Asserts
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
         assert_eq!(updated.version(), 2);
         assert_eq!(updated.name(), "New Name");
         assert_eq!(updated.last_updated(), now);
@@ -487,6 +508,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .update(UpdateScript {
             id,
@@ -527,10 +549,12 @@ mod tests {
             .return_once(move |_| Ok(Some(returned_existing)));
 
         // Run
+        let transactor = Arc::new(FakeTransactor::new());
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            transactor.clone(),
         )
         .update(UpdateScript {
             id: existing.id(),
@@ -548,6 +572,7 @@ mod tests {
         .unwrap_err();
 
         // Asserts
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
         assert!(matches!(err, ScriptsError::Forbidden));
     }
 
@@ -564,6 +589,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .create(NewScript {
             user_id: script.user_id(),
@@ -596,6 +622,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .create(NewScript {
             user_id: script.user_id(),
@@ -636,6 +663,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
         )
         .update(UpdateScript {
             id: existing.id(),

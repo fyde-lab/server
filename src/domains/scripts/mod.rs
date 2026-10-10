@@ -15,6 +15,8 @@ use async_trait::async_trait;
 use mockall::automock;
 use uuid::Uuid;
 
+use crate::tools::transactor::TransactorError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptsError {
     #[error("storage error: {0}")]
@@ -28,6 +30,12 @@ pub enum ScriptsError {
 }
 
 pub type Result<T> = std::result::Result<T, ScriptsError>;
+
+impl From<TransactorError> for ScriptsError {
+    fn from(err: TransactorError) -> Self {
+        ScriptsError::Storage(err.to_string())
+    }
+}
 
 /// Manages user-authored scripts.
 #[cfg_attr(test, automock)]
