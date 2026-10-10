@@ -337,9 +337,16 @@ mod tests {
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::opaque::{DefaultOpaqueServer, FydeCipherSuite};
     use crate::tools::token::DefaultTokenProvider;
+    use crate::tools::transactor::SqliteTransactor;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
     async fn grpc_service() -> UsersGrpcService {
+        grpc_service_with_pool().await.0
+    }
+
+    /// Like [`grpc_service`], also returning the pool backing it, for tests
+    /// inspecting the database directly.
+    async fn grpc_service_with_pool() -> (UsersGrpcService, sqlx::SqlitePool) {
         let pool = crate::tools::sqlite::connect("sqlite::memory:")
             .await
             .unwrap();
@@ -361,7 +368,7 @@ mod tests {
         ));
 
         let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
-        let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
+        let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
         let mut rng = OsRng;
         let opaque = Arc::new(DefaultOpaqueServer::new(ServerSetupForTests::new(&mut rng)));
         let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
@@ -372,13 +379,17 @@ mod tests {
             Arc::new(DefaultClockProvider),
             opaque,
             errors_service.clone(),
+            Arc::new(SqliteTransactor::new(pool.clone())),
         ));
 
-        UsersGrpcService {
-            service,
-            sessions,
-            errors_service,
-        }
+        (
+            UsersGrpcService {
+                service,
+                sessions,
+                errors_service,
+            },
+            pool,
+        )
     }
 
     type ServerSetupForTests = opaque_ke::ServerSetup<FydeCipherSuite>;
@@ -521,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn finish_registration_rejects_a_duplicate_username() {
-        let grpc = grpc_service().await;
+        let (grpc, pool) = grpc_service_with_pool().await;
         create_user(&grpc, "alice", "first-password", "device").await;
 
         let opaque_upload = opaque_register(&grpc, "alice", "second-password").await;
@@ -537,6 +548,13 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::AlreadyExists);
+        // The account created for the rejected registration was rolled back
+        // along with it, leaving only the first user's.
+        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(accounts, 1);
     }
 
     #[tokio::test]

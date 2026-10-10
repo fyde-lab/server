@@ -50,5 +50,10 @@ pub trait AccountsService: Send + Sync {
     /// Deletes an account. Fails with [`AccountsError::NotFound`] if it
     /// doesn't exist, or [`AccountsError::HasUsers`] if any user still
     /// belongs to it (users must be removed first).
+    // No production caller yet: `users::UsersService::finish_registration`
+    // used to call this to clean up after a failed user insert, but now
+    // rolls the account back with its transaction instead. Kept as part of
+    // the accounts API ahead of its next consumer (e.g. account removal).
+    #[allow(dead_code)]
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
 }

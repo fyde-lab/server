@@ -6,11 +6,12 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::domains::accounts::{AccountsService, DeleteAccount, NewAccount};
+use crate::domains::accounts::{AccountsService, NewAccount};
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
+use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
@@ -50,7 +51,8 @@ struct PendingLogin {
 /// the OPAQUE registration/login exchange through an injected
 /// [`OpaqueServer`] and generates user ids, delegating persistence to an
 /// injected [`UsersStorage`] and account creation to an injected
-/// [`AccountsService`].
+/// [`AccountsService`], grouping multi-step writes through an injected
+/// [`Transactor`].
 pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
@@ -59,10 +61,13 @@ pub struct DefaultUsersService {
     clock_provider: Arc<dyn ClockProvider>,
     opaque: Arc<dyn OpaqueServer>,
     errors_service: Arc<dyn ErrorsService>,
+    transactor: Arc<dyn Transactor>,
     pending_logins: Mutex<HashMap<String, PendingLogin>>,
 }
 
 impl DefaultUsersService {
+    // One argument per injected dependency, like every other service.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: Arc<dyn UsersStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
@@ -71,6 +76,7 @@ impl DefaultUsersService {
         clock_provider: Arc<dyn ClockProvider>,
         opaque: Arc<dyn OpaqueServer>,
         errors_service: Arc<dyn ErrorsService>,
+        transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             storage,
@@ -80,6 +86,7 @@ impl DefaultUsersService {
             clock_provider,
             opaque,
             errors_service,
+            transactor,
             pending_logins: Mutex::new(HashMap::new()),
         }
     }
@@ -128,72 +135,64 @@ impl UsersService for DefaultUsersService {
             .registration_finish(&opaque_upload)
             .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
-        // The very first account ever registered is promoted to admin. Not
-        // guarded against races: the single-connection pool serializes each
-        // query, not this count-then-insert pair, so two concurrent first
-        // registrations could in principle both see a count of 0.
-        let existing_users = self.storage.count().await?;
-        let role = if existing_users == 0 {
-            Role::Admin
-        } else {
-            Role::User
-        };
+        // Everything below runs in one transaction, so a failure at any
+        // step (e.g. the username turning out to be taken) leaves no
+        // account, user, or session behind. It also makes the first-admin
+        // promotion's count-then-insert atomic: no other registration can
+        // interleave between the two.
+        self.transactor
+            .transaction(async {
+                // The very first account ever registered is promoted to
+                // admin.
+                let existing_users = self.storage.count().await?;
+                let role = if existing_users == 0 {
+                    Role::Admin
+                } else {
+                    Role::User
+                };
 
-        // Every user belongs to an account, and a newly registered user
-        // always gets a fresh one with itself as principal. The account is
-        // created first since `users.account_id` references it, which is
-        // why the user's id is generated up front.
-        let user_id = self.uuid_provider.generate();
-        let account = self
-            .accounts
-            .create(NewAccount {
-                principal_user_id: user_id,
-            })
-            .await
-            .map_err(|err| UsersError::Storage(format!("failed to create account: {err}")))?;
+                // Every user belongs to an account, and a newly registered
+                // user always gets a fresh one with itself as principal. The
+                // account is created first since `users.account_id`
+                // references it, which is why the user's id is generated up
+                // front.
+                let user_id = self.uuid_provider.generate();
+                let account = self
+                    .accounts
+                    .create(NewAccount {
+                        principal_user_id: user_id,
+                    })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!("failed to create account: {err}"))
+                    })?;
 
-        let user = User {
-            id: user_id,
-            username,
-            opaque_record,
-            encrypted_master_key,
-            total_size: 0,
-            language,
-            created_at: self.clock_provider.now(),
-            role,
-            account_id: account.id(),
-        };
-
-        if let Err(err) = self.storage.insert(&user).await {
-            // Don't leave behind an account with no user in it (e.g. when
-            // the username turned out to be taken). Best effort: the
-            // insert's own error is what the caller needs to see, so a
-            // failure here is only logged.
-            if let Err(cleanup_err) = self
-                .accounts
-                .delete(DeleteAccount {
+                let user = User {
+                    id: user_id,
+                    username,
+                    opaque_record,
+                    encrypted_master_key,
+                    total_size: 0,
+                    language,
+                    created_at: self.clock_provider.now(),
+                    role,
                     account_id: account.id(),
-                })
-                .await
-            {
-                tracing::error!(
-                    account_id = %account.id(),
-                    "failed to delete the account of a user that couldn't be created: {cleanup_err}"
-                );
-            }
-            return Err(err);
-        }
+                };
 
-        let session = self
-            .sessions
-            .create(NewSession {
-                user_id: user.id(),
-                name: device_name,
+                self.storage.insert(&user).await?;
+
+                let session = self
+                    .sessions
+                    .create(NewSession {
+                        user_id: user.id(),
+                        name: device_name,
+                    })
+                    .await
+                    .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
+
+                Ok(LoggedInUser { user, session })
             })
             .await
-            .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
-
-        Ok(LoggedInUser { user, session })
     }
 
     async fn fetch_by_username(&self, input: FetchByUsername) -> Result<Option<User>> {
@@ -330,6 +329,7 @@ mod tests {
     use crate::domains::users::storage_sqlite::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::opaque::MockOpaqueServer;
+    use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
@@ -341,6 +341,28 @@ mod tests {
         clock_provider: MockClockProvider,
         opaque: MockOpaqueServer,
     ) -> DefaultUsersService {
+        service_with_transactor(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+            Arc::new(FakeTransactor::new()),
+        )
+    }
+
+    /// Like [`service`], for tests asserting on whether the unit of work
+    /// was committed or rolled back through `transactor`.
+    fn service_with_transactor(
+        storage: MockUsersStorage,
+        uuid_provider: MockUuidProvider,
+        sessions: MockSessionsService,
+        accounts: MockAccountsService,
+        clock_provider: MockClockProvider,
+        opaque: MockOpaqueServer,
+        transactor: Arc<FakeTransactor>,
+    ) -> DefaultUsersService {
         DefaultUsersService::new(
             Arc::new(storage),
             Arc::new(uuid_provider),
@@ -349,6 +371,7 @@ mod tests {
             Arc::new(clock_provider),
             Arc::new(opaque),
             Arc::new(DefaultErrorsService::new()),
+            transactor,
         )
     }
 
@@ -438,13 +461,15 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        let created = service(
+        let transactor = Arc::new(FakeTransactor::new());
+        let created = service_with_transactor(
             storage,
             uuid_provider,
             sessions,
             accounts,
             clock_provider,
             opaque,
+            transactor.clone(),
         )
         .finish_registration(NewUser {
             username: user.username().to_string(),
@@ -458,6 +483,7 @@ mod tests {
 
         assert_eq!(created.user, user);
         assert_eq!(created.user.account_id(), account.id());
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
     }
 
     #[tokio::test]
@@ -569,14 +595,8 @@ mod tests {
             }))
             .times(1)
             .return_once(move |_| Ok(created_account));
-        // The account created for the would-be user is cleaned up again.
-        accounts
-            .expect_delete()
-            .with(eq(DeleteAccount {
-                account_id: account.id(),
-            }))
-            .times(1)
-            .return_once(|_| Ok(()));
+        // No `expect_delete()`: the account created for the would-be user
+        // is discarded by rolling back the transaction, not deleted.
         storage.expect_count().times(1).return_once(|| Ok(1));
         storage
             .expect_insert()
@@ -584,13 +604,15 @@ mod tests {
             .times(1)
             .return_const(Err(UsersError::UsernameTaken));
 
-        let err = service(
+        let transactor = Arc::new(FakeTransactor::new());
+        let err = service_with_transactor(
             storage,
             uuid_provider,
             sessions,
             accounts,
             clock_provider,
             opaque,
+            transactor.clone(),
         )
         .finish_registration(NewUser {
             username: user.username().to_string(),
@@ -603,6 +625,7 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
     }
 
     #[tokio::test]
@@ -630,13 +653,15 @@ mod tests {
         // No `expect_insert()`: the mock panics if the user is inserted
         // without an account to belong to.
 
-        let err = service(
+        let transactor = Arc::new(FakeTransactor::new());
+        let err = service_with_transactor(
             storage,
             uuid_provider,
             sessions,
             accounts,
             clock_provider,
             opaque,
+            transactor.clone(),
         )
         .finish_registration(NewUser {
             username: "alice".to_string(),
@@ -649,6 +674,68 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_rolls_back_the_account_and_user_if_the_session_cant_be_opened() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new().with_account_id(account.id()).build();
+
+        let finished_record = user.opaque_record().to_vec();
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .return_once(move |_| Ok(finished_record));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(user.id());
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(user.created_at());
+        accounts
+            .expect_create()
+            .times(1)
+            .return_once(move |_| Ok(account));
+        storage.expect_count().times(1).return_once(|| Ok(1));
+        storage.expect_insert().times(1).return_once(|_| Ok(()));
+        sessions.expect_create().times(1).return_once(|_| {
+            Err(crate::domains::sessions::SessionsError::Storage(
+                "boom".to_string(),
+            ))
+        });
+
+        let transactor = Arc::new(FakeTransactor::new());
+        let err = service_with_transactor(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+            transactor.clone(),
+        )
+        .finish_registration(NewUser {
+            username: user.username().to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
+            language: user.language().to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
     }
 
     #[tokio::test]

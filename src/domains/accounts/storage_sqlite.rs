@@ -51,6 +51,8 @@ pub trait AccountsStorage: Send + Sync {
     /// Deletes the account matching `account_id`, returning whether an
     /// account was actually deleted. Fails with [`AccountsError::HasUsers`]
     /// if a user still references it.
+    // Only reached through `AccountsService::delete` — see there.
+    #[allow(dead_code)]
     async fn delete(&self, account_id: Uuid) -> Result<bool>;
 }
 

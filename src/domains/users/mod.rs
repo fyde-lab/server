@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use mockall::automock;
 
 use crate::domains::errors;
+use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum UsersError {
@@ -35,6 +36,12 @@ pub enum UsersError {
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
+
+impl From<TransactorError> for UsersError {
+    fn from(err: TransactorError) -> Self {
+        UsersError::Storage(err.to_string())
+    }
+}
 
 /// Sanitizes `error` for a client: a [`UsersError::Validation`] already
 /// carries its own sanitized [`errors::Error`], so it's passed through

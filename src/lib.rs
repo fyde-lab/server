@@ -21,6 +21,7 @@ use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::opaque::{DefaultOpaqueServer, OpaqueServer};
 use tools::sqlite;
 use tools::token::{DefaultTokenProvider, TokenProvider};
+use tools::transactor::{SqliteTransactor, Transactor};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
 
 /// Connects to `database_url`, wires up every domain service exactly like
@@ -38,6 +39,7 @@ async fn serve(
     let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
     let token_provider: Arc<dyn TokenProvider> = Arc::new(DefaultTokenProvider);
     let clock_provider: Arc<dyn ClockProvider> = Arc::new(DefaultClockProvider);
+    let transactor: Arc<dyn Transactor> = Arc::new(SqliteTransactor::new(pool.clone()));
 
     let server_setup = tools::opaque::load_or_create_server_setup(&pool).await?;
     let opaque: Arc<dyn OpaqueServer> = Arc::new(DefaultOpaqueServer::new(server_setup));
@@ -70,6 +72,7 @@ async fn serve(
         clock_provider.clone(),
         opaque,
         errors_service.clone(),
+        transactor.clone(),
     ));
 
     let changelog_storage = SqliteChangelogStorage::new(pool.clone());
