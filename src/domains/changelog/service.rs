@@ -73,8 +73,8 @@ impl DefaultService {
             .clone()
     }
 
-    /// Lists up to `limit` entries with an id greater than or equal to
-    /// `id`, oldest first, or from the beginning of the changelog when `id`
+    /// Lists up to `limit` entries with an id strictly greater than `id`,
+    /// oldest first, or from the beginning of the changelog when `id`
     /// is `None`. Used internally by [`Self::consume_since`] to build its
     /// replay portion. An `id` that doesn't (yet) exist is not an error, it
     /// just yields nothing. `limit` of `0` falls back to [`DEFAULT_PAGE_SIZE`].
@@ -164,12 +164,9 @@ impl Service for DefaultService {
             let Some(last) = page.last() else {
                 break;
             };
-            // Advance past `last` for the next page. Ids are unique and
-            // compared byte-for-byte, so the 128-bit successor of `last`'s
-            // id is guaranteed to be strictly greater than it and to skip
-            // no real id in between — it doesn't need to be a valid UUIDv7
-            // itself, it's only ever used as a query bound.
-            next = Some(Uuid::from_u128(last.id.as_u128().wrapping_add(1)));
+            // `list_since` is exclusive, so the next page starts right
+            // after `last`.
+            next = Some(last.id);
             history.extend(page);
         }
         let last_history_id = history.last().map(|entry| entry.id);
@@ -179,7 +176,7 @@ impl Service for DefaultService {
             Ok(entry) => {
                 let passes = match last_history_id {
                     Some(last) => entry.id > last,
-                    None => id.is_none_or(|id| entry.id >= id),
+                    None => id.is_none_or(|id| entry.id > id),
                 };
                 passes.then_some(Ok(entry))
             }
@@ -501,16 +498,13 @@ mod tests {
         let page_two_entry = third.clone();
         storage
             .expect_list_since()
-            .with(eq(Some(third.id())), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(Some(second.id())), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(move |_, _| Ok(vec![page_two_entry]));
 
         storage
             .expect_list_since()
-            .with(
-                eq(Some(Uuid::from_u128(third.id().as_u128() + 1))),
-                eq(DEFAULT_PAGE_SIZE as i64),
-            )
+            .with(eq(Some(third.id())), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
 
@@ -558,10 +552,7 @@ mod tests {
             .return_once(move |_, _| Ok(vec![history_entry]));
         storage
             .expect_list_since()
-            .with(
-                eq(Some(Uuid::from_u128(replayed_entry.id().as_u128() + 1))),
-                eq(DEFAULT_PAGE_SIZE as i64),
-            )
+            .with(eq(Some(replayed_entry.id())), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _| Ok(Vec::new()));
         let live_entry_previous_id = live_entry.previous_id();

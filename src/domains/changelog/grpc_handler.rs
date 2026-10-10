@@ -58,7 +58,7 @@ impl ChangelogServiceTrait for GrpcService {
         }
     }
 
-    /// Streams every entry from the requested id onward. See
+    /// Streams every entry after the requested id. See
     /// [`Service::consume_since`] for the replay/live-tail semantics. An
     /// empty `id` means "from the beginning".
     async fn consume_since(
@@ -250,17 +250,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consume_since_excludes_entries_before_the_requested_id() {
+    async fn consume_since_excludes_the_requested_id_and_earlier_entries() {
         let (grpc, pool) = grpc_service().await;
         let user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
         let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
         grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
 
-        let next = Uuid::from_u128(first.id().as_u128().wrapping_add(1));
         let mut stream = grpc
             .consume_since(Request::new(ConsumeSinceRequest {
-                id: next.to_string(),
+                id: first.id().to_string(),
             }))
             .await
             .unwrap()

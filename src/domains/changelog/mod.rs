@@ -52,8 +52,9 @@ pub trait Service: Send + Sync {
     /// size limit.
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
-    /// Streams every entry with an id greater than or equal to `id`, oldest
-    /// first: replays persisted history first, then continues with entries
+    /// Streams every entry with an id strictly greater than `id`, oldest
+    /// first — so a client can resume from the id of the last entry it
+    /// processed without receiving it again: replays persisted history first, then continues with entries
     /// recorded live. Subscribes before reading history so nothing recorded
     /// during the replay is missed, and skips anything already covered by
     /// the replay once the live tail starts. Pass `None` to consume from the

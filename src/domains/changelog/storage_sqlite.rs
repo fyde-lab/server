@@ -22,8 +22,8 @@ pub trait ChangelogStorage: Send + Sync {
     /// called — see [`ChangelogEntry::id`] for why it must be a UUIDv7.
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()>;
 
-    /// Lists up to `limit` entries with an id greater than or equal to
-    /// `id`, oldest first. `None` lists from the beginning of the
+    /// Lists up to `limit` entries with an id strictly greater than `id`,
+    /// oldest first. `None` lists from the beginning of the
     /// changelog.
     async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>>;
 
@@ -79,7 +79,7 @@ impl ChangelogStorage for SqliteChangelogStorage {
         let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT id, user_id, encrypted_content, size_byte, previous_id FROM changelog
-             WHERE id >= ? ORDER BY id ASC LIMIT ?",
+             WHERE id > ? ORDER BY id ASC LIMIT ?",
         )
         .bind(id.unwrap_or(Uuid::nil()).to_string())
         .bind(limit)
@@ -176,7 +176,7 @@ mod tests {
         second.previous_id = Some(first.id);
         storage.insert(&second).await.unwrap();
 
-        let page = storage.list_since(Some(second.id), 10).await.unwrap();
+        let page = storage.list_since(Some(first.id), 10).await.unwrap();
 
         assert_eq!(page, vec![second]);
     }
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_since_excludes_entries_before_the_requested_id() {
+    async fn list_since_excludes_the_requested_id_and_earlier_entries() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
@@ -239,7 +239,7 @@ mod tests {
         let second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
         storage.insert(&second).await.unwrap();
 
-        let page = storage.list_since(Some(second.id), 10).await.unwrap();
+        let page = storage.list_since(Some(first.id), 10).await.unwrap();
 
         assert_eq!(page, vec![second]);
     }
@@ -261,10 +261,7 @@ mod tests {
                 .unwrap();
         }
 
-        let page = storage
-            .list_since(Some(Uuid::from_u128(base)), 2)
-            .await
-            .unwrap();
+        let page = storage.list_since(None, 2).await.unwrap();
 
         assert_eq!(page.len(), 2);
     }
