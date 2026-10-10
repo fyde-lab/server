@@ -50,6 +50,7 @@ impl ChangelogServiceTrait for GrpcService {
                     .map(|id| id.to_string())
                     .unwrap_or_default(),
             })),
+            Err(ChangelogError::QuotaExceeded(message)) => Err(Status::resource_exhausted(message)),
             Err(err) => {
                 tracing::error!("failed to record changelog event: {err}");
                 Err(Status::internal("failed to record changelog event"))

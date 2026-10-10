@@ -4,13 +4,18 @@ mod storage_sqlite;
 
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
-pub use models::{Account, DeleteAccount, FetchAccountById, NewAccount, Plan};
+pub use models::{
+    Account, DeleteAccount, FetchAccountById, FetchAccountPlan, NewAccount, ReserveSize,
+};
 pub use service::DefaultAccountsService;
 pub use storage_sqlite::SqliteAccountsStorage;
 
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
+
+use crate::domains::plans::Plan;
+use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AccountsError {
@@ -20,13 +25,21 @@ pub enum AccountsError {
     NotFound,
     #[error("account still has users")]
     HasUsers,
+    #[error("account size quota exceeded: {0}")]
+    SizeQuotaExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, AccountsError>;
 
+impl From<TransactorError> for AccountsError {
+    fn from(err: TransactorError) -> Self {
+        AccountsError::Storage(err.to_string())
+    }
+}
+
 /// Manages accounts: the unit every user belongs to (via
-/// `users.account_id`), carrying the plan and storage quota shared by its
-/// users.
+/// `users.account_id`), carrying the [`Plan`] whose quotas its users
+/// share.
 ///
 /// Not exposed as its own gRPC service: an account is only ever created as
 /// part of registering its first, principal user (see
@@ -36,16 +49,28 @@ pub type Result<T> = std::result::Result<T, AccountsError>;
 #[async_trait]
 pub trait AccountsService: Send + Sync {
     /// Creates a new account owned by `input.principal_user_id`, on the
-    /// [`Plan::Free`] plan, with no size limit and a `total_size` of `0`.
+    /// plan `input.plan_id`, with a `total_size` of `0`.
     /// The principal user is expected to be inserted right after, with its
     /// `account_id` pointing back at the returned account.
     async fn create(&self, input: NewAccount) -> Result<Account>;
 
     /// Fetches an account by id, or `None` if it doesn't exist.
     // No production caller yet: part of the accounts API ahead of its first
-    // consumer (e.g. enforcing `max_size`).
+    // consumer.
     #[allow(dead_code)]
     async fn fetch_by_id(&self, input: FetchAccountById) -> Result<Option<Account>>;
+
+    /// Fetches the [`Plan`] `input.account_id` is on. Fails with
+    /// [`AccountsError::NotFound`] if the account doesn't exist.
+    async fn fetch_plan(&self, input: FetchAccountPlan) -> Result<Plan>;
+
+    /// Adds `input.delta_bytes` to `input.account_id`'s total size, after
+    /// checking the result stays within its plan's
+    /// [`Plan::max_size`]: fails with [`AccountsError::SizeQuotaExceeded`]
+    /// (reserving nothing) if it wouldn't, or [`AccountsError::NotFound`] if
+    /// the account doesn't exist. Meant to be called before what's being
+    /// stored is persisted, in the same transaction.
+    async fn reserve_size(&self, input: ReserveSize) -> Result<()>;
 
     /// Deletes an account. Fails with [`AccountsError::NotFound`] if it
     /// doesn't exist, or [`AccountsError::HasUsers`] if any user still

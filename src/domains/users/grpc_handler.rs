@@ -332,6 +332,7 @@ mod tests {
         AccountsService, DefaultAccountsService, SqliteAccountsStorage,
     };
     use crate::domains::errors::DefaultErrorsService;
+    use crate::domains::plans::{DefaultPlansService, PlansService, SqlitePlansStorage};
     use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
     use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
@@ -360,11 +361,16 @@ mod tests {
             Arc::new(DefaultClockProvider),
         ));
 
+        let plans: Arc<dyn PlansService> = Arc::new(DefaultPlansService::new(Arc::new(
+            SqlitePlansStorage::new(pool.clone()),
+        )));
         let accounts_storage = SqliteAccountsStorage::new(pool.clone(), uuid_provider.clone());
         let accounts: Arc<dyn AccountsService> = Arc::new(DefaultAccountsService::new(
             Arc::new(accounts_storage),
+            plans,
             uuid_provider.clone(),
             Arc::new(DefaultClockProvider),
+            Arc::new(SqliteTransactor::new(pool.clone())),
         ));
 
         let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());

@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::domains::accounts::{AccountsService, FetchAccountPlan};
+use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
@@ -43,12 +45,16 @@ fn validate_script_type(script_type: &str) -> Result<()> {
     Ok(())
 }
 
-/// The default [`ScriptsService`] implementation: generates a script's id
-/// and assigns its initial version, delegating persistence to an injected
+/// The default [`ScriptsService`] implementation: generates a script's id,
+/// assigns its initial version, and enforces each account's plan limit on
+/// enabled scripts, delegating persistence to an injected
 /// [`ScriptsStorage`] (through an injected [`Transactor`] where several
-/// storage calls must be atomic).
+/// storage calls must be atomic), and user/account lookups to the injected
+/// [`UsersService`]/[`AccountsService`].
 pub struct DefaultScriptsService {
     storage: Arc<dyn ScriptsStorage>,
+    users: Arc<dyn UsersService>,
+    accounts: Arc<dyn AccountsService>,
     uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
     transactor: Arc<dyn Transactor>,
@@ -57,12 +63,16 @@ pub struct DefaultScriptsService {
 impl DefaultScriptsService {
     pub fn new(
         storage: Arc<dyn ScriptsStorage>,
+        users: Arc<dyn UsersService>,
+        accounts: Arc<dyn AccountsService>,
         uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             storage,
+            users,
+            accounts,
             uuid_provider,
             clock_provider,
             transactor,
@@ -114,8 +124,48 @@ impl ScriptsService for DefaultScriptsService {
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
-        self.storage
-            .enable(user_id, script_id, self.clock_provider.now())
+        // Count-check-insert in one transaction, so two concurrent enables
+        // can't both pass the check against the same count.
+        self.transactor
+            .transaction(async {
+                // Already enabled: a no-op, which mustn't be refused even
+                // for an account sitting exactly at its limit.
+                if self.storage.is_enabled(user_id, script_id).await? {
+                    return Ok(());
+                }
+
+                let user = self
+                    .users
+                    .fetch_by_id(FetchUserById { user_id })
+                    .await
+                    .map_err(|err| {
+                        ScriptsError::Storage(format!("failed to fetch user {user_id}: {err}"))
+                    })?
+                    .ok_or_else(|| ScriptsError::Storage(format!("user {user_id} not found")))?;
+                let account_id = user.account_id();
+
+                let plan = self
+                    .accounts
+                    .fetch_plan(FetchAccountPlan { account_id })
+                    .await
+                    .map_err(|err| {
+                        ScriptsError::Storage(format!(
+                            "failed to fetch the plan of account {account_id}: {err}"
+                        ))
+                    })?;
+
+                let enabled = self.storage.count_enabled_for_account(account_id).await?;
+                if enabled >= u64::from(plan.max_scripts()) {
+                    return Err(ScriptsError::QuotaExceeded(format!(
+                        "account {account_id} already has {enabled} scripts enabled, the most its {} plan allows",
+                        plan.id()
+                    )));
+                }
+
+                self.storage
+                    .enable(user_id, script_id, self.clock_provider.now())
+                    .await
+            })
             .await
     }
 
@@ -176,9 +226,11 @@ impl ScriptsService for DefaultScriptsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::accounts::MockAccountsService;
+    use crate::domains::plans::FakePlan;
     use crate::domains::scripts::storage_sqlite::MockScriptsStorage;
     use crate::domains::scripts::{FakeScript, ScriptSettings};
-    use crate::domains::users::FakeUser;
+    use crate::domains::users::{FakeUser, MockUsersService, User};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
@@ -215,6 +267,8 @@ mod tests {
         // Run
         let created = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -259,6 +313,8 @@ mod tests {
         // Run
         let fetched = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -289,6 +345,8 @@ mod tests {
         // Run
         let fetched = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -301,19 +359,54 @@ mod tests {
         assert_eq!(fetched, None);
     }
 
+    /// Mocks resolving `user` to its account and the account to a plan
+    /// allowing `max_scripts` enabled scripts.
+    fn user_on_plan(user: &User, max_scripts: u32) -> (MockUsersService, MockAccountsService) {
+        let mut users = MockUsersService::new();
+        let mut accounts = MockAccountsService::new();
+
+        let returned = user.clone();
+        users
+            .expect_fetch_by_id()
+            .with(eq(FetchUserById { user_id: user.id() }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        let plan = FakePlan::new().with_max_scripts(max_scripts).build();
+        accounts
+            .expect_fetch_plan()
+            .with(eq(FetchAccountPlan {
+                account_id: user.account_id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(plan));
+
+        (users, accounts)
+    }
+
     #[tokio::test]
     async fn enables_a_script_for_a_user() {
         // Init
         let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
         let mut clock_provider = MockClockProvider::new();
+        let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
         let user = FakeUser::new().build();
         let script = FakeScript::new().build();
         let now = crate::testing::random_past_time();
+        let (users, accounts) = user_on_plan(&user, 5);
 
         // Mocks
+        storage
+            .expect_is_enabled()
+            .with(eq(user.id()), eq(script.id()))
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        storage
+            .expect_count_enabled_for_account()
+            .with(eq(user.account_id()))
+            .times(1)
+            .return_once(|_| Ok(4));
         clock_provider.expect_now().times(1).return_const(now);
         storage
             .expect_enable()
@@ -324,8 +417,85 @@ mod tests {
         // Run
         DefaultScriptsService::new(
             Arc::new(storage),
-            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(accounts),
+            Arc::new(MockUuidProvider::new()),
             Arc::new(clock_provider),
+            transactor.clone(),
+        )
+        .enable(user.id(), script.id())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn enabling_a_script_over_the_plans_limit_fails_with_quota_exceeded() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new().build();
+        let script = FakeScript::new().build();
+        let (users, accounts) = user_on_plan(&user, 5);
+
+        // Mocks
+        storage
+            .expect_is_enabled()
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        storage
+            .expect_count_enabled_for_account()
+            .times(1)
+            .return_once(|_| Ok(5));
+        // No `expect_enable()`: nothing must be enabled.
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users),
+            Arc::new(accounts),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            transactor.clone(),
+        )
+        .enable(user.id(), script.id())
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::QuotaExceeded(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn re_enabling_an_enabled_script_is_a_no_op_even_at_the_plans_limit() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let script = FakeScript::new().build();
+
+        // Mocks
+        // No users/accounts/count expectations: an already-enabled script
+        // short-circuits before the quota is even looked at.
+        storage
+            .expect_is_enabled()
+            .with(eq(user.id()), eq(script.id()))
+            .times(1)
+            .return_once(|_, _| Ok(true));
+
+        // Run
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
             Arc::new(FakeTransactor::new()),
         )
         .enable(user.id(), script.id())
@@ -354,6 +524,8 @@ mod tests {
         // Run
         DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -385,6 +557,8 @@ mod tests {
         // Run
         let listed = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -420,6 +594,8 @@ mod tests {
         // Run
         let listed = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -461,6 +637,8 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
         let updated = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             transactor.clone(),
@@ -506,6 +684,8 @@ mod tests {
         // Run
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -552,6 +732,8 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             transactor.clone(),
@@ -587,6 +769,8 @@ mod tests {
         // Run
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -620,6 +804,8 @@ mod tests {
         // Run
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -661,6 +847,8 @@ mod tests {
         // Run
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),

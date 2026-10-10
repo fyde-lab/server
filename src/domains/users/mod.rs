@@ -5,8 +5,8 @@ mod storage_sqlite;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, FetchByUsername, FinishChangePassword, FinishLogin, LoggedInUser, NewUser,
-    Role, StartChangePassword, StartLogin, StartRegistration, User,
+    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    LoggedInUser, NewUser, Role, StartChangePassword, StartLogin, StartRegistration, User,
 };
 pub use service::DefaultUsersService;
 pub use storage_sqlite::SqliteUsersStorage;
@@ -33,6 +33,8 @@ pub enum UsersError {
     NotFound,
     #[error("invalid input")]
     Validation(errors::Error),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
@@ -62,6 +64,10 @@ impl From<UsersError> for errors::Error {
             },
             UsersError::NotFound => errors::Error {
                 code: errors::ErrorType::NotFound,
+                details: None,
+            },
+            UsersError::QuotaExceeded(_) => errors::Error {
+                code: errors::ErrorType::Forbidden,
                 details: None,
             },
             UsersError::Storage(_) => errors::Error {
@@ -98,6 +104,9 @@ pub trait UsersService: Send + Sync {
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, input: FetchByUsername) -> Result<Option<User>>;
 
+    /// Fetches a user by id, or `None` if it doesn't exist.
+    async fn fetch_by_id(&self, input: FetchUserById) -> Result<Option<User>>;
+
     /// Computes the server's credential response for `input.username` from
     /// the client's serialized OPAQUE `CredentialRequest`, returning it
     /// alongside a `login_id` correlating this call with the matching
@@ -115,9 +124,13 @@ pub trait UsersService: Send + Sync {
     async fn finish_login(&self, input: FinishLogin) -> Result<LoggedInUser>;
 
     /// Atomically adds `input.delta_bytes` to `input.user_id`'s
-    /// [`User::total_size`]. Called by `changelog::DefaultService::record`
-    /// as each new entry is recorded, never computed by summing changelog
-    /// entries on read.
+    /// [`User::total_size`] and to its account's, after checking the
+    /// account's plan allows it (see
+    /// `accounts::AccountsService::reserve_size`): fails with
+    /// [`UsersError::QuotaExceeded`], adding nothing, if it doesn't, or
+    /// [`UsersError::NotFound`] if the user doesn't exist. Called by
+    /// `changelog::DefaultService::record` before each new entry is
+    /// recorded, never computed by summing changelog entries on read.
     async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()>;
 
     /// Computes the server's registration response for `input.user_id`'s

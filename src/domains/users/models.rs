@@ -85,6 +85,14 @@ pub struct FinishLogin {
     pub device_name: String,
 }
 
+/// Input to [`super::UsersService::fetch_by_id`]. Not validated: `user_id`
+/// comes from the caller's already-authenticated session (see
+/// `tools::auth`), not a request field.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct FetchUserById {
+    pub user_id: Uuid,
+}
+
 /// Input to [`super::UsersService::add_to_total_size`]. Not validated:
 /// `delta_bytes` is never client-supplied — it's
 /// `changelog::DefaultService::record`'s own count of bytes it just wrote,
@@ -221,9 +229,6 @@ impl User {
         self.created_at
     }
 
-    /// Only read by tests today — production code never needs a user's
-    /// account back.
-    #[cfg(test)]
     pub fn account_id(&self) -> Uuid {
         self.account_id
     }

@@ -90,7 +90,9 @@ pub(crate) fn random_past_time() -> SystemTime {
 /// its principal user id, so a user row inserted with `account_id = id`
 /// satisfies the `users.account_id` foreign key.
 pub(crate) async fn insert_fixture_account(pool: &sqlx::SqlitePool, id: Uuid) {
-    sqlx::query("INSERT INTO accounts (id, created_at, principal_user_id) VALUES (?, ?, ?)")
+    sqlx::query(
+        "INSERT INTO accounts (id, plan_id, created_at, principal_user_id) VALUES (?, 'free', ?, ?)",
+    )
         .bind(id.to_string())
         .bind(1_700_000_000_i64)
         .bind(id.to_string())

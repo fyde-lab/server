@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::domains::accounts::{AccountsService, NewAccount};
+use crate::domains::accounts::{AccountsError, AccountsService, NewAccount, ReserveSize};
 use crate::domains::errors::{self, ErrorsService};
+use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -15,9 +16,9 @@ use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    AddToTotalSize, FetchByUsername, FinishChangePassword, FinishLogin, LoggedInUser, NewUser,
-    Result, Role, StartChangePassword, StartLogin, StartRegistration, User, UsersError,
-    UsersService, storage_sqlite::UsersStorage,
+    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    LoggedInUser, NewUser, Result, Role, StartChangePassword, StartLogin, StartRegistration, User,
+    UsersError, UsersService, storage_sqlite::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -143,12 +144,12 @@ impl UsersService for DefaultUsersService {
         self.transactor
             .transaction(async {
                 // The very first account ever registered is promoted to
-                // admin.
+                // admin, and its account put on the admin plan.
                 let existing_users = self.storage.count().await?;
-                let role = if existing_users == 0 {
-                    Role::Admin
+                let (role, plan_id) = if existing_users == 0 {
+                    (Role::Admin, ADMIN_PLAN_ID)
                 } else {
-                    Role::User
+                    (Role::User, FREE_PLAN_ID)
                 };
 
                 // Every user belongs to an account, and a newly registered
@@ -161,6 +162,7 @@ impl UsersService for DefaultUsersService {
                     .accounts
                     .create(NewAccount {
                         principal_user_id: user_id,
+                        plan_id: plan_id.to_string(),
                     })
                     .await
                     .map_err(|err| {
@@ -199,6 +201,10 @@ impl UsersService for DefaultUsersService {
         validate(self.errors_service.as_ref(), &input)?;
 
         self.storage.fetch_by_username(&input.username).await
+    }
+
+    async fn fetch_by_id(&self, input: FetchUserById) -> Result<Option<User>> {
+        self.storage.fetch_by_id(input.user_id).await
     }
 
     async fn start_login(&self, input: StartLogin) -> Result<(String, Vec<u8>)> {
@@ -277,8 +283,39 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()> {
-        self.storage
-            .add_to_total_size(input.user_id, input.delta_bytes)
+        let AddToTotalSize {
+            user_id,
+            delta_bytes,
+        } = input;
+
+        // The account's reservation and the user's own total are updated
+        // together, so neither drifts from the other.
+        self.transactor
+            .transaction(async {
+                let user = self
+                    .storage
+                    .fetch_by_id(user_id)
+                    .await?
+                    .ok_or(UsersError::NotFound)?;
+
+                self.accounts
+                    .reserve_size(ReserveSize {
+                        account_id: user.account_id(),
+                        delta_bytes,
+                    })
+                    .await
+                    .map_err(|err| match err {
+                        AccountsError::SizeQuotaExceeded(message) => {
+                            UsersError::QuotaExceeded(message)
+                        }
+                        err => UsersError::Storage(format!(
+                            "failed to reserve {delta_bytes} bytes on account {}: {err}",
+                            user.account_id()
+                        )),
+                    })?;
+
+                self.storage.add_to_total_size(user_id, delta_bytes).await
+            })
             .await
     }
 
@@ -441,6 +478,7 @@ mod tests {
             .expect_create()
             .with(eq(NewAccount {
                 principal_user_id: user.id(),
+                plan_id: FREE_PLAN_ID.to_string(),
             }))
             .times(1)
             .return_once(move |_| Ok(created_account));
@@ -521,6 +559,7 @@ mod tests {
             .expect_create()
             .with(eq(NewAccount {
                 principal_user_id: user.id(),
+                plan_id: ADMIN_PLAN_ID.to_string(),
             }))
             .times(1)
             .return_once(move |_| Ok(created_account));
@@ -592,6 +631,7 @@ mod tests {
             .expect_create()
             .with(eq(NewAccount {
                 principal_user_id: user.id(),
+                plan_id: FREE_PLAN_ID.to_string(),
             }))
             .times(1)
             .return_once(move |_| Ok(created_account));
@@ -1223,28 +1263,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_to_total_size_delegates_to_storage() {
+    async fn add_to_total_size_reserves_the_size_on_the_users_account_first() {
         let mut storage = MockUsersStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let sessions = MockSessionsService::new();
-        let accounts = MockAccountsService::new();
-        let clock_provider = MockClockProvider::new();
-        let opaque = MockOpaqueServer::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
 
-        let user_id = uuid::Uuid::now_v7();
+        let user = FakeUser::new().build();
+        let user_id = user.id();
+        let account_id = user.account_id();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(move |_| Ok(Some(user)));
+        accounts
+            .expect_reserve_size()
+            .with(eq(ReserveSize {
+                account_id,
+                delta_bytes: 42,
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
         storage
             .expect_add_to_total_size()
             .with(eq(user_id), eq(42u64))
             .times(1)
             .return_once(|_, _| Ok(()));
 
-        service(
+        service_with_transactor(
             storage,
-            uuid_provider,
-            sessions,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
             accounts,
-            clock_provider,
-            opaque,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
         )
         .add_to_total_size(AddToTotalSize {
             user_id,
@@ -1252,6 +1305,100 @@ mod tests {
         })
         .await
         .unwrap();
+
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn add_to_total_size_fails_with_quota_exceeded_without_adding_anything() {
+        let mut storage = MockUsersStorage::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let user = FakeUser::new().build();
+        let user_id = user.id();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(user)));
+        accounts
+            .expect_reserve_size()
+            .times(1)
+            .return_once(|_| Err(AccountsError::SizeQuotaExceeded("full".to_string())));
+        // No `expect_add_to_total_size()`: the user's total must not move.
+
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            accounts,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
+        )
+        .add_to_total_size(AddToTotalSize {
+            user_id,
+            delta_bytes: 42,
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::QuotaExceeded(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn add_to_total_size_rejects_an_unknown_user_id() {
+        let mut storage = MockUsersStorage::new();
+
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .add_to_total_size(AddToTotalSize {
+            user_id: uuid::Uuid::now_v7(),
+            delta_bytes: 42,
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn fetches_a_user_by_id() {
+        let mut storage = MockUsersStorage::new();
+
+        let user = FakeUser::new().build();
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+
+        let fetched = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .fetch_by_id(FetchUserById { user_id: user.id() })
+        .await
+        .unwrap();
+
+        assert_eq!(fetched, Some(user));
     }
 
     #[tokio::test]

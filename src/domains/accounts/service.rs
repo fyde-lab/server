@@ -2,46 +2,82 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
+use crate::domains::plans::{FetchPlanById, Plan, PlansService};
+use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    Account, AccountsError, AccountsService, DeleteAccount, FetchAccountById, NewAccount, Plan,
-    Result, storage_sqlite::AccountsStorage,
+    Account, AccountsError, AccountsService, DeleteAccount, FetchAccountById, FetchAccountPlan,
+    NewAccount, ReserveSize, Result, storage_sqlite::AccountsStorage,
 };
 
-/// The default [`AccountsService`] implementation: generates account ids and
-/// applies the defaults every new account starts with, delegating
-/// persistence to an injected [`AccountsStorage`].
+/// The default [`AccountsService`] implementation: generates account ids,
+/// applies the defaults every new account starts with, and enforces each
+/// account's plan quotas, delegating persistence to an injected
+/// [`AccountsStorage`] (through an injected [`Transactor`] where several
+/// storage calls must be atomic) and plan lookups to an injected
+/// [`PlansService`].
 pub struct DefaultAccountsService {
     storage: Arc<dyn AccountsStorage>,
+    plans: Arc<dyn PlansService>,
     uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
+    transactor: Arc<dyn Transactor>,
 }
 
 impl DefaultAccountsService {
     pub fn new(
         storage: Arc<dyn AccountsStorage>,
+        plans: Arc<dyn PlansService>,
         uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
+        transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             storage,
+            plans,
             uuid_provider,
             clock_provider,
+            transactor,
         }
+    }
+
+    /// Resolves `account`'s plan. A missing plan is a storage error rather
+    /// than [`AccountsError::NotFound`]: `accounts.plan_id` is a foreign key
+    /// to `plans`, so it means the data is inconsistent, not that the
+    /// caller asked for something that doesn't exist.
+    async fn plan_of(&self, account: &Account) -> Result<Plan> {
+        self.plans
+            .fetch_by_id(FetchPlanById {
+                plan_id: account.plan_id.clone(),
+            })
+            .await
+            .map_err(|err| {
+                AccountsError::Storage(format!(
+                    "failed to fetch plan {} of account {}: {err}",
+                    account.plan_id, account.id
+                ))
+            })?
+            .ok_or_else(|| {
+                AccountsError::Storage(format!(
+                    "account {} references unknown plan {}",
+                    account.id, account.plan_id
+                ))
+            })
     }
 }
 
 #[async_trait]
 impl AccountsService for DefaultAccountsService {
     async fn create(&self, input: NewAccount) -> Result<Account> {
-        let NewAccount { principal_user_id } = input;
+        let NewAccount {
+            principal_user_id,
+            plan_id,
+        } = input;
 
         let account = Account {
             id: self.uuid_provider.generate(),
             total_size: 0,
-            max_size: None,
-            plan: Plan::default(),
+            plan_id,
             created_at: self.clock_provider.now(),
             principal_user_id,
         };
@@ -53,6 +89,49 @@ impl AccountsService for DefaultAccountsService {
 
     async fn fetch_by_id(&self, input: FetchAccountById) -> Result<Option<Account>> {
         self.storage.fetch_by_id(input.account_id).await
+    }
+
+    async fn fetch_plan(&self, input: FetchAccountPlan) -> Result<Plan> {
+        let account = self
+            .storage
+            .fetch_by_id(input.account_id)
+            .await?
+            .ok_or(AccountsError::NotFound)?;
+
+        self.plan_of(&account).await
+    }
+
+    async fn reserve_size(&self, input: ReserveSize) -> Result<()> {
+        let ReserveSize {
+            account_id,
+            delta_bytes,
+        } = input;
+
+        // Read-check-write in one transaction, so two concurrent
+        // reservations can't both pass the check against the same total.
+        self.transactor
+            .transaction(async {
+                let account = self
+                    .storage
+                    .fetch_by_id(account_id)
+                    .await?
+                    .ok_or(AccountsError::NotFound)?;
+                let plan = self.plan_of(&account).await?;
+
+                let new_total = account.total_size.saturating_add(delta_bytes);
+                if new_total > plan.max_size() {
+                    return Err(AccountsError::SizeQuotaExceeded(format!(
+                        "storing {delta_bytes} more bytes would bring account {account_id} to {new_total} bytes, over its {} plan's {}-byte limit",
+                        plan.id(),
+                        plan.max_size()
+                    )));
+                }
+
+                self.storage
+                    .add_to_total_size(account_id, delta_bytes)
+                    .await
+            })
+            .await
     }
 
     async fn delete(&self, input: DeleteAccount) -> Result<()> {
@@ -69,7 +148,9 @@ mod tests {
     use super::*;
     use crate::domains::accounts::FakeAccount;
     use crate::domains::accounts::storage_sqlite::MockAccountsStorage;
+    use crate::domains::plans::{FakePlan, MockPlansService, PlansError};
     use crate::tools::clock::MockClockProvider;
+    use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
     use uuid::Uuid;
@@ -79,15 +160,57 @@ mod tests {
         uuid_provider: MockUuidProvider,
         clock_provider: MockClockProvider,
     ) -> DefaultAccountsService {
-        DefaultAccountsService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
+        service_with_plans(
+            storage,
+            MockPlansService::new(),
+            uuid_provider,
+            clock_provider,
+            Arc::new(FakeTransactor::new()),
         )
     }
 
+    fn service_with_plans(
+        storage: MockAccountsStorage,
+        plans: MockPlansService,
+        uuid_provider: MockUuidProvider,
+        clock_provider: MockClockProvider,
+        transactor: Arc<FakeTransactor>,
+    ) -> DefaultAccountsService {
+        DefaultAccountsService::new(
+            Arc::new(storage),
+            Arc::new(plans),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+            transactor,
+        )
+    }
+
+    /// A storage mock returning `account` from `fetch_by_id`, and a plans
+    /// mock returning `plan` for `account`'s plan id.
+    fn account_on_plan(account: &Account, plan: &Plan) -> (MockAccountsStorage, MockPlansService) {
+        let mut storage = MockAccountsStorage::new();
+        let mut plans = MockPlansService::new();
+
+        let returned = account.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(account.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        let returned = plan.clone();
+        plans
+            .expect_fetch_by_id()
+            .with(eq(FetchPlanById {
+                plan_id: account.plan_id.clone(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+
+        (storage, plans)
+    }
+
     #[tokio::test]
-    async fn creates_a_free_account_with_no_limit_and_nothing_stored() {
+    async fn creates_an_account_on_the_given_plan_with_nothing_stored() {
         // Init
         let mut storage = MockAccountsStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
@@ -96,7 +219,7 @@ mod tests {
         // Variables
         let account = FakeAccount::new()
             .with_total_size(0)
-            .with_max_size(None)
+            .with_plan_id("basic")
             .build();
 
         // Mocks
@@ -118,13 +241,14 @@ mod tests {
         let created = service(storage, uuid_provider, clock_provider)
             .create(NewAccount {
                 principal_user_id: account.principal_user_id(),
+                plan_id: "basic".to_string(),
             })
             .await
             .unwrap();
 
         // Asserts
         assert_eq!(created, account);
-        assert_eq!(created.plan, Plan::Free);
+        assert_eq!(created.plan_id, "basic");
     }
 
     #[tokio::test]
@@ -152,6 +276,7 @@ mod tests {
         let err = service(storage, uuid_provider, clock_provider)
             .create(NewAccount {
                 principal_user_id: Uuid::now_v7(),
+                plan_id: "free".to_string(),
             })
             .await
             .unwrap_err();
@@ -209,6 +334,223 @@ mod tests {
 
         // Asserts
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn fetches_an_accounts_plan() {
+        // Init
+        let account = FakeAccount::new().build();
+        let plan = FakePlan::new().with_id(&account.plan_id).build();
+        let (storage, plans) = account_on_plan(&account, &plan);
+
+        // Run
+        let fetched = service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .fetch_plan(FetchAccountPlan {
+            account_id: account.id(),
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, plan);
+    }
+
+    #[tokio::test]
+    async fn fetching_the_plan_of_an_unknown_account_fails_with_not_found() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+
+        // Mocks
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .fetch_plan(FetchAccountPlan {
+                account_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn fetching_a_plan_that_doesnt_exist_fails_with_a_storage_error() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+        let mut plans = MockPlansService::new();
+
+        // Variables
+        let account = FakeAccount::new().build();
+
+        // Mocks
+        let returned = account.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        plans
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .fetch_plan(FetchAccountPlan {
+            account_id: account.id(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn fetching_a_plan_propagates_a_plans_failure() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+        let mut plans = MockPlansService::new();
+
+        // Variables
+        let account = FakeAccount::new().build();
+
+        // Mocks
+        let returned = account.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        plans
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Err(PlansError::Storage("boom".to_string())));
+
+        // Run
+        let err = service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .fetch_plan(FetchAccountPlan {
+            account_id: account.id(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn reserves_size_within_the_plans_limit() {
+        // Init
+        let account = FakeAccount::new().with_total_size(60).build();
+        let plan = FakePlan::new()
+            .with_id(&account.plan_id)
+            .with_max_size(100)
+            .build();
+        let (mut storage, plans) = account_on_plan(&account, &plan);
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Mocks
+        storage
+            .expect_add_to_total_size()
+            .with(eq(account.id()), eq(40))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        // Run
+        service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            transactor.clone(),
+        )
+        .reserve_size(ReserveSize {
+            account_id: account.id(),
+            delta_bytes: 40,
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn reserving_size_over_the_plans_limit_fails_without_reserving_anything() {
+        // Init
+        let account = FakeAccount::new().with_total_size(60).build();
+        let plan = FakePlan::new()
+            .with_id(&account.plan_id)
+            .with_max_size(100)
+            .build();
+        // No `expect_add_to_total_size()`: nothing must be reserved.
+        let (storage, plans) = account_on_plan(&account, &plan);
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Run
+        let err = service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            transactor.clone(),
+        )
+        .reserve_size(ReserveSize {
+            account_id: account.id(),
+            delta_bytes: 41,
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::SizeQuotaExceeded(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn reserving_size_for_an_unknown_account_fails_with_not_found() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+
+        // Mocks
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .reserve_size(ReserveSize {
+                account_id: Uuid::now_v7(),
+                delta_bytes: 1,
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::NotFound));
     }
 
     #[tokio::test]

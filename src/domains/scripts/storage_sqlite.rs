@@ -58,6 +58,13 @@ pub trait ScriptsStorage: Send + Sync {
     /// row untouched.
     async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()>;
 
+    /// Whether `user_id` currently has `script_id` enabled.
+    async fn is_enabled(&self, user_id: Uuid, script_id: Uuid) -> Result<bool>;
+
+    /// Counts the scripts currently enabled across every user belonging to
+    /// `account_id`.
+    async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64>;
+
     /// Removes the record of `user_id` having enabled `script_id`, if any.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
@@ -155,6 +162,33 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .map_err(storage_err)?;
 
         Ok(())
+    }
+
+    async fn is_enabled(&self, user_id: Uuid, script_id: Uuid) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = ? AND script_id = ?")
+            .bind(user_id.to_string())
+            .bind(script_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(storage_err)?;
+
+        Ok(row.is_some())
+    }
+
+    async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_scripts \
+             INNER JOIN users ON users.id = user_scripts.user_id \
+             WHERE users.account_id = ?",
+        )
+        .bind(account_id.to_string())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(storage_err)?;
+
+        Ok(count as u64)
     }
 
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
@@ -390,6 +424,73 @@ mod tests {
             .unwrap();
 
         assert!(is_enabled(&pool, user_id, script_id).await);
+    }
+
+    #[tokio::test]
+    async fn is_enabled_reflects_whether_a_script_is_enabled() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let script_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_script(&pool, script_id, user_id).await;
+
+        assert!(!storage.is_enabled(user_id, script_id).await.unwrap());
+
+        storage
+            .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        assert!(storage.is_enabled(user_id, script_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn counts_the_scripts_enabled_across_an_accounts_users() {
+        let (storage, pool) = storage().await;
+        // `insert_fixture_user` gives each user its own account, sharing its
+        // id; a second user is attached to the first one's account by hand.
+        let account_id = Uuid::now_v7();
+        let other_account_user_id = Uuid::now_v7();
+        insert_user(&pool, account_id).await;
+        insert_user(&pool, other_account_user_id).await;
+        let second_user_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES (?, ?, x'01', 1700000000, ?)",
+        )
+        .bind(second_user_id.to_string())
+        .bind(format!("user-{second_user_id}"))
+        .bind(account_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for user_id in [account_id, second_user_id, other_account_user_id] {
+            let script_id = Uuid::now_v7();
+            insert_script(&pool, script_id, user_id).await;
+            storage
+                .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            storage.count_enabled_for_account(account_id).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            storage
+                .count_enabled_for_account(other_account_user_id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            storage
+                .count_enabled_for_account(Uuid::now_v7())
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

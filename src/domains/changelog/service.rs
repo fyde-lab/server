@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
-use crate::domains::users::{AddToTotalSize, UsersService};
+use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
@@ -105,28 +105,38 @@ impl Service for DefaultService {
         let entry = self
             .transactor
             .transaction(async {
+                let size_byte = encrypted_content.len() as u64;
+
+                // Reserved before anything is written, so an entry that
+                // would take the user's account over its plan's size limit
+                // is rejected up front.
+                self.users
+                    .add_to_total_size(AddToTotalSize {
+                        user_id,
+                        delta_bytes: size_byte,
+                    })
+                    .await
+                    .map_err(|err| match err {
+                        UsersError::QuotaExceeded(message) => {
+                            ChangelogError::QuotaExceeded(message)
+                        }
+                        err => ChangelogError::Storage(format!(
+                            "failed to update user total size: {err}"
+                        )),
+                    })?;
+
                 let previous_id = self.storage.latest_id_for_user(user_id).await?;
 
                 // Must be time-ordered (UUIDv7) — see `ChangelogEntry::id`.
                 let entry = ChangelogEntry {
                     id: self.uuid_provider.generate(),
                     user_id,
-                    size_byte: encrypted_content.len() as u64,
+                    size_byte,
                     encrypted_content,
                     previous_id,
                 };
 
                 self.storage.insert(&entry).await?;
-
-                self.users
-                    .add_to_total_size(AddToTotalSize {
-                        user_id,
-                        delta_bytes: entry.size_byte,
-                    })
-                    .await
-                    .map_err(|err| {
-                        ChangelogError::Storage(format!("failed to update user total size: {err}"))
-                    })?;
 
                 Ok::<_, ChangelogError>(entry)
             })
@@ -243,8 +253,8 @@ mod tests {
     #[tokio::test]
     async fn rolls_back_and_broadcasts_nothing_if_the_total_size_cant_be_updated() {
         // Init
-        let mut storage = MockChangelogStorage::new();
-        let mut uuid_provider = MockUuidProvider::new();
+        let storage = MockChangelogStorage::new();
+        let uuid_provider = MockUuidProvider::new();
         let mut users = MockUsersService::new();
         let transactor = Arc::new(FakeTransactor::new());
 
@@ -252,15 +262,8 @@ mod tests {
         let entry = FakeChangelogEntry::new().build();
 
         // Mocks
-        storage
-            .expect_latest_id_for_user()
-            .times(1)
-            .return_once(|_| Ok(None));
-        uuid_provider
-            .expect_generate()
-            .times(1)
-            .return_const(entry.id());
-        storage.expect_insert().times(1).return_once(|_| Ok(()));
+        // No `expect_insert()`: the size is reserved before anything is
+        // written, so nothing is.
         users
             .expect_add_to_total_size()
             .times(1)
@@ -281,6 +284,46 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, ChangelogError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+        assert!(subscriber.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_an_entry_over_the_accounts_size_quota_without_writing_it() {
+        // Init
+        let storage = MockChangelogStorage::new();
+        let mut users = MockUsersService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let entry = FakeChangelogEntry::new().build();
+
+        // Mocks
+        // No `expect_insert()`: an entry over quota must never be written.
+        users
+            .expect_add_to_total_size()
+            .with(eq(AddToTotalSize {
+                user_id: entry.user_id(),
+                delta_bytes: entry.encrypted_content().len() as u64,
+            }))
+            .times(1)
+            .return_once(|_| Err(UsersError::QuotaExceeded("full".to_string())));
+
+        // Run
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(users),
+            transactor.clone(),
+        );
+        let mut subscriber = service.events.subscribe();
+        let err = service
+            .record(entry.user_id(), entry.encrypted_content().to_vec())
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ChangelogError::QuotaExceeded(_)));
         assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
         assert!(subscriber.try_recv().is_err());
     }

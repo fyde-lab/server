@@ -25,6 +25,8 @@ pub enum ChangelogError {
     Storage(String),
     #[error("subscriber fell behind and missed changelog entries: {0}")]
     Lagged(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, ChangelogError>;
@@ -44,7 +46,10 @@ pub trait Service: Send + Sync {
     /// [`ChangelogEntry::id`] for why it must be a UUIDv7 — and its
     /// [`ChangelogEntry::previous_id`], the id of the entry that preceded it
     /// for the same user. `user_id` is the id of the authenticated user
-    /// making the request, not supplied by the client.
+    /// making the request, not supplied by the client. Fails with
+    /// [`ChangelogError::QuotaExceeded`], recording nothing, if storing
+    /// `encrypted_content` would take the user's account over its plan's
+    /// size limit.
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
     /// Streams every entry with an id greater than or equal to `id`, oldest

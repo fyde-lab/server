@@ -27,6 +27,8 @@ pub enum ScriptsError {
     Forbidden,
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, ScriptsError>;
@@ -48,7 +50,9 @@ pub trait ScriptsService: Send + Sync {
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
 
     /// Enables `script_id` for `user_id`. Enabling an already-enabled
-    /// script is a no-op.
+    /// script is a no-op. Otherwise, fails with
+    /// [`ScriptsError::QuotaExceeded`] if `user_id`'s account already has
+    /// as many scripts enabled as its plan allows.
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
     /// Disables `script_id` for `user_id`. Disabling a script that isn't

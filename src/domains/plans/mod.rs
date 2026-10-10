@@ -1,0 +1,34 @@
+mod models;
+mod service;
+mod storage_sqlite;
+
+#[cfg(test)]
+pub(crate) use models::FakePlan;
+pub use models::{ADMIN_PLAN_ID, FREE_PLAN_ID, FetchPlanById, Plan};
+pub use service::DefaultPlansService;
+pub use storage_sqlite::SqlitePlansStorage;
+
+use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlansError {
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+pub type Result<T> = std::result::Result<T, PlansError>;
+
+/// Exposes the subscription plans (free, basic, ...) accounts can be on,
+/// each bounding its accounts' quotas: users, enabled scripts, and stored
+/// size.
+///
+/// Not exposed as its own gRPC service: plans are only read in-process, by
+/// `accounts` resolving an account's quotas.
+#[cfg_attr(test, automock)]
+#[async_trait]
+pub trait PlansService: Send + Sync {
+    /// Fetches a plan by id, or `None` if it doesn't exist.
+    async fn fetch_by_id(&self, input: FetchPlanById) -> Result<Option<Plan>>;
+}

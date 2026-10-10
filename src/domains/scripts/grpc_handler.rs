@@ -97,7 +97,9 @@ impl ScriptsServiceTrait for GrpcService {
     }
 
     /// Enables `script_id` for the authenticated user. Enabling an
-    /// already-enabled script is a no-op.
+    /// already-enabled script is a no-op. Fails with RESOURCE_EXHAUSTED if
+    /// the user's account already has as many scripts enabled as its plan
+    /// allows.
     async fn enable_script(
         &self,
         request: Request<EnableScriptRequest>,
@@ -108,9 +110,14 @@ impl ScriptsServiceTrait for GrpcService {
         self.service
             .enable(user_id, script_id)
             .await
-            .map_err(|err| {
-                tracing::error!("failed to enable script {script_id} for user {user_id}: {err}");
-                Status::internal("failed to enable script")
+            .map_err(|err| match err {
+                ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
+                err => {
+                    tracing::error!(
+                        "failed to enable script {script_id} for user {user_id}: {err}"
+                    );
+                    Status::internal("failed to enable script")
+                }
             })?;
 
         Ok(Response::new(EnableScriptResponse {}))
@@ -171,7 +178,7 @@ impl ScriptsServiceTrait for GrpcService {
                     Status::permission_denied("user is not the owner of this script")
                 }
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
-                ScriptsError::Storage(err) => {
+                err @ (ScriptsError::Storage(_) | ScriptsError::QuotaExceeded(_)) => {
                     tracing::error!("failed to update script {id}: {err}");
                     Status::internal("failed to update script")
                 }
@@ -249,23 +256,55 @@ impl From<Script> for proto::Script {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::accounts::{DefaultAccountsService, SqliteAccountsStorage};
+    use crate::domains::plans::{DefaultPlansService, SqlitePlansStorage};
     use crate::domains::scripts::{DefaultScriptsService, SqliteScriptsStorage};
     use crate::domains::sessions::FakeSession;
+    use crate::domains::users::{FakeUser, MockUsersService};
     use crate::tools::clock::DefaultClockProvider;
-    use crate::tools::transactor::SqliteTransactor;
+    use crate::tools::transactor::{SqliteTransactor, Transactor};
     use crate::tools::uuid::DefaultUuidProvider;
 
     async fn grpc_service() -> (GrpcService, sqlx::SqlitePool) {
         let pool = crate::tools::sqlite::connect("sqlite::memory:")
             .await
             .unwrap();
+        let transactor: Arc<dyn Transactor> = Arc::new(SqliteTransactor::new(pool.clone()));
+
+        // Real accounts and plans, so quotas come from the seeded plans. A
+        // mocked `UsersService` stands in for the real one (which would
+        // drag in OPAQUE setup), resolving every user to the fixture
+        // account `insert_user` gives it, sharing its id.
+        let mut users = MockUsersService::new();
+        users.expect_fetch_by_id().returning(|input| {
+            Ok(Some(
+                FakeUser::new()
+                    .with_id(input.user_id)
+                    .with_account_id(input.user_id)
+                    .build(),
+            ))
+        });
+        let accounts = DefaultAccountsService::new(
+            Arc::new(SqliteAccountsStorage::new(
+                pool.clone(),
+                Arc::new(DefaultUuidProvider),
+            )),
+            Arc::new(DefaultPlansService::new(Arc::new(SqlitePlansStorage::new(
+                pool.clone(),
+            )))),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(DefaultClockProvider),
+            transactor.clone(),
+        );
 
         let storage = SqliteScriptsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
         let service: Arc<dyn ScriptsService> = Arc::new(DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(users),
+            Arc::new(accounts),
             Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
-            Arc::new(SqliteTransactor::new(pool.clone())),
+            transactor,
         ));
 
         (GrpcService { service }, pool)
@@ -413,6 +452,59 @@ mod tests {
         });
         disable_request.extensions_mut().insert(session);
         grpc.disable_script(disable_request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enabling_more_scripts_than_the_free_plan_allows_is_resource_exhausted() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut script_ids = Vec::new();
+        for _ in 0..6 {
+            let mut create_request = Request::new(CreateScriptRequest {
+                name: "My Script".to_string(),
+                is_public: false,
+                icon: vec![],
+                script: "echo hello".to_string(),
+                description: String::new(),
+                short_description: String::new(),
+                allowed_domains: Vec::new(),
+                r#type: "parser".to_string(),
+                parameters: Default::default(),
+            });
+            create_request.extensions_mut().insert(session.clone());
+            script_ids.push(
+                grpc.create_script(create_request)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .script
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        let enable = |script_id: String| {
+            let mut request = Request::new(EnableScriptRequest { script_id });
+            request.extensions_mut().insert(session.clone());
+            request
+        };
+
+        // The free plan allows 5 enabled scripts.
+        for script_id in &script_ids[..5] {
+            grpc.enable_script(enable(script_id.clone())).await.unwrap();
+        }
+        let status = grpc
+            .enable_script(enable(script_ids[5].clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+
+        // Re-enabling one already enabled is still a no-op, not refused.
+        grpc.enable_script(enable(script_ids[0].clone()))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -38,7 +38,8 @@ fn is_foreign_key_violation(err: &sqlx::Error) -> bool {
 }
 
 /// Low-level persistence operations for accounts, independent of any
-/// business logic (id/timestamp generation, plan defaults, ...).
+/// business logic (id/timestamp generation, plan defaults, quota checks,
+/// ...).
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait AccountsStorage: Send + Sync {
@@ -47,6 +48,10 @@ pub trait AccountsStorage: Send + Sync {
 
     /// Fetches an account by id, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, account_id: Uuid) -> Result<Option<Account>>;
+
+    /// Adds `delta_bytes` to `account_id`'s `total_size`, unconditionally:
+    /// checking it against the account's plan is the service's job.
+    async fn add_to_total_size(&self, account_id: Uuid, delta_bytes: u64) -> Result<()>;
 
     /// Deletes the account matching `account_id`, returning whether an
     /// account was actually deleted. Fails with [`AccountsError::HasUsers`]
@@ -87,12 +92,11 @@ impl AccountsStorage for SqliteAccountsStorage {
     async fn insert(&self, account: &Account) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO accounts (id, total_size, max_size, plan, created_at, principal_user_id) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO accounts (id, total_size, plan_id, created_at, principal_user_id) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(account.id.to_string())
         .bind(account.total_size as i64)
-        .bind(account.max_size.map(|max_size| max_size as i64))
-        .bind(account.plan.to_string())
+        .bind(&account.plan_id)
         .bind(to_unix_secs(account.created_at)?)
         .bind(account.principal_user_id.to_string())
         .execute(&mut *conn)
@@ -105,7 +109,7 @@ impl AccountsStorage for SqliteAccountsStorage {
     async fn fetch_by_id(&self, account_id: Uuid) -> Result<Option<Account>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, total_size, max_size, plan, created_at, principal_user_id FROM accounts WHERE id = ?",
+            "SELECT id, total_size, plan_id, created_at, principal_user_id FROM accounts WHERE id = ?",
         )
         .bind(account_id.to_string())
         .fetch_optional(&mut *conn)
@@ -117,6 +121,18 @@ impl AccountsStorage for SqliteAccountsStorage {
         };
 
         Ok(Some(self.row_to_account(row)?))
+    }
+
+    async fn add_to_total_size(&self, account_id: Uuid, delta_bytes: u64) -> Result<()> {
+        let mut conn = self.connection().await?;
+        sqlx::query("UPDATE accounts SET total_size = total_size + ? WHERE id = ?")
+            .bind(delta_bytes as i64)
+            .bind(account_id.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| storage_err("failed to update account total size", err))?;
+
+        Ok(())
     }
 
     async fn delete(&self, account_id: Uuid) -> Result<bool> {
@@ -143,8 +159,6 @@ impl SqliteAccountsStorage {
 
         let id: String = row.try_get("id").map_err(decode_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(decode_err)?;
-        let max_size: Option<i64> = row.try_get("max_size").map_err(decode_err)?;
-        let plan: String = row.try_get("plan").map_err(decode_err)?;
         let principal_user_id: String = row.try_get("principal_user_id").map_err(decode_err)?;
         Ok(Account {
             id: self
@@ -152,10 +166,7 @@ impl SqliteAccountsStorage {
                 .parse(&id)
                 .map_err(|err| storage_err("failed to parse account id", err))?,
             total_size: total_size as u64,
-            max_size: max_size.map(|max_size| max_size as u64),
-            plan: plan
-                .parse()
-                .map_err(|err| storage_err("failed to parse account plan", err))?,
+            plan_id: row.try_get("plan_id").map_err(decode_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(decode_err)?),
             principal_user_id: self
                 .uuid_provider
@@ -180,10 +191,13 @@ mod tests {
     }
 
     /// Strips sub-second precision, which the `created_at` column doesn't
-    /// keep, so a round-tripped account compares equal to the original.
+    /// keep, so a round-tripped account compares equal to the original, and
+    /// uses a plan the migrations seed, which `plan_id`'s foreign key
+    /// requires.
     fn account() -> Account {
         FakeAccount::new()
             .with_created_at(from_unix_secs(1_700_000_000))
+            .with_plan_id("free")
             .build()
     }
 
@@ -200,17 +214,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trips_an_account_without_a_max_size() {
+    async fn round_trips_an_accounts_plan() {
         let (storage, _pool) = storage().await;
         let account = FakeAccount::new()
             .with_created_at(from_unix_secs(1_700_000_000))
-            .with_max_size(None)
+            .with_plan_id("basic")
             .build();
 
         storage.insert(&account).await.unwrap();
 
         let fetched = storage.fetch_by_id(account.id).await.unwrap().unwrap();
-        assert_eq!(fetched.max_size, None);
+        assert_eq!(fetched.plan_id, "basic");
+    }
+
+    #[tokio::test]
+    async fn rejects_an_account_on_an_unknown_plan() {
+        let (storage, _pool) = storage().await;
+        let account = FakeAccount::new()
+            .with_created_at(from_unix_secs(1_700_000_000))
+            .with_plan_id("gold")
+            .build();
+
+        let err = storage.insert(&account).await.unwrap_err();
+
+        assert!(matches!(err, AccountsError::Storage(_)));
+        assert_eq!(storage.fetch_by_id(account.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn add_to_total_size_accumulates_across_calls() {
+        let (storage, _pool) = storage().await;
+        let account = FakeAccount::new()
+            .with_created_at(from_unix_secs(1_700_000_000))
+            .with_plan_id("free")
+            .with_total_size(0)
+            .build();
+        storage.insert(&account).await.unwrap();
+
+        storage.add_to_total_size(account.id, 10).await.unwrap();
+        storage.add_to_total_size(account.id, 32).await.unwrap();
+
+        let fetched = storage.fetch_by_id(account.id).await.unwrap().unwrap();
+        assert_eq!(fetched.total_size, 42);
     }
 
     #[tokio::test]

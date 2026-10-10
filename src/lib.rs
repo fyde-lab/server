@@ -12,6 +12,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use domains::accounts::{self, DefaultAccountsService, SqliteAccountsStorage};
 use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
+use domains::plans::{self, DefaultPlansService, SqlitePlansStorage};
 use domains::scripts::{self, DefaultScriptsService, SqliteScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, SqliteSessionsStorage};
 use domains::status;
@@ -53,12 +54,18 @@ async fn serve(
             clock_provider.clone(),
         ));
 
+    let plans_storage = SqlitePlansStorage::new(pool.clone());
+    let plans_service: Arc<dyn plans::PlansService> =
+        Arc::new(DefaultPlansService::new(Arc::new(plans_storage)));
+
     let accounts_storage = SqliteAccountsStorage::new(pool.clone(), uuid_provider.clone());
     let accounts_service: Arc<dyn accounts::AccountsService> =
         Arc::new(DefaultAccountsService::new(
             Arc::new(accounts_storage),
+            plans_service,
             uuid_provider.clone(),
             clock_provider.clone(),
+            transactor.clone(),
         ));
 
     let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
@@ -68,7 +75,7 @@ async fn serve(
         Arc::new(users_storage),
         uuid_provider.clone(),
         sessions_service.clone(),
-        accounts_service,
+        accounts_service.clone(),
         clock_provider.clone(),
         opaque,
         errors_service.clone(),
@@ -86,6 +93,8 @@ async fn serve(
     let scripts_storage = SqliteScriptsStorage::new(pool, uuid_provider.clone());
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
+        users_service.clone(),
+        accounts_service,
         uuid_provider,
         clock_provider,
         transactor,
