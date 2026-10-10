@@ -123,11 +123,10 @@ impl UsersService for DefaultUsersService {
             .registration_finish(&opaque_upload)
             .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
-        // The very first account ever registered is promoted to admin.
-        // Racing this against a concurrent registration could in principle
-        // let two accounts both see a count of 0, but `UsersStorage`'s pool
-        // is capped at a single connection, so in practice every call here
-        // is already serialized.
+        // The very first account ever registered is promoted to admin. Not
+        // guarded against races: the single-connection pool serializes each
+        // query, not this count-then-insert pair, so two concurrent first
+        // registrations could in principle both see a count of 0.
         let existing_users = self.storage.count().await?;
         let role = if existing_users == 0 {
             Role::Admin

@@ -134,9 +134,12 @@ impl From<std::borrow::Cow<'_, str>> for ErrorCode {
     }
 }
 
-/// Validates `input` and, if it fails, turns the resulting `validator`
-/// validation error into a message safe to show `user`.
+/// Turns `validator` results into sanitized, user-facing [`Error`]s, and
+/// those into the `tonic::Status` sent back to a client.
 pub trait ErrorsService: Send + Sync {
+    /// Validates `input`. Always returns an [`ErrorType::Validation`] error
+    /// carrying an [`ErrorDetails::ValidationError`] list, which is empty
+    /// when `input` is valid.
     fn validate(&self, input: &dyn validator::Validate) -> Error;
 
     /// Converts a sanitized [`Error`] into the `tonic::Status` sent back to

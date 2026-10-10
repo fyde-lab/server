@@ -11,11 +11,10 @@ use tonic_health::server::{HealthReporter, HealthService};
 ///
 /// Reports the overall server status (the well-known empty service name)
 /// as `Serving` unconditionally: this server has no per-domain health
-/// state to aggregate yet, so nothing here ever calls
-/// `HealthReporter::set_not_serving`. The one thing worth noting is that
-/// `HealthReporter::new`, called here, defaults the overall status to
-/// `Serving` already — nothing else needs to run for this to hold from
-/// the moment the server starts accepting connections.
+/// state to aggregate yet, so nothing ever calls
+/// `HealthReporter::set_not_serving`. `HealthReporter::new` already defaults
+/// the overall status to `Serving`, so this holds from the moment the
+/// server starts accepting connections.
 pub fn server() -> HealthServer<impl Health> {
     let reporter = HealthReporter::new();
     HealthServer::new(HealthService::from_health_reporter(reporter))

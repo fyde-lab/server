@@ -2,7 +2,8 @@ use uuid::Uuid;
 
 use super::{Result, UuidError, UuidProvider};
 
-/// [`UuidProvider`] implementation backed by [`uuid::Uuid`].
+/// [`UuidProvider`] implementation backed by [`uuid::Uuid`], generating
+/// time-ordered (v7) UUIDs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultUuidProvider;
 

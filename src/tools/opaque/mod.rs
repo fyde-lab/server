@@ -26,10 +26,9 @@ pub type Result<T> = std::result::Result<T, OpaqueError>;
 /// method takes and returns serialized protocol messages (`Vec<u8>`) rather
 /// than typed `opaque-ke` values, keeping this trait free of that crate's
 /// generic ciphersuite machinery and object-safe for `Arc<dyn OpaqueServer>`.
-/// Synchronous, not `#[async_trait]`: unlike Argon2 password hashing (which
-/// this replaces), none of these operations are CPU-heavy enough to be
-/// worth offloading to a blocking thread — key stretching, the one
-/// deliberately expensive OPAQUE operation, only ever happens client-side.
+/// Synchronous, not `#[async_trait]`: none of these operations are CPU-heavy
+/// enough to be worth offloading to a blocking thread — key stretching, the
+/// one deliberately expensive OPAQUE operation, only ever happens client-side.
 #[cfg_attr(test, automock)]
 pub trait OpaqueServer: Send + Sync {
     /// Computes the server's registration response for `credential_identifier`

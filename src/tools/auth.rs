@@ -27,7 +27,7 @@ const UNAUTHENTICATED_PATHS: [&str; 6] = [
 ];
 
 /// Authenticates every gRPC call against an active session before it
-/// reaches its handler. Wired into the server once, in `main.rs`, via
+/// reaches its handler. Wired into the server once, in `lib.rs`'s `serve`, via
 /// [`tonic::transport::Server::layer`] — individual `grpc_handler.rs` files
 /// never authenticate a call themselves.
 #[derive(Clone)]

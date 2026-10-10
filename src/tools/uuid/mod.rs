@@ -18,7 +18,7 @@ pub type Result<T> = std::result::Result<T, UuidError>;
 /// deterministic test double instead of depending on `uuid::Uuid` directly.
 #[cfg_attr(test, automock)]
 pub trait UuidProvider: Send + Sync {
-    /// Generates a new, random UUID.
+    /// Generates a new, unique UUID.
     fn generate(&self) -> Uuid;
 
     /// Parses a UUID from its canonical string representation.

@@ -19,7 +19,7 @@ use proto::{
 /// Builds the gRPC server for the changelog API. `service` is the sole
 /// dependency: authentication is handled once for every RPC, in every
 /// domain, by the `tools::auth::AuthLayer` middleware wired into the
-/// transport server in `main.rs` — not here.
+/// transport server in `lib.rs` — not here.
 pub fn server(service: Arc<dyn Service>) -> ChangelogServiceServer<impl ChangelogServiceTrait> {
     ChangelogServiceServer::new(GrpcService { service })
 }

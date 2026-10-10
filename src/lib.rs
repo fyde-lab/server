@@ -104,23 +104,19 @@ pub async fn run(
 }
 
 /// Starts a real server, backed by a private in-memory SQLite database, on
-/// an OS-assigned localhost port. For integration tests (see `tests/`) that
-/// need to drive a full server — auth middleware, real SQLite storage, real
-/// OPAQUE crypto — over the network through `fyde-sdk`, rather than
-/// in-process against a bare `Service` impl.
+/// an OS-assigned localhost port. For `../sdk`'s end-to-end tests
+/// (`../sdk/tests/`), which drive a full server — auth middleware, real
+/// SQLite storage, real OPAQUE crypto — over the network through
+/// `fyde-sdk`, rather than in-process against a bare `Service` impl.
 ///
-/// Runs on its own dedicated OS thread with its own `tokio` runtime, rather
-/// than being spawned onto the caller's, deliberately: `#[tokio::test]`
-/// gives each test function a fresh runtime that's torn down when that test
-/// returns, which would abort a server task spawned onto it — and this is
-/// meant to be started once (behind a `OnceLock`, see `tests/common/mod.rs`)
-/// and shared by every test in a binary. Blocks the calling thread only
-/// until the server is bound and ready to accept connections, then returns
-/// its base URL (`http://127.0.0.1:<port>`); the dedicated thread — and the
-/// server — then keep running for the rest of the process's life. Each call
-/// gets its own isolated in-memory database and thread; the dedicated
-/// thread panics (taking down the process) if the server ever stops, which
-/// it never should for the lifetime of a test binary.
+/// Runs on its own dedicated OS thread with its own `tokio` runtime rather
+/// than being spawned onto the caller's: `#[tokio::test]` tears down its
+/// runtime when the test returns, which would abort a server task spawned
+/// onto it. Blocks the calling thread only until the server is bound, then
+/// returns its base URL (`http://127.0.0.1:<port>`); the thread and server
+/// keep running for the rest of the process's life. Each call gets its own
+/// isolated in-memory database and thread; the thread panics (taking down
+/// the process) if the server ever stops.
 pub fn spawn_test_server() -> String {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
 

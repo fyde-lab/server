@@ -38,7 +38,7 @@ impl From<Role> for ProtoRole {
 ///
 /// `start_registration`, `finish_registration`, `start_login` and
 /// `finish_login` are exempt from the `tools::auth::AuthLayer` middleware
-/// wired into the transport server in `main.rs` (see that module's
+/// wired into the transport server in `lib.rs` (see `tools::auth`'s
 /// `authenticate` for the exception itself): they're how a caller
 /// establishes a session in the first place, so requiring one would be
 /// circular. `logout` reads the session the middleware already authenticated

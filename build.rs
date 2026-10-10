@@ -20,12 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::compile_protos(proto_dir.join("changelog/v1/changelog.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("scripts/v1/scripts.proto"))?;
 
-    // Deliberately no `cargo:rerun-if-changed` here: the protos come from the BSR module
-    // above, not from any local file, so there's nothing for Cargo to watch — emitting
-    // `rerun-if-changed=build.rs` made Cargo treat a build with unchanged source as fully
-    // cached and skip re-fetching, silently compiling against a stale schema whenever the
-    // BSR module moved on without this file changing. Emitting no rerun-if directive at all
-    // keeps Cargo's default of always rerunning this build script.
+    // Deliberately no `cargo:rerun-if-changed`: the protos come from the BSR, not a local
+    // file, so there's nothing for Cargo to watch. Emitting `rerun-if-changed=build.rs`
+    // made Cargo skip this script on unchanged source and silently compile against a stale
+    // schema whenever the BSR module moved on. With no directive, Cargo always reruns it.
 
     Ok(())
 }

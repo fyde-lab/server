@@ -160,8 +160,8 @@ impl std::str::FromStr for Role {
 pub struct User {
     pub(super) id: Uuid,
     pub(super) username: String,
-    /// The account's OPAQUE registration record (an `opaque-ke`
-    /// `RegistrationUpload`, serialized), persisted in place of a password
+    /// The account's OPAQUE registration record (a serialized `opaque-ke`
+    /// `ServerRegistration`, wrapping the client's `RegistrationUpload`), persisted in place of a password
     /// hash. Opaque to the server: never inspected outside the OPAQUE
     /// protocol exchange itself, which only ever needs it as an opaque
     /// blob — see [`crate::tools::opaque`].
@@ -204,8 +204,8 @@ impl User {
         &self.encrypted_master_key
     }
 
-    /// Read by `errors::i18n::localize` to translate a validation error's
-    /// message into the user's preferred language.
+    /// Read by `errors::service` to localize a validation error's message
+    /// into the user's preferred language.
     pub fn language(&self) -> &LanguageIdentifier {
         &self.language
     }

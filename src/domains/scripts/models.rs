@@ -112,8 +112,8 @@ impl Script {
         &self.script
     }
 
-    /// Only read by test fixtures today — not yet exposed over gRPC, so
-    /// production code never needs it back.
+    /// Only read by test fixtures today — production code only needs
+    /// [`Self::allowed_domains`], never the whole settings back.
     #[cfg(test)]
     pub fn settings(&self) -> &ScriptSettings {
         &self.settings

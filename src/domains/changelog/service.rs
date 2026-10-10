@@ -15,11 +15,11 @@ use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::Cha
 /// before the slowest one starts missing entries.
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 
-/// The page size used internally by [`Service::list_since`] when the caller
-/// doesn't specify one.
+/// The page size [`DefaultService::list_since`] uses when given a `limit`
+/// of `0`.
 const DEFAULT_PAGE_SIZE: u32 = 100;
 
-/// The largest page size [`Service::list_since`] will honor.
+/// The largest page size [`DefaultService::list_since`] will honor.
 const MAX_PAGE_SIZE: u32 = 1000;
 
 /// The default [`Service`] implementation: generates each entry's id and
@@ -72,9 +72,8 @@ impl DefaultService {
     /// Lists up to `limit` entries with an id greater than or equal to
     /// `id`, oldest first, or from the beginning of the changelog when `id`
     /// is `None`. Used internally by [`Self::consume_since`] to build its
-    /// replay portion; unlike the old client-facing `ListEventsSince` RPC,
-    /// an `id` that doesn't (yet) exist is not an error, it just yields
-    /// nothing. `limit` of `0` falls back to [`DEFAULT_PAGE_SIZE`].
+    /// replay portion. An `id` that doesn't (yet) exist is not an error, it
+    /// just yields nothing. `limit` of `0` falls back to [`DEFAULT_PAGE_SIZE`].
     async fn list_since(&self, id: Option<Uuid>, limit: u32) -> Result<Vec<ChangelogEntry>> {
         let limit = match limit {
             0 => DEFAULT_PAGE_SIZE,
@@ -88,18 +87,13 @@ impl DefaultService {
 #[async_trait]
 impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
-        // Held across the latest-id read and the insert below so two
-        // concurrent calls for this user can't both read the same latest
-        // id — see `record_locks`.
+        // Held across the latest-id read and the insert — see `record_locks`.
         let lock = self.record_lock_for_user(user_id).await;
         let guard = lock.lock().await;
 
         let previous_id = self.storage.latest_id_for_user(user_id).await?;
 
-        // `consume_since`'s replay/pagination relies on id order matching
-        // insertion order, so `uuid_provider` MUST generate a UUIDv7 (or
-        // another strictly time-ordered id) — see `ChangelogEntry::id`.
-        // `DefaultUuidProvider` satisfies this via `Uuid::now_v7()`.
+        // Must be time-ordered (UUIDv7) — see `ChangelogEntry::id`.
         let entry = ChangelogEntry {
             id: self.uuid_provider.generate(),
             user_id,

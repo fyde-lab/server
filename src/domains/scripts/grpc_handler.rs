@@ -21,7 +21,7 @@ use proto::{
 /// Builds the gRPC server for the scripts API. `service` is the sole
 /// dependency: authentication is handled once for every RPC, in every
 /// domain, by the `tools::auth::AuthLayer` middleware wired into the
-/// transport server in `main.rs` — not here.
+/// transport server in `lib.rs` — not here.
 pub fn server(service: Arc<dyn ScriptsService>) -> ScriptsServiceServer<impl ScriptsServiceTrait> {
     ScriptsServiceServer::new(GrpcService { service })
 }

@@ -114,10 +114,10 @@ mod tests {
     }
 
     /// Drives a full client-side registration against `server`, returning
-    /// the opaque record the server would persist. Uses the default (no
-    /// key-stretching) client parameters, since key stretching is a
-    /// client-only concern this module never touches — see
-    /// `FydeCipherSuite`'s doc comment.
+    /// the opaque record the server would persist. Uses `opaque-ke`'s default
+    /// client parameters (`Argon2::default()` as the KSF) rather than the
+    /// SDK's tuned ones: key stretching is a client-only concern this module
+    /// never touches — see `FydeCipherSuite`'s doc comment.
     fn register(server: &DefaultOpaqueServer, username: &str, password: &str) -> Vec<u8> {
         let mut rng = OsRng;
         let start =
