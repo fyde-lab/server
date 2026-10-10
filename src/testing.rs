@@ -85,3 +85,34 @@ pub(crate) fn random_language() -> String {
 pub(crate) fn random_past_time() -> SystemTime {
     SystemTime::now() - std::time::Duration::from_secs(random_u64(30 * 24 * 60 * 60))
 }
+
+/// Inserts a fixture `accounts` row with `id` as both the account id and
+/// its principal user id, so a user row inserted with `account_id = id`
+/// satisfies the `users.account_id` foreign key.
+pub(crate) async fn insert_fixture_account(pool: &sqlx::SqlitePool, id: Uuid) {
+    sqlx::query("INSERT INTO accounts (id, created_at, principal_user_id) VALUES (?, ?, ?)")
+        .bind(id.to_string())
+        .bind(1_700_000_000_i64)
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Inserts a fixture `users` row (and the account it belongs to, sharing its
+/// id), so rows in other tables referencing user `id` satisfy their
+/// `user_id` foreign key.
+pub(crate) async fn insert_fixture_user(pool: &sqlx::SqlitePool, id: Uuid) {
+    insert_fixture_account(pool, id).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(format!("user-{id}"))
+    .bind(vec![1u8, 2, 3])
+    .bind(1_700_000_000_i64)
+    .bind(id.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}

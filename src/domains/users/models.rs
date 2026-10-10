@@ -179,6 +179,10 @@ pub struct User {
     pub(super) language: LanguageIdentifier,
     pub(super) created_at: SystemTime,
     pub(super) role: Role,
+    /// The account this user belongs to. Every user has exactly one,
+    /// created alongside it at registration when the user is the account's
+    /// principal (see [`super::UsersService::finish_registration`]).
+    pub(super) account_id: Uuid,
 }
 
 impl User {
@@ -215,6 +219,13 @@ impl User {
     #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
+    }
+
+    /// Only read by tests today — production code never needs a user's
+    /// account back.
+    #[cfg(test)]
+    pub fn account_id(&self) -> Uuid {
+        self.account_id
     }
 }
 
@@ -277,6 +288,7 @@ impl FakeUser {
                     .expect("random_language must produce a well-formed BCP 47 tag"),
                 created_at: crate::testing::random_past_time(),
                 role: Role::User,
+                account_id: Uuid::now_v7(),
             },
         }
     }
@@ -320,6 +332,11 @@ impl FakeUser {
 
     pub fn with_role(mut self, role: Role) -> Self {
         self.user.role = role;
+        self
+    }
+
+    pub fn with_account_id(mut self, account_id: Uuid) -> Self {
+        self.user.account_id = account_id;
         self
     }
 
@@ -390,6 +407,7 @@ mod tests {
     #[test]
     fn fake_user_with_methods_override_defaults() {
         let id = Uuid::now_v7();
+        let account_id = Uuid::now_v7();
         let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let user = FakeUser::new()
@@ -400,6 +418,7 @@ mod tests {
             .with_total_size(42)
             .with_language("fr")
             .with_created_at(created_at)
+            .with_account_id(account_id)
             .build();
 
         assert_eq!(
@@ -413,6 +432,7 @@ mod tests {
                 language: "fr".parse().unwrap(),
                 created_at,
                 role: Role::User,
+                account_id,
             }
         );
     }

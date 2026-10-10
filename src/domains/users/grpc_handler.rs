@@ -89,6 +89,7 @@ fn anonymous_user() -> User {
         language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
         created_at: std::time::UNIX_EPOCH,
         role: Role::User,
+        account_id: Uuid::nil(),
     }
 }
 
@@ -327,6 +328,9 @@ mod tests {
     };
 
     use super::*;
+    use crate::domains::accounts::{
+        AccountsService, DefaultAccountsService, SqliteAccountsStorage,
+    };
     use crate::domains::errors::DefaultErrorsService;
     use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
     use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
@@ -349,6 +353,13 @@ mod tests {
             Arc::new(DefaultClockProvider),
         ));
 
+        let accounts_storage = SqliteAccountsStorage::new(pool.clone(), uuid_provider.clone());
+        let accounts: Arc<dyn AccountsService> = Arc::new(DefaultAccountsService::new(
+            Arc::new(accounts_storage),
+            uuid_provider.clone(),
+            Arc::new(DefaultClockProvider),
+        ));
+
         let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
         let users_storage = SqliteUsersStorage::new(pool, uuid_provider.clone());
         let mut rng = OsRng;
@@ -357,6 +368,7 @@ mod tests {
             Arc::new(users_storage),
             uuid_provider,
             sessions.clone(),
+            accounts,
             Arc::new(DefaultClockProvider),
             opaque,
             errors_service.clone(),

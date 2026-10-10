@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
+use domains::accounts::{self, DefaultAccountsService, SqliteAccountsStorage};
 use domains::changelog::{self, DefaultService as DefaultChangelogService, SqliteChangelogStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::scripts::{self, DefaultScriptsService, SqliteScriptsStorage};
@@ -50,6 +51,14 @@ async fn serve(
             clock_provider.clone(),
         ));
 
+    let accounts_storage = SqliteAccountsStorage::new(pool.clone(), uuid_provider.clone());
+    let accounts_service: Arc<dyn accounts::AccountsService> =
+        Arc::new(DefaultAccountsService::new(
+            Arc::new(accounts_storage),
+            uuid_provider.clone(),
+            clock_provider.clone(),
+        ));
+
     let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
 
     let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
@@ -57,6 +66,7 @@ async fn serve(
         Arc::new(users_storage),
         uuid_provider.clone(),
         sessions_service.clone(),
+        accounts_service,
         clock_provider.clone(),
         opaque,
         errors_service.clone(),

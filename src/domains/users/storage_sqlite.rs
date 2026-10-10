@@ -95,7 +95,7 @@ impl SqliteUsersStorage {
 impl UsersStorage for SqliteUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id.to_string())
         .bind(&user.username)
@@ -105,6 +105,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
         .bind(user.role.to_string())
+        .bind(user.account_id.to_string())
         .execute(&self.pool)
         .await
         .map_err(|err| {
@@ -120,7 +121,7 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE username = ?",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -135,6 +136,7 @@ impl UsersStorage for SqliteUsersStorage {
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
         let language: String = row.try_get("language").map_err(storage_err)?;
         let role: String = row.try_get("role").map_err(storage_err)?;
+        let account_id: String = row.try_get("account_id").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
@@ -144,12 +146,13 @@ impl UsersStorage for SqliteUsersStorage {
             language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
             role: role.parse().map_err(storage_err)?,
+            account_id: self.uuid_provider.parse(&account_id).map_err(storage_err)?,
         }))
     }
 
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role FROM users WHERE id = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE id = ?",
         )
         .bind(user_id.to_string())
         .fetch_optional(&self.pool)
@@ -164,6 +167,7 @@ impl UsersStorage for SqliteUsersStorage {
         let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
         let language: String = row.try_get("language").map_err(storage_err)?;
         let role: String = row.try_get("role").map_err(storage_err)?;
+        let account_id: String = row.try_get("account_id").map_err(storage_err)?;
         Ok(Some(User {
             id: self.uuid_provider.parse(&id).map_err(storage_err)?,
             username: row.try_get("username").map_err(storage_err)?,
@@ -173,6 +177,7 @@ impl UsersStorage for SqliteUsersStorage {
             language: language.parse().map_err(storage_err)?,
             created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
             role: role.parse().map_err(storage_err)?,
+            account_id: self.uuid_provider.parse(&account_id).map_err(storage_err)?,
         }))
     }
 
@@ -226,14 +231,19 @@ mod tests {
     use super::*;
     use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn storage() -> SqliteUsersStorage {
+    async fn storage() -> (SqliteUsersStorage, SqlitePool) {
         let pool = crate::tools::sqlite::connect("sqlite::memory:")
             .await
             .unwrap();
-        SqliteUsersStorage::new(pool, Arc::new(DefaultUuidProvider))
+        let storage = SqliteUsersStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+        (storage, pool)
     }
 
-    fn user(username: &str) -> User {
+    /// Builds a user belonging to a freshly inserted fixture account, so
+    /// inserting it satisfies the `users.account_id` foreign key.
+    async fn user(pool: &SqlitePool, username: &str) -> User {
+        let account_id = Uuid::now_v7();
+        crate::testing::insert_fixture_account(pool, account_id).await;
         User {
             id: Uuid::now_v7(),
             username: username.to_string(),
@@ -243,13 +253,14 @@ mod tests {
             language: "en".parse().unwrap(),
             created_at: from_unix_secs(1_700_000_000),
             role: Role::User,
+            account_id,
         }
     }
 
     #[tokio::test]
     async fn inserts_and_fetches_a_user_by_username() {
-        let storage = storage().await;
-        let user = user("alice");
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
 
         storage.insert(&user).await.unwrap();
 
@@ -260,7 +271,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_username_returns_none() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let fetched = storage.fetch_by_username("nobody").await.unwrap();
 
@@ -269,19 +280,22 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_duplicate_username() {
-        let storage = storage().await;
+        let (storage, pool) = storage().await;
 
-        storage.insert(&user("alice")).await.unwrap();
+        storage.insert(&user(&pool, "alice").await).await.unwrap();
 
-        let err = storage.insert(&user("alice")).await.unwrap_err();
+        let err = storage
+            .insert(&user(&pool, "alice").await)
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
     }
 
     #[tokio::test]
     async fn fetches_a_user_by_id() {
-        let storage = storage().await;
-        let user = user("alice");
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
         storage.insert(&user).await.unwrap();
 
         let fetched = storage.fetch_by_id(user.id).await.unwrap();
@@ -291,7 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_id_returns_none() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let fetched = storage.fetch_by_id(Uuid::now_v7()).await.unwrap();
 
@@ -300,8 +314,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_password_replaces_the_opaque_record_and_master_key() {
-        let storage = storage().await;
-        let user = user("alice");
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
         storage.insert(&user).await.unwrap();
 
         storage
@@ -317,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_password_rejects_an_unknown_user_id() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let err = storage
             .update_password(Uuid::now_v7(), vec![1], vec![2])
@@ -329,8 +343,8 @@ mod tests {
 
     #[tokio::test]
     async fn add_to_total_size_accumulates_across_calls() {
-        let storage = storage().await;
-        let user = user("alice");
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
         storage.insert(&user).await.unwrap();
 
         storage.add_to_total_size(user.id, 10).await.unwrap();
@@ -342,20 +356,20 @@ mod tests {
 
     #[tokio::test]
     async fn count_reflects_the_number_of_inserted_users() {
-        let storage = storage().await;
+        let (storage, pool) = storage().await;
 
         assert_eq!(storage.count().await.unwrap(), 0);
 
-        storage.insert(&user("alice")).await.unwrap();
-        storage.insert(&user("bob")).await.unwrap();
+        storage.insert(&user(&pool, "alice").await).await.unwrap();
+        storage.insert(&user(&pool, "bob").await).await.unwrap();
 
         assert_eq!(storage.count().await.unwrap(), 2);
     }
 
     #[tokio::test]
     async fn inserts_and_fetches_a_user_with_an_admin_role() {
-        let storage = storage().await;
-        let mut user = user("alice");
+        let (storage, pool) = storage().await;
+        let mut user = user(&pool, "alice").await;
         user.role = Role::Admin;
 
         storage.insert(&user).await.unwrap();

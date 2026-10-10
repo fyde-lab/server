@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::Validate;
 
+use crate::domains::accounts::{AccountsService, DeleteAccount, NewAccount};
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::sessions::{NewSession, SessionsService};
 use crate::tools::clock::ClockProvider;
@@ -48,11 +49,13 @@ struct PendingLogin {
 /// The default [`UsersService`] implementation: drives the server side of
 /// the OPAQUE registration/login exchange through an injected
 /// [`OpaqueServer`] and generates user ids, delegating persistence to an
-/// injected [`UsersStorage`].
+/// injected [`UsersStorage`] and account creation to an injected
+/// [`AccountsService`].
 pub struct DefaultUsersService {
     storage: Arc<dyn UsersStorage>,
     uuid_provider: Arc<dyn UuidProvider>,
     sessions: Arc<dyn SessionsService>,
+    accounts: Arc<dyn AccountsService>,
     clock_provider: Arc<dyn ClockProvider>,
     opaque: Arc<dyn OpaqueServer>,
     errors_service: Arc<dyn ErrorsService>,
@@ -64,6 +67,7 @@ impl DefaultUsersService {
         storage: Arc<dyn UsersStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         sessions: Arc<dyn SessionsService>,
+        accounts: Arc<dyn AccountsService>,
         clock_provider: Arc<dyn ClockProvider>,
         opaque: Arc<dyn OpaqueServer>,
         errors_service: Arc<dyn ErrorsService>,
@@ -72,6 +76,7 @@ impl DefaultUsersService {
             storage,
             uuid_provider,
             sessions,
+            accounts,
             clock_provider,
             opaque,
             errors_service,
@@ -134,8 +139,21 @@ impl UsersService for DefaultUsersService {
             Role::User
         };
 
+        // Every user belongs to an account, and a newly registered user
+        // always gets a fresh one with itself as principal. The account is
+        // created first since `users.account_id` references it, which is
+        // why the user's id is generated up front.
+        let user_id = self.uuid_provider.generate();
+        let account = self
+            .accounts
+            .create(NewAccount {
+                principal_user_id: user_id,
+            })
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to create account: {err}")))?;
+
         let user = User {
-            id: self.uuid_provider.generate(),
+            id: user_id,
             username,
             opaque_record,
             encrypted_master_key,
@@ -143,9 +161,28 @@ impl UsersService for DefaultUsersService {
             language,
             created_at: self.clock_provider.now(),
             role,
+            account_id: account.id(),
         };
 
-        self.storage.insert(&user).await?;
+        if let Err(err) = self.storage.insert(&user).await {
+            // Don't leave behind an account with no user in it (e.g. when
+            // the username turned out to be taken). Best effort: the
+            // insert's own error is what the caller needs to see, so a
+            // failure here is only logged.
+            if let Err(cleanup_err) = self
+                .accounts
+                .delete(DeleteAccount {
+                    account_id: account.id(),
+                })
+                .await
+            {
+                tracing::error!(
+                    account_id = %account.id(),
+                    "failed to delete the account of a user that couldn't be created: {cleanup_err}"
+                );
+            }
+            return Err(err);
+        }
 
         let session = self
             .sessions
@@ -286,6 +323,7 @@ impl UsersService for DefaultUsersService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::accounts::{AccountsError, FakeAccount, MockAccountsService};
     use crate::domains::errors::DefaultErrorsService;
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::FakeUser;
@@ -299,6 +337,7 @@ mod tests {
         storage: MockUsersStorage,
         uuid_provider: MockUuidProvider,
         sessions: MockSessionsService,
+        accounts: MockAccountsService,
         clock_provider: MockClockProvider,
         opaque: MockOpaqueServer,
     ) -> DefaultUsersService {
@@ -306,6 +345,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(sessions),
+            Arc::new(accounts),
             Arc::new(clock_provider),
             Arc::new(opaque),
             Arc::new(DefaultErrorsService::new()),
@@ -317,6 +357,7 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
         opaque
@@ -327,13 +368,20 @@ mod tests {
             .times(1)
             .returning(|_, _| Ok(b"the-response".to_vec()));
 
-        let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration(StartRegistration {
-                username: "alice".to_string(),
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap();
+        let response = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_registration(StartRegistration {
+            username: "alice".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap();
 
         assert_eq!(response, b"the-response");
     }
@@ -343,10 +391,12 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
         let mut clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
-        let user = FakeUser::new().build();
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new().with_account_id(account.id()).build();
         let session = FakeSession::new().with_user_id(user.id()).build();
 
         let finished_record = user.opaque_record().to_vec();
@@ -363,6 +413,14 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
+        let created_account = account.clone();
+        accounts
+            .expect_create()
+            .with(eq(NewAccount {
+                principal_user_id: user.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(created_account));
         storage.expect_count().times(1).return_once(|| Ok(1));
         storage
             .expect_insert()
@@ -380,18 +438,26 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        let created = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: user.username().to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: session.name().to_string(),
-                encrypted_master_key: user.encrypted_master_key().to_vec(),
-                language: user.language().to_string(),
-            })
-            .await
-            .unwrap();
+        let created = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: user.username().to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: session.name().to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
+            language: user.language().to_string(),
+        })
+        .await
+        .unwrap();
 
         assert_eq!(created.user, user);
+        assert_eq!(created.user.account_id(), account.id());
     }
 
     #[tokio::test]
@@ -399,10 +465,15 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
         let mut clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
-        let user = FakeUser::new().with_role(Role::Admin).build();
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new()
+            .with_role(Role::Admin)
+            .with_account_id(account.id())
+            .build();
         let session = FakeSession::new().with_user_id(user.id()).build();
 
         let finished_record = user.opaque_record().to_vec();
@@ -419,6 +490,14 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
+        let created_account = account.clone();
+        accounts
+            .expect_create()
+            .with(eq(NewAccount {
+                principal_user_id: user.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(created_account));
         storage.expect_count().times(1).return_once(|| Ok(0));
         storage
             .expect_insert()
@@ -436,16 +515,23 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        let created = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: user.username().to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: session.name().to_string(),
-                encrypted_master_key: user.encrypted_master_key().to_vec(),
-                language: user.language().to_string(),
-            })
-            .await
-            .unwrap();
+        let created = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: user.username().to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: session.name().to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
+            language: user.language().to_string(),
+        })
+        .await
+        .unwrap();
 
         assert_eq!(created.user.role(), Role::Admin);
     }
@@ -455,10 +541,12 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
         let mut clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
-        let user = FakeUser::new().build();
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new().with_account_id(account.id()).build();
 
         let finished_record = user.opaque_record().to_vec();
         opaque
@@ -473,6 +561,22 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(user.created_at());
+        let created_account = account.clone();
+        accounts
+            .expect_create()
+            .with(eq(NewAccount {
+                principal_user_id: user.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(created_account));
+        // The account created for the would-be user is cleaned up again.
+        accounts
+            .expect_delete()
+            .with(eq(DeleteAccount {
+                account_id: account.id(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
         storage.expect_count().times(1).return_once(|| Ok(1));
         storage
             .expect_insert()
@@ -480,18 +584,71 @@ mod tests {
             .times(1)
             .return_const(Err(UsersError::UsernameTaken));
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: user.username().to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: "some session name".to_string(),
-                encrypted_master_key: user.encrypted_master_key().to_vec(),
-                language: user.language().to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: user.username().to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "some session name".to_string(),
+            encrypted_master_key: user.encrypted_master_key().to_vec(),
+            language: user.language().to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_fails_without_creating_a_user_if_the_account_cant_be_created() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .return_once(|_| Ok(b"the-record".to_vec()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(Uuid::now_v7());
+        storage.expect_count().times(1).return_once(|| Ok(1));
+        accounts
+            .expect_create()
+            .times(1)
+            .return_once(|_| Err(AccountsError::Storage("boom".to_string())));
+        // No `expect_insert()`: the mock panics if the user is inserted
+        // without an account to belong to.
+
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: "alice".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
+            language: "en".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Storage(_)));
     }
 
     #[tokio::test]
@@ -499,6 +656,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
@@ -508,12 +666,19 @@ mod tests {
             .times(1)
             .return_once(|_| Ok(None));
 
-        let fetched = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .fetch_by_username(FetchByUsername {
-                username: "nobody".to_string(),
-            })
-            .await
-            .unwrap();
+        let fetched = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .fetch_by_username(FetchByUsername {
+            username: "nobody".to_string(),
+        })
+        .await
+        .unwrap();
 
         assert_eq!(fetched, None);
     }
@@ -523,6 +688,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -550,14 +716,20 @@ mod tests {
             .times(1)
             .return_const(uuid::Uuid::now_v7());
 
-        let (login_id, response) =
-            service(storage, uuid_provider, sessions, clock_provider, opaque)
-                .start_login(StartLogin {
-                    username: "alice".to_string(),
-                    opaque_request: b"the-request".to_vec(),
-                })
-                .await
-                .unwrap();
+        let (login_id, response) = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_login(StartLogin {
+            username: "alice".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap();
 
         assert!(!login_id.is_empty());
         assert_eq!(response, b"the-response");
@@ -568,6 +740,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -588,14 +761,20 @@ mod tests {
             .times(1)
             .return_const(uuid::Uuid::now_v7());
 
-        let (login_id, response) =
-            service(storage, uuid_provider, sessions, clock_provider, opaque)
-                .start_login(StartLogin {
-                    username: "nobody".to_string(),
-                    opaque_request: b"the-request".to_vec(),
-                })
-                .await
-                .unwrap();
+        let (login_id, response) = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_login(StartLogin {
+            username: "nobody".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap();
 
         assert!(!login_id.is_empty());
         assert_eq!(response, b"fake-response");
@@ -606,6 +785,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -644,7 +824,14 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(created_session));
 
-        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        );
         let (login_id, _response) = service
             .start_login(StartLogin {
                 username: "alice".to_string(),
@@ -671,20 +858,28 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_login_finish()` set up: the mock panics if it's
         // called, proving an unknown `login_id` never reaches the OPAQUE
         // server at all.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login(FinishLogin {
-                login_id: "unknown-login-id".to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: "device".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_login(FinishLogin {
+            login_id: "unknown-login-id".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
@@ -694,6 +889,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -717,7 +913,14 @@ mod tests {
 
         // A failed OPAQUE verification never reaches sessions creation: no
         // expectation set up on it, so it panics if called.
-        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        );
         let (login_id, _response) = service
             .start_login(StartLogin {
                 username: "alice".to_string(),
@@ -743,6 +946,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -775,7 +979,14 @@ mod tests {
             .times(1)
             .returning(move |_| Ok(FakeSession::new().with_user_id(user.id()).build()));
 
-        let service = service(storage, uuid_provider, sessions, clock_provider, opaque);
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        );
         let (login_id, _response) = service
             .start_login(StartLogin {
                 username: "alice".to_string(),
@@ -809,6 +1020,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -828,13 +1040,20 @@ mod tests {
             .times(1)
             .returning(|_, _| Ok(b"the-response".to_vec()));
 
-        let response = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(StartChangePassword {
-                user_id: user.id(),
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap();
+        let response = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_change_password(StartChangePassword {
+            user_id: user.id(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap();
 
         assert_eq!(response, b"the-response");
     }
@@ -844,6 +1063,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_registration_start()` set up: the mock panics if it's
         // called, proving an unknown user id never reaches the OPAQUE
@@ -857,13 +1077,20 @@ mod tests {
             .times(1)
             .return_once(|_| Ok(None));
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(StartChangePassword {
-                user_id,
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_change_password(StartChangePassword {
+            user_id,
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::NotFound));
     }
@@ -873,6 +1100,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -890,14 +1118,21 @@ mod tests {
             .times(1)
             .return_once(|_, _, _| Ok(()));
 
-        service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_change_password(FinishChangePassword {
-                user_id,
-                opaque_upload: b"the-upload".to_vec(),
-                encrypted_master_key: b"the-new-key".to_vec(),
-            })
-            .await
-            .unwrap();
+        service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_change_password(FinishChangePassword {
+            user_id,
+            opaque_upload: b"the-upload".to_vec(),
+            encrypted_master_key: b"the-new-key".to_vec(),
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -905,6 +1140,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
@@ -915,13 +1151,20 @@ mod tests {
             .times(1)
             .return_once(|_, _| Ok(()));
 
-        service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .add_to_total_size(AddToTotalSize {
-                user_id,
-                delta_bytes: 42,
-            })
-            .await
-            .unwrap();
+        service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .add_to_total_size(AddToTotalSize {
+            user_id,
+            delta_bytes: 42,
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -929,19 +1172,27 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_registration_start()` set up: the mock panics if it's
         // called, proving an invalid username never reaches the OPAQUE
         // server at all.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration(StartRegistration {
-                username: "ab".to_string(),
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_registration(StartRegistration {
+            username: "ab".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -951,16 +1202,24 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration(StartRegistration {
-                username: "bad username!".to_string(),
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_registration(StartRegistration {
+            username: "bad username!".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -970,16 +1229,24 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_registration(StartRegistration {
-                username: "alice".to_string(),
-                opaque_request: Vec::new(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_registration(StartRegistration {
+            username: "alice".to_string(),
+            opaque_request: Vec::new(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -989,22 +1256,30 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_registration_finish()` set up: the mock panics if it's
         // called, proving invalid input never reaches the OPAQUE server or
         // storage at all.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: "alice".to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: String::new(),
-                encrypted_master_key: Vec::new(),
-                language: "en".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: "alice".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: String::new(),
+            encrypted_master_key: Vec::new(),
+            language: "en".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1014,19 +1289,27 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: "alice".to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: "device".to_string(),
-                encrypted_master_key: Vec::new(),
-                language: "123".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: "alice".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: Vec::new(),
+            language: "123".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1036,19 +1319,27 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_registration(NewUser {
-                username: "alice".to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: "device".to_string(),
-                encrypted_master_key: vec![0u8; 4097],
-                language: "en".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_registration(NewUser {
+            username: "alice".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: vec![0u8; 4097],
+            language: "en".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1058,15 +1349,23 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .fetch_by_username(FetchByUsername {
-                username: "x".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .fetch_by_username(FetchByUsername {
+            username: "x".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1076,19 +1375,27 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_login_start()` / `expect_fetch_by_username()` set up:
         // the mocks panic if called, proving an invalid username is
         // rejected before either is reached.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_login(StartLogin {
-                username: "no".to_string(),
-                opaque_request: b"the-request".to_vec(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_login(StartLogin {
+            username: "no".to_string(),
+            opaque_request: b"the-request".to_vec(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1098,19 +1405,27 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
         let oversized_login_id = "x".repeat(65);
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login(FinishLogin {
-                login_id: oversized_login_id,
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: "device".to_string(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_login(FinishLogin {
+            login_id: oversized_login_id,
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1120,17 +1435,25 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_login(FinishLogin {
-                login_id: "some-login-id".to_string(),
-                opaque_upload: b"the-upload".to_vec(),
-                device_name: String::new(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_login(FinishLogin {
+            login_id: "some-login-id".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: String::new(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1140,18 +1463,26 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_fetch_by_id()` set up: the mock panics if it's called,
         // proving invalid input is rejected before storage is touched.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .start_change_password(StartChangePassword {
-                user_id: Uuid::now_v7(),
-                opaque_request: Vec::new(),
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .start_change_password(StartChangePassword {
+            user_id: Uuid::now_v7(),
+            opaque_request: Vec::new(),
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }
@@ -1161,20 +1492,28 @@ mod tests {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
+        let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         // No `expect_registration_finish()` set up: the mock panics if it's
         // called, proving invalid input is rejected before the OPAQUE
         // server is reached.
         let opaque = MockOpaqueServer::new();
 
-        let err = service(storage, uuid_provider, sessions, clock_provider, opaque)
-            .finish_change_password(FinishChangePassword {
-                user_id: Uuid::now_v7(),
-                opaque_upload: b"the-upload".to_vec(),
-                encrypted_master_key: vec![0u8; 4097],
-            })
-            .await
-            .unwrap_err();
+        let err = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            clock_provider,
+            opaque,
+        )
+        .finish_change_password(FinishChangePassword {
+            user_id: Uuid::now_v7(),
+            opaque_upload: b"the-upload".to_vec(),
+            encrypted_master_key: vec![0u8; 4097],
+        })
+        .await
+        .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
     }

@@ -125,16 +125,7 @@ mod tests {
     /// Inserts a fixture user row so entries referencing `id` satisfy the
     /// `changelog.user_id` foreign key.
     async fn insert_user(pool: &SqlitePool, id: Uuid) {
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(format!("user-{id}"))
-        .bind(vec![1u8, 2, 3])
-        .bind(1_700_000_000_i64)
-        .execute(pool)
-        .await
-        .unwrap();
+        crate::testing::insert_fixture_user(pool, id).await;
     }
 
     fn entry(id: Uuid, user_id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
