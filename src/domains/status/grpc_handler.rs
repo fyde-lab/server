@@ -3,7 +3,7 @@ use tonic_health::server::{HealthReporter, HealthService};
 
 /// Builds the gRPC server for the standard gRPC health checking protocol
 /// (`grpc.health.v1.Health`, see
-/// https://github.com/grpc/grpc/blob/master/doc/health-checking.md), which
+/// <https://github.com/grpc/grpc/blob/master/doc/health-checking.md>), which
 /// `../sdk`'s `server_state::Service::is_server_reachable` calls to test
 /// reachability, without needing an open session first — see
 /// `tools::auth::UNAUTHENTICATED_PATHS`, which exempts it from
