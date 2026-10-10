@@ -3,4 +3,5 @@ pub mod clock;
 pub mod opaque;
 pub mod sqlite;
 pub mod token;
+pub mod transactor;
 pub mod uuid;
