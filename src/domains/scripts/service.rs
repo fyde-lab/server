@@ -23,12 +23,15 @@ fn compute_checksum(script: &str) -> String {
         .collect()
 }
 
-/// The only [`Script::type`] value accepted today.
-const SCRIPT_TYPE_PARSER: &str = "parser";
+/// Every [`Script::type`] value accepted: `"scraper"` (logs into a third-party
+/// site and fetches documents — every script `fyde-scripts` publishes) and
+/// `"parser"` (classifies uploaded documents — what the app's New script
+/// creates). Mirrors `fyde-sdk`'s `ScriptType`.
+const SCRIPT_TYPES: [&str; 2] = ["scraper", "parser"];
 
-/// Validates a script's `type` field: must be non-empty and, for now, equal
-/// to `"parser"` — see [`Script::type`]'s doc comment for why it's a
-/// `String` rather than a single-variant enum.
+/// Validates a script's `type` field: must be non-empty and one of
+/// [`SCRIPT_TYPES`] — see [`Script::type`]'s doc comment for why it's a
+/// `String` rather than an enum.
 fn validate_script_type(script_type: &str) -> Result<()> {
     if script_type.is_empty() {
         return Err(ScriptsError::InvalidInput(
@@ -36,9 +39,9 @@ fn validate_script_type(script_type: &str) -> Result<()> {
         ));
     }
 
-    if script_type != SCRIPT_TYPE_PARSER {
+    if !SCRIPT_TYPES.contains(&script_type) {
         return Err(ScriptsError::InvalidInput(format!(
-            "type must be '{SCRIPT_TYPE_PARSER}', got '{script_type}'"
+            "type must be one of {SCRIPT_TYPES:?}, got '{script_type}'"
         )));
     }
 
@@ -290,6 +293,59 @@ mod tests {
         // Asserts
         assert_eq!(created, script);
         assert_eq!(created.version(), 1);
+    }
+
+    #[tokio::test]
+    async fn creates_a_scraper_script_successfully() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let mut script = FakeScript::new().with_type("scraper").build();
+        script.checksum = compute_checksum(&script.script);
+
+        // Mocks
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(script.id());
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(script.last_updated());
+        storage
+            .expect_insert()
+            .with(eq(script.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let created = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
+        )
+        .create(NewScript {
+            user_id: script.user_id(),
+            name: script.name().to_string(),
+            description: script.description().to_string(),
+            short_description: script.short_description().to_string(),
+            is_public: script.is_public(),
+            icon: script.icon().map(|icon| icon.to_vec()),
+            script: script.script().to_string(),
+            settings: script.settings().clone(),
+            r#type: "scraper".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(created, script);
     }
 
     #[tokio::test]
@@ -819,7 +875,7 @@ mod tests {
             icon: script.icon().map(|icon| icon.to_vec()),
             script: script.script().to_string(),
             settings: script.settings().clone(),
-            r#type: "scraper".to_string(),
+            r#type: "spreadsheet".to_string(),
         })
         .await
         .unwrap_err();

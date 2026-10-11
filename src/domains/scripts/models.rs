@@ -57,10 +57,9 @@ pub struct Script {
     pub(super) settings: ScriptSettings,
     pub(super) checksum: String,
     pub(super) last_updated: SystemTime,
-    /// The kind of script this is. Only `"parser"` is accepted today — see
+    /// The kind of script this is: `"scraper"` or `"parser"`, enforced by
     /// `ScriptsService::create`/`update`'s validation — but it's a `String`
-    /// rather than a single-variant enum since more kinds are expected
-    /// later.
+    /// rather than an enum since more kinds are expected later.
     pub(super) r#type: String,
 }
 
