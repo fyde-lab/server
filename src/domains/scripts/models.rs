@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -16,15 +17,26 @@ pub enum ScriptParameterType {
 
 /// A single configurable parameter a script declares it needs from the
 /// user (e.g. a login username, an API key) before it can run.
-/// [`ScriptSettings::parameters`] is a list of these, one per required
-/// input — the client renders a form from them before enabling/running the
-/// script, validating each entered value against [`Self::validation_rule`].
+/// [`ScriptSettings::parameters`] holds these keyed by the parameter's
+/// machine name (e.g. "username", "password") as the script itself refers
+/// to it — the client renders a form from them when the script is
+/// installed, and hands the entered values to the script's run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptParameter {
+    /// Human-readable label for the form control, e.g. "Mot de passe".
     pub label: String,
-    pub description: String,
-    pub validation_rule: String,
+    /// Example value shown in the empty form control, e.g. "••••••••".
+    #[serde(default)]
+    pub placeholder: String,
     pub parameter_type: ScriptParameterType,
+    /// Whether the script requires this parameter to be set before it can
+    /// run.
+    #[serde(default)]
+    pub required: bool,
+    /// Whether the value is sensitive (e.g. a password) and should be
+    /// masked by the client. The server never sees the value either way.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 /// A script's declared configuration schema: the parameters it needs from
@@ -34,12 +46,40 @@ pub struct ScriptParameter {
 /// field.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScriptSettings {
-    pub parameters: Vec<ScriptParameter>,
+    /// Keyed by the parameter's machine name. See [`legacy_parameters`] for
+    /// the older shape still found in persisted rows.
+    #[serde(default, deserialize_with = "legacy_parameters")]
+    pub parameters: HashMap<String, ScriptParameter>,
     /// The only hosts (or subdomains of them) this script's HTTP/browser
     /// calls may reach. Empty means unrestricted. `#[serde(default)]` so
     /// rows persisted before this field existed still deserialize.
     #[serde(default)]
     pub allowed_domains: Vec<String>,
+}
+
+/// Reads [`ScriptSettings::parameters`], also accepting the list rows were
+/// persisted with before parameters were keyed by machine name (the
+/// migration's `{"parameters":[]}` default, and what every script was
+/// stored with while the gRPC handler dropped parameters). A list carries
+/// no machine names to key its entries by, so it reads as no parameters;
+/// the next update of the script stores the current shape.
+fn legacy_parameters<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, ScriptParameter>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Parameters {
+        Keyed(HashMap<String, ScriptParameter>),
+        Legacy(#[allow(dead_code, reason = "only its shape matters")] Vec<serde::de::IgnoredAny>),
+    }
+
+    Ok(match Parameters::deserialize(deserializer)? {
+        Parameters::Keyed(parameters) => parameters,
+        Parameters::Legacy(_) => HashMap::new(),
+    })
 }
 
 /// A user-authored script.
@@ -103,6 +143,12 @@ impl Script {
         &self.settings.allowed_domains
     }
 
+    /// The parameters this script needs from the user before it can run,
+    /// keyed by machine name.
+    pub fn parameters(&self) -> &HashMap<String, ScriptParameter> {
+        &self.settings.parameters
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -112,7 +158,8 @@ impl Script {
     }
 
     /// Only read by test fixtures today — production code only needs
-    /// [`Self::allowed_domains`], never the whole settings back.
+    /// [`Self::allowed_domains`]/[`Self::parameters`], never the whole
+    /// settings back.
     #[cfg(test)]
     pub fn settings(&self) -> &ScriptSettings {
         &self.settings
@@ -188,12 +235,16 @@ impl FakeScript {
                 version: 1,
                 script: crate::testing::random_hex(64),
                 settings: ScriptSettings {
-                    parameters: vec![ScriptParameter {
-                        label: crate::testing::random_hex(6),
-                        description: crate::testing::random_hex(16),
-                        validation_rule: crate::testing::random_hex(8),
-                        parameter_type: ScriptParameterType::String,
-                    }],
+                    parameters: HashMap::from([(
+                        crate::testing::random_hex(6),
+                        ScriptParameter {
+                            label: crate::testing::random_hex(6),
+                            placeholder: crate::testing::random_hex(8),
+                            parameter_type: ScriptParameterType::String,
+                            required: crate::testing::random_bool(),
+                            secret: crate::testing::random_bool(),
+                        },
+                    )]),
                     allowed_domains: vec![format!("{}.example.com", crate::testing::random_hex(6))],
                 },
                 checksum: crate::testing::random_hex(64),
@@ -278,6 +329,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_persisted_with_a_parameter_list_read_as_no_parameters() {
+        let settings: ScriptSettings =
+            serde_json::from_str(r#"{"parameters":[],"allowed_domains":["example.com"]}"#).unwrap();
+
+        assert_eq!(settings.parameters, HashMap::new());
+        assert_eq!(settings.allowed_domains, vec!["example.com".to_string()]);
+    }
+
+    #[test]
+    fn settings_round_trip_through_json() {
+        let settings = FakeScript::new().build().settings;
+
+        let json = serde_json::to_string(&settings).unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<ScriptSettings>(&json).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
     fn fake_script_builds_with_plausible_defaults() {
         let script = FakeScript::new().build();
 
@@ -293,12 +365,16 @@ mod tests {
         let last_updated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let settings = ScriptSettings {
-            parameters: vec![ScriptParameter {
-                label: "API key".to_string(),
-                description: "Your provider API key".to_string(),
-                validation_rule: "^[a-zA-Z0-9]+$".to_string(),
-                parameter_type: ScriptParameterType::String,
-            }],
+            parameters: HashMap::from([(
+                "api_key".to_string(),
+                ScriptParameter {
+                    label: "API key".to_string(),
+                    placeholder: "abc123".to_string(),
+                    parameter_type: ScriptParameterType::String,
+                    required: true,
+                    secret: true,
+                },
+            )]),
             allowed_domains: vec!["example.com".to_string()],
         };
 

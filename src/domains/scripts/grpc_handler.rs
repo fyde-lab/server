@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+use super::models::{ScriptParameter, ScriptParameterType};
 use super::{NewScript, Script, ScriptSettings, ScriptsError, ScriptsService, UpdateScript};
 use crate::tools::auth;
 
@@ -56,8 +58,8 @@ impl ScriptsServiceTrait for GrpcService {
                 icon: (!request.icon.is_empty()).then_some(request.icon),
                 script: request.script,
                 settings: ScriptSettings {
+                    parameters: parameters_into_domain(request.parameters),
                     allowed_domains: request.allowed_domains,
-                    ..Default::default()
                 },
                 r#type: request.r#type,
             })
@@ -169,8 +171,8 @@ impl ScriptsServiceTrait for GrpcService {
                 icon: (!request.icon.is_empty()).then_some(request.icon),
                 script: request.script,
                 settings: ScriptSettings {
+                    parameters: parameters_into_domain(request.parameters),
                     allowed_domains: request.allowed_domains,
-                    ..Default::default()
                 },
                 r#type: request.r#type,
             })
@@ -248,12 +250,62 @@ impl From<Script> for proto::Script {
             short_description: script.short_description().to_string(),
             allowed_domains: script.allowed_domains().to_vec(),
             r#type: script.r#type().to_string(),
-            // Not yet exposed by the domain `Script` model — no caller can supply this
-            // today, so sending an empty map preserves current behavior rather than
-            // guessing at an API for a feature nothing here uses yet.
-            parameters: Default::default(),
+            parameters: parameters_into_proto(script.parameters()),
         }
     }
+}
+
+/// Converts a request's proto parameters into the domain's. An unspecified
+/// (or unknown) type reads as a string, the most permissive form control,
+/// rather than failing the whole request.
+fn parameters_into_domain(
+    parameters: HashMap<String, proto::ScriptParameter>,
+) -> HashMap<String, ScriptParameter> {
+    parameters
+        .into_iter()
+        .map(|(key, parameter)| {
+            let parameter_type = match proto::script_parameter::Type::try_from(parameter.r#type) {
+                Ok(proto::script_parameter::Type::Number) => ScriptParameterType::Number,
+                Ok(proto::script_parameter::Type::Boolean) => ScriptParameterType::Boolean,
+                _ => ScriptParameterType::String,
+            };
+            (
+                key,
+                ScriptParameter {
+                    label: parameter.label,
+                    placeholder: parameter.placeholder,
+                    parameter_type,
+                    required: parameter.required,
+                    secret: parameter.secret,
+                },
+            )
+        })
+        .collect()
+}
+
+fn parameters_into_proto(
+    parameters: &HashMap<String, ScriptParameter>,
+) -> HashMap<String, proto::ScriptParameter> {
+    parameters
+        .iter()
+        .map(|(key, parameter)| {
+            let r#type = match parameter.parameter_type {
+                ScriptParameterType::String => proto::script_parameter::Type::String,
+                ScriptParameterType::Number => proto::script_parameter::Type::Number,
+                ScriptParameterType::Boolean => proto::script_parameter::Type::Boolean,
+            };
+            (
+                key.clone(),
+                proto::ScriptParameter {
+                    label: parameter.label.clone(),
+                    placeholder: parameter.placeholder.clone(),
+                    r#type: r#type as i32,
+                    required: parameter.required,
+                    secret: parameter.secret,
+                },
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -347,6 +399,80 @@ mod tests {
         assert_eq!(script.description, "Does something useful");
         assert_eq!(script.short_description, "Does something");
         assert_eq!(script.allowed_domains, vec!["example.com".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn keeps_a_scripts_parameters_through_create_and_fetch() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        let parameters = HashMap::from([
+            (
+                "username".to_string(),
+                proto::ScriptParameter {
+                    label: "Identifiant".to_string(),
+                    placeholder: "email@example.com".to_string(),
+                    r#type: proto::script_parameter::Type::String as i32,
+                    required: true,
+                    secret: false,
+                },
+            ),
+            (
+                "password".to_string(),
+                proto::ScriptParameter {
+                    label: "Mot de passe".to_string(),
+                    placeholder: String::new(),
+                    r#type: proto::script_parameter::Type::String as i32,
+                    required: true,
+                    secret: true,
+                },
+            ),
+            (
+                "retries".to_string(),
+                proto::ScriptParameter {
+                    label: "Retries".to_string(),
+                    placeholder: String::new(),
+                    r#type: proto::script_parameter::Type::Number as i32,
+                    required: false,
+                    secret: false,
+                },
+            ),
+        ]);
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "My Scraper".to_string(),
+            is_public: true,
+            icon: vec![],
+            script: "return { run = function(parameters) end }".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: vec!["example.com".to_string()],
+            r#type: "scraper".to_string(),
+            parameters: parameters.clone(),
+        });
+        create_request.extensions_mut().insert(session.clone());
+        let created = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let mut fetch_request = Request::new(FetchScriptRequest {
+            id: created.id.clone(),
+        });
+        fetch_request.extensions_mut().insert(session);
+        let fetched = grpc
+            .fetch_script(fetch_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert_eq!(created.parameters, parameters);
+        assert_eq!(fetched.parameters, parameters);
     }
 
     #[tokio::test]
