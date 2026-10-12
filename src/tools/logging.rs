@@ -1,7 +1,8 @@
 //! Process-wide logging: the `tracing` subscriber `main.rs` installs once at
 //! startup ([`init`]), and the per-RPC callbacks `serve` hands to
 //! `tower_http`'s `TraceLayer` so every gRPC call is logged exactly once,
-//! when it finishes, at a level matching its status code.
+//! when it finishes, at a level matching its status code — except health
+//! checks (see [`UNLOGGED_PATH_PREFIX`]), which aren't logged at all.
 
 use std::env::VarError;
 use std::io::IsTerminal;
@@ -20,6 +21,12 @@ use uuid::Uuid;
 /// only when stdout is a terminal) or `json` (one object per line, for log
 /// collectors).
 const FORMAT_ENV: &str = "LOG_FORMAT";
+
+/// The gRPC health checking service (`domains::status`), polled by load
+/// balancers and orchestrators often enough to drown every other line.
+/// [`make_span`] gives its calls no span, which every other callback here
+/// takes as a cue to log nothing.
+const UNLOGGED_PATH_PREFIX: &str = "/grpc.health.v1.Health/";
 
 /// Installs the global `tracing` subscriber, writing to stdout. Verbosity
 /// comes from `RUST_LOG` (standard `EnvFilter` directives, defaulting to
@@ -68,7 +75,15 @@ fn use_colors() -> bool {
 /// Never records request headers: `authorization` carries the session token.
 /// `user_id` is filled in by `tools::auth` once the session is resolved, and
 /// `latency_ms` by [`on_response`].
+///
+/// Returns [`Span::none`] for a call under [`UNLOGGED_PATH_PREFIX`]: distinct
+/// from a span `RUST_LOG` filtered out, which is merely disabled, so the
+/// other callbacks still log a filtered-out call's outcome at a higher level.
 pub fn make_span<B>(request: &Request<B>) -> Span {
+    if request.uri().path().starts_with(UNLOGGED_PATH_PREFIX) {
+        return Span::none();
+    }
+
     tracing::info_span!(
         "rpc",
         id = %Uuid::new_v4(),
@@ -83,6 +98,10 @@ pub fn make_span<B>(request: &Request<B>) -> Span {
 /// already carries its final status here; any other response carries it in
 /// its trailers, logged by [`on_eos`] once the body is fully sent.
 pub fn on_response<B>(response: &Response<B>, latency: Duration, span: &Span) {
+    if span.is_none() {
+        return;
+    }
+
     span.record("latency_ms", millis(latency));
 
     if let Some(status) = Status::from_header_map(response.headers()) {
@@ -95,7 +114,11 @@ pub fn on_response<B>(response: &Response<B>, latency: Duration, span: &Span) {
 /// for a unary call, the stream's lifetime for a streaming one. A stream the
 /// client drops before it ends (e.g. a disconnecting `ConsumeSince` live
 /// tail) never reaches here, so it gets no finishing line.
-pub fn on_eos(trailers: Option<&HeaderMap>, stream_duration: Duration, _span: &Span) {
+pub fn on_eos(trailers: Option<&HeaderMap>, stream_duration: Duration, span: &Span) {
+    if span.is_none() {
+        return;
+    }
+
     let status = trailers
         .and_then(Status::from_header_map)
         .unwrap_or_else(|| Status::unknown("response ended without a grpc-status trailer"));
@@ -106,7 +129,11 @@ pub fn on_eos(trailers: Option<&HeaderMap>, stream_duration: Duration, _span: &S
 /// Only logs transport/body errors: a non-`Ok` status is also reported here
 /// by `TraceLayer`'s classifier, but [`on_response`]/[`on_eos`] already log
 /// it, at a level matching its code.
-pub fn on_failure(failure: GrpcFailureClass, latency: Duration, _span: &Span) {
+pub fn on_failure(failure: GrpcFailureClass, latency: Duration, span: &Span) {
+    if span.is_none() {
+        return;
+    }
+
     if let GrpcFailureClass::Error(error) = failure {
         tracing::error!(error, latency_ms = millis(latency), "rpc failed");
     }
@@ -178,6 +205,21 @@ pub fn record_user_id(user_id: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(path: &str) -> Request<()> {
+        Request::builder().uri(path).body(()).unwrap()
+    }
+
+    #[test]
+    fn health_checks_get_no_span() {
+        assert!(make_span(&request("/grpc.health.v1.Health/Check")).is_none());
+        assert!(make_span(&request("/grpc.health.v1.Health/Watch")).is_none());
+    }
+
+    #[test]
+    fn other_rpcs_get_a_span() {
+        assert!(!make_span(&request("/users.v1.UsersService/StartLogin")).is_none());
+    }
 
     #[test]
     fn client_mistakes_are_routine() {
