@@ -311,20 +311,19 @@ fn parameters_into_proto(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::{DefaultAccountsService, SqliteAccountsStorage};
-    use crate::domains::plans::{DefaultPlansService, SqlitePlansStorage};
-    use crate::domains::scripts::{DefaultScriptsService, SqliteScriptsStorage};
+    use crate::domains::accounts::{DefaultAccountsService, PostgresAccountsStorage};
+    use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
+    use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
     use crate::domains::sessions::FakeSession;
     use crate::domains::users::{FakeUser, MockUsersService};
     use crate::tools::clock::DefaultClockProvider;
-    use crate::tools::transactor::{SqliteTransactor, Transactor};
+    use crate::tools::postgres::TestDatabase;
+    use crate::tools::transactor::{PostgresTransactor, Transactor};
     use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn grpc_service() -> (GrpcService, sqlx::SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let transactor: Arc<dyn Transactor> = Arc::new(SqliteTransactor::new(pool.clone()));
+    async fn grpc_service() -> (GrpcService, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        let transactor: Arc<dyn Transactor> = Arc::new(PostgresTransactor::new(pool.clone()));
 
         // Real accounts and plans, so quotas come from the seeded plans. A
         // mocked `UsersService` stands in for the real one (which would
@@ -340,19 +339,16 @@ mod tests {
             ))
         });
         let accounts = DefaultAccountsService::new(
-            Arc::new(SqliteAccountsStorage::new(
-                pool.clone(),
-                Arc::new(DefaultUuidProvider),
-            )),
-            Arc::new(DefaultPlansService::new(Arc::new(SqlitePlansStorage::new(
-                pool.clone(),
-            )))),
+            Arc::new(PostgresAccountsStorage::new(pool.clone())),
+            Arc::new(DefaultPlansService::new(Arc::new(
+                PostgresPlansStorage::new(pool.clone()),
+            ))),
             Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
             transactor.clone(),
         );
 
-        let storage = SqliteScriptsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+        let storage = PostgresScriptsStorage::new(pool.clone());
         let service: Arc<dyn ScriptsService> = Arc::new(DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(users),
@@ -365,7 +361,7 @@ mod tests {
         (GrpcService { service }, pool)
     }
 
-    async fn insert_user(pool: &sqlx::SqlitePool, id: Uuid) {
+    async fn insert_user(pool: &sqlx::PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 

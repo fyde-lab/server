@@ -1,14 +1,14 @@
 mod grpc_handler;
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
 pub use models::{NewScript, Script, ScriptSettings, UpdateScript};
 pub use service::DefaultScriptsService;
-pub use storage_sqlite::SqliteScriptsStorage;
+pub use storage_postgres::PostgresScriptsStorage;
 
 use async_trait::async_trait;
 #[cfg(test)]

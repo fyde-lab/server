@@ -1,12 +1,12 @@
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 #[cfg(test)]
 use mockall::automock;
 pub use service::DefaultOpaqueServer;
 #[cfg(test)]
 pub(crate) use service::FydeCipherSuite;
-pub use storage_sqlite::load_or_create_server_setup;
+pub use storage_postgres::load_or_create_server_setup;
 
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum OpaqueError {

@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS user_scripts (
-    user_id TEXT NOT NULL REFERENCES users (id),
-    script_id TEXT NOT NULL REFERENCES scripts (id),
-    enabled_at INTEGER NOT NULL,
+    user_id UUID NOT NULL REFERENCES users (id),
+    script_id UUID NOT NULL REFERENCES scripts (id),
+    enabled_at BIGINT NOT NULL,
     PRIMARY KEY (user_id, script_id)
 );
 

@@ -1,6 +1,6 @@
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
@@ -8,7 +8,7 @@ pub use models::{
     Account, DeleteAccount, FetchAccountById, FetchAccountPlan, NewAccount, ReserveSize,
 };
 pub use service::DefaultAccountsService;
-pub use storage_sqlite::SqliteAccountsStorage;
+pub use storage_postgres::PostgresAccountsStorage;
 
 use async_trait::async_trait;
 #[cfg(test)]

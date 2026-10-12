@@ -1,12 +1,12 @@
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 #[cfg(test)]
 pub(crate) use models::FakePlan;
 pub use models::{ADMIN_PLAN_ID, FREE_PLAN_ID, FetchPlanById, Plan};
 pub use service::DefaultPlansService;
-pub use storage_sqlite::SqlitePlansStorage;
+pub use storage_postgres::PostgresPlansStorage;
 
 use async_trait::async_trait;
 #[cfg(test)]

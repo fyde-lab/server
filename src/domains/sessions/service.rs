@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    NewSession, Result, Session, SessionsError, SessionsService, storage_sqlite::SessionsStorage,
+    NewSession, Result, Session, SessionsError, SessionsService, storage_postgres::SessionsStorage,
 };
 
 /// The default [`SessionsService`] implementation: generates session ids and
@@ -69,7 +69,7 @@ impl SessionsService for DefaultSessionsService {
 mod tests {
     use super::*;
     use crate::domains::sessions::FakeSession;
-    use crate::domains::sessions::storage_sqlite::MockSessionsStorage;
+    use crate::domains::sessions::storage_postgres::MockSessionsStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::token::MockTokenProvider;
     use crate::tools::uuid::MockUuidProvider;

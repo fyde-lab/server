@@ -28,8 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=builder /build/server/target/release/fyde-server /app/fyde-server
 
-ENV DATABASE_URL=sqlite:///data/fyde.db
-VOLUME ["/data"]
+# Set DATABASE_URL to the Postgres database to use, e.g.
+# postgres://fyde:secret@db:5432/fyde (created on first start if missing).
 EXPOSE 40051
 
 ENTRYPOINT ["/app/fyde-server"]

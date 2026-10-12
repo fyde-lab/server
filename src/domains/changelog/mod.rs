@@ -1,12 +1,12 @@
 mod grpc_handler;
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::ChangelogEntry;
 pub use service::DefaultService;
-pub use storage_sqlite::SqliteChangelogStorage;
+pub use storage_postgres::PostgresChangelogStorage;
 
 #[cfg(test)]
 pub(crate) use models::FakeChangelogEntry;

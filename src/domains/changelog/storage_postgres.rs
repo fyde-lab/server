@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
@@ -34,16 +34,16 @@ pub trait ChangelogStorage: Send + Sync {
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>>;
 }
 
-/// A [`ChangelogStorage`] backed by a SQLite database.
-pub struct SqliteChangelogStorage {
-    pool: SqlitePool,
+/// A [`ChangelogStorage`] backed by a Postgres database.
+pub struct PostgresChangelogStorage {
+    pool: PgPool,
 }
 
-impl SqliteChangelogStorage {
+impl PostgresChangelogStorage {
     /// `pool` is expected to already have the `changelog` table migrated
-    /// onto it (see [`crate::tools::sqlite::connect`]), and to be shared with the
-    /// other storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool) -> Self {
+    /// onto it (see [`crate::tools::postgres::connect`]), and to be shared with the
+    /// other storages persisting to the same Postgres database.
+    pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
@@ -57,17 +57,17 @@ impl SqliteChangelogStorage {
 }
 
 #[async_trait]
-impl ChangelogStorage for SqliteChangelogStorage {
+impl ChangelogStorage for PostgresChangelogStorage {
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO changelog (id, user_id, encrypted_content, size_byte, previous_id) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO changelog (id, user_id, encrypted_content, size_byte, previous_id) VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(entry.id.to_string())
-        .bind(entry.user_id.to_string())
+        .bind(entry.id)
+        .bind(entry.user_id)
         .bind(&entry.encrypted_content)
         .bind(entry.size_byte as i64)
-        .bind(entry.previous_id.map(|id| id.to_string()))
+        .bind(entry.previous_id)
         .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -79,9 +79,9 @@ impl ChangelogStorage for SqliteChangelogStorage {
         let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT id, user_id, encrypted_content, size_byte, previous_id FROM changelog
-             WHERE id > ? ORDER BY id ASC LIMIT ?",
+             WHERE id > $1 ORDER BY id ASC LIMIT $2",
         )
-        .bind(id.unwrap_or(Uuid::nil()).to_string())
+        .bind(id.unwrap_or(Uuid::nil()))
         .bind(limit)
         .fetch_all(&mut *conn)
         .await
@@ -89,19 +89,13 @@ impl ChangelogStorage for SqliteChangelogStorage {
 
         rows.into_iter()
             .map(|row| {
-                let id: String = row.try_get("id").map_err(storage_err)?;
-                let user_id: String = row.try_get("user_id").map_err(storage_err)?;
                 let size_byte: i64 = row.try_get("size_byte").map_err(storage_err)?;
-                let previous_id: Option<String> =
-                    row.try_get("previous_id").map_err(storage_err)?;
                 Ok(ChangelogEntry {
-                    id: Uuid::parse_str(&id).map_err(storage_err)?,
-                    user_id: Uuid::parse_str(&user_id).map_err(storage_err)?,
+                    id: row.try_get("id").map_err(storage_err)?,
+                    user_id: row.try_get("user_id").map_err(storage_err)?,
                     encrypted_content: row.try_get("encrypted_content").map_err(storage_err)?,
                     size_byte: size_byte as u64,
-                    previous_id: previous_id
-                        .map(|id| Uuid::parse_str(&id).map_err(storage_err))
-                        .transpose()?,
+                    previous_id: row.try_get("previous_id").map_err(storage_err)?,
                 })
             })
             .collect()
@@ -110,34 +104,30 @@ impl ChangelogStorage for SqliteChangelogStorage {
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>> {
         let mut conn = self.connection().await?;
         let row =
-            sqlx::query("SELECT id FROM changelog WHERE user_id = ? ORDER BY id DESC LIMIT 1")
-                .bind(user_id.to_string())
+            sqlx::query("SELECT id FROM changelog WHERE user_id = $1 ORDER BY id DESC LIMIT 1")
+                .bind(user_id)
                 .fetch_optional(&mut *conn)
                 .await
                 .map_err(storage_err)?;
 
-        row.map(|row| {
-            let id: String = row.try_get("id").map_err(storage_err)?;
-            Uuid::parse_str(&id).map_err(storage_err)
-        })
-        .transpose()
+        row.map(|row| row.try_get("id").map_err(storage_err))
+            .transpose()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::postgres::TestDatabase;
 
-    async fn storage() -> (SqliteChangelogStorage, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        (SqliteChangelogStorage::new(pool.clone()), pool)
+    async fn storage() -> (PostgresChangelogStorage, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        (PostgresChangelogStorage::new(pool.clone()), pool)
     }
 
     /// Inserts a fixture user row so entries referencing `id` satisfy the
     /// `changelog.user_id` foreign key.
-    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+    async fn insert_user(pool: &PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 

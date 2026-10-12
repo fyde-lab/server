@@ -7,7 +7,7 @@ use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvi
 
 use super::{
     Account, AccountsError, AccountsService, DeleteAccount, FetchAccountById, FetchAccountPlan,
-    NewAccount, ReserveSize, Result, storage_sqlite::AccountsStorage,
+    NewAccount, ReserveSize, Result, storage_postgres::AccountsStorage,
 };
 
 /// The default [`AccountsService`] implementation: generates account ids,
@@ -147,7 +147,7 @@ impl AccountsService for DefaultAccountsService {
 mod tests {
     use super::*;
     use crate::domains::accounts::FakeAccount;
-    use crate::domains::accounts::storage_sqlite::MockAccountsStorage;
+    use crate::domains::accounts::storage_postgres::MockAccountsStorage;
     use crate::domains::plans::{FakePlan, MockPlansService, PlansError};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::transactor::FakeTransactor;

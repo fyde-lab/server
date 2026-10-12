@@ -3,47 +3,57 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sqlx::pool::PoolConnection;
-use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::{Result, Transactor, TransactorError, Work};
 
+/// The advisory lock key every unit of work takes — see
+/// [`PostgresTransactor`]. Arbitrary, just distinctive: `"fyde-uow"` in
+/// ASCII.
+const UNIT_OF_WORK_LOCK: i64 = 0x6679_6465_2d75_6f77;
+
 tokio::task_local! {
-    /// The transaction opened by the [`SqliteTransactor::run`] call
+    /// The transaction opened by the [`PostgresTransactor::run`] call
     /// currently executing on this task, if any. Task-local rather than
     /// passed explicitly so storage methods keep their signatures (and
     /// services stay free of `sqlx` types): [`acquire`] picks it up on its
     /// own. Deliberately not inherited by tasks spawned from inside the
     /// work, which run outside the transaction.
-    static CURRENT: Arc<Mutex<Transaction<'static, Sqlite>>>;
+    static CURRENT: Arc<Mutex<Transaction<'static, Postgres>>>;
 }
 
-/// A [`Transactor`] backed by a SQLite transaction on `pool`. Every storage
-/// call made from inside a unit of work runs on that transaction, as long
-/// as the storage gets its connection through [`acquire`] (with the
-/// single-connection pool from [`crate::tools::sqlite::connect`], a storage
-/// using the pool directly from inside a unit of work would wait on the
-/// very connection the transaction holds).
+/// A [`Transactor`] backed by a Postgres transaction on `pool`. Every
+/// storage call made from inside a unit of work runs on that transaction,
+/// as long as the storage gets its connection through [`acquire`] (a
+/// storage using the pool directly would run outside it, on another
+/// connection, and could even deadlock against it on a row it locked).
 ///
-/// Holding the pool's only connection for the whole unit of work also
-/// serializes it against every other database access, so a
-/// read-then-write inside one (e.g. "count users, then insert one") can't
-/// interleave with another request's.
+/// Every transaction first takes the same transaction-scoped advisory lock
+/// ([`UNIT_OF_WORK_LOCK`]), held until it commits or rolls back, so units
+/// of work are serialized against each other: a read-then-write inside one
+/// (e.g. "count users, then insert one", or "check the quota, then bump the
+/// total") can't interleave with another request's. Under Postgres's
+/// default `READ COMMITTED` isolation, each statement after the lock is
+/// taken sees everything committed before it, so the read always reflects
+/// the previous unit of work's writes. Storage calls made outside any unit
+/// of work don't take the lock, and run concurrently on the pool's other
+/// connections.
 #[derive(Clone)]
-pub struct SqliteTransactor {
-    pool: SqlitePool,
+pub struct PostgresTransactor {
+    pool: PgPool,
 }
 
-impl SqliteTransactor {
+impl PostgresTransactor {
     /// `pool` must be the same pool the storages taking part in its
     /// transactions were built with.
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 }
 
 #[async_trait]
-impl Transactor for SqliteTransactor {
+impl Transactor for PostgresTransactor {
     async fn run<'a>(&'a self, work: Work<'a>) -> Result<()> {
         if let Ok(current) = CURRENT.try_with(Arc::clone) {
             return run_nested(&current, work).await;
@@ -55,6 +65,15 @@ impl Transactor for SqliteTransactor {
             .await
             .map_err(|err| TransactorError(format!("failed to begin transaction: {err}")))?;
         let current = Arc::new(Mutex::new(tx));
+
+        // Dropping `current` on failure rolls the transaction back.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(UNIT_OF_WORK_LOCK)
+            .execute(&mut **current.lock().await)
+            .await
+            .map_err(|err| {
+                TransactorError(format!("failed to take the unit of work lock: {err}"))
+            })?;
 
         let commit = CURRENT.scope(current.clone(), work).await;
 
@@ -80,10 +99,10 @@ impl Transactor for SqliteTransactor {
 
 /// Runs `work` inside a savepoint of the already-open `current`
 /// transaction, so a failing nested unit of work only discards its own
-/// writes. Every level reuses the same savepoint name: SQLite resolves
+/// writes. Every level reuses the same savepoint name: Postgres resolves
 /// `ROLLBACK TO`/`RELEASE` to the innermost savepoint carrying it, so
 /// properly nested calls never need distinct ones.
-async fn run_nested(current: &Mutex<Transaction<'static, Sqlite>>, work: Work<'_>) -> Result<()> {
+async fn run_nested(current: &Mutex<Transaction<'static, Postgres>>, work: Work<'_>) -> Result<()> {
     execute(current, "SAVEPOINT transactor", "failed to open savepoint").await?;
 
     if work.await {
@@ -100,7 +119,7 @@ async fn run_nested(current: &Mutex<Transaction<'static, Sqlite>>, work: Work<'_
 }
 
 async fn execute(
-    current: &Mutex<Transaction<'static, Sqlite>>,
+    current: &Mutex<Transaction<'static, Postgres>>,
     sql: &'static str,
     context: &str,
 ) -> Result<()> {
@@ -114,16 +133,16 @@ async fn execute(
 
 /// A connection handed out by [`acquire`]: either the current unit of
 /// work's transaction, or a plain connection from the pool. Derefs to a
-/// [`SqliteConnection`], so a query runs on it with `.execute(&mut *conn)`.
+/// [`PgConnection`], so a query runs on it with `.execute(&mut *conn)`.
 pub enum Connection {
-    Pooled(PoolConnection<Sqlite>),
-    Transaction(OwnedMutexGuard<Transaction<'static, Sqlite>>),
+    Pooled(PoolConnection<Postgres>),
+    Transaction(OwnedMutexGuard<Transaction<'static, Postgres>>),
 }
 
 impl Deref for Connection {
-    type Target = SqliteConnection;
+    type Target = PgConnection;
 
-    fn deref(&self) -> &SqliteConnection {
+    fn deref(&self) -> &PgConnection {
         match self {
             Connection::Pooled(conn) => conn,
             Connection::Transaction(tx) => tx,
@@ -132,7 +151,7 @@ impl Deref for Connection {
 }
 
 impl DerefMut for Connection {
-    fn deref_mut(&mut self) -> &mut SqliteConnection {
+    fn deref_mut(&mut self) -> &mut PgConnection {
         match self {
             Connection::Pooled(conn) => conn,
             Connection::Transaction(tx) => tx,
@@ -140,13 +159,13 @@ impl DerefMut for Connection {
     }
 }
 
-/// The connection every SQLite storage must run its queries on, instead of
-/// using its pool directly: the transaction of the [`SqliteTransactor`]
+/// The connection every Postgres storage must run its queries on, instead
+/// of using its pool directly: the transaction of the [`PostgresTransactor`]
 /// unit of work currently running on this task, if any, or else a
 /// connection from `pool`. Drop it as soon as the storage call is done
-/// with it — with the single-connection pool, holding it blocks every
-/// other database access.
-pub async fn acquire(pool: &SqlitePool) -> std::result::Result<Connection, sqlx::Error> {
+/// with it — holding it keeps a pooled connection (or the unit of work's
+/// transaction) from every other caller.
+pub async fn acquire(pool: &PgPool) -> std::result::Result<Connection, sqlx::Error> {
     match CURRENT.try_with(Arc::clone) {
         Ok(current) => Ok(Connection::Transaction(current.lock_owned().await)),
         Err(_) => Ok(Connection::Pooled(pool.acquire().await?)),
@@ -158,6 +177,7 @@ mod tests {
     use sqlx::Row;
 
     use super::*;
+    use crate::tools::postgres::TestDatabase;
 
     #[derive(Debug, PartialEq)]
     enum TestError {
@@ -172,23 +192,21 @@ mod tests {
         }
     }
 
-    async fn setup() -> (Arc<dyn Transactor>, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
+    async fn setup() -> (Arc<dyn Transactor>, TestDatabase) {
+        let db = TestDatabase::create().await.unwrap();
+        sqlx::query("CREATE TABLE items (value BIGINT NOT NULL)")
+            .execute(db.pool())
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE items (value INTEGER NOT NULL)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        (Arc::new(SqliteTransactor::new(pool.clone())), pool)
+        (Arc::new(PostgresTransactor::new(db.pool().clone())), db)
     }
 
     /// Inserts `value` the way a storage would: through [`acquire`].
-    async fn insert(pool: &SqlitePool, value: i64) -> std::result::Result<(), TestError> {
+    async fn insert(pool: &PgPool, value: i64) -> std::result::Result<(), TestError> {
         let mut conn = acquire(pool)
             .await
             .map_err(|err| TestError::Sql(err.to_string()))?;
-        sqlx::query("INSERT INTO items (value) VALUES (?)")
+        sqlx::query("INSERT INTO items (value) VALUES ($1)")
             .bind(value)
             .execute(&mut *conn)
             .await
@@ -196,7 +214,7 @@ mod tests {
         Ok(())
     }
 
-    async fn values(pool: &SqlitePool) -> Vec<i64> {
+    async fn values(pool: &PgPool) -> Vec<i64> {
         sqlx::query("SELECT value FROM items ORDER BY value")
             .fetch_all(pool)
             .await
@@ -285,6 +303,36 @@ mod tests {
 
         assert_eq!(err, TestError::Work);
         assert_eq!(values(&pool).await, Vec::<i64>::new());
+    }
+
+    #[tokio::test]
+    async fn concurrent_units_of_work_are_serialized_against_each_other() {
+        let (transactor, pool) = setup().await;
+
+        // Reads the current maximum and inserts the next value after a
+        // pause: two interleaved runs would both read the same maximum and
+        // insert the same value.
+        let insert_next = || {
+            transactor.transaction(async {
+                let max: i64 = {
+                    let mut conn = acquire(&pool)
+                        .await
+                        .map_err(|err| TestError::Sql(err.to_string()))?;
+                    sqlx::query_scalar("SELECT COALESCE(MAX(value), 0) FROM items")
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(|err| TestError::Sql(err.to_string()))?
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                insert(&pool, max + 1).await
+            })
+        };
+
+        let (first, second) = tokio::join!(insert_next(), insert_next());
+
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(values(&pool).await, vec![1, 2]);
     }
 
     #[tokio::test]

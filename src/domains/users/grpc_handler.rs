@@ -319,6 +319,7 @@ impl UsersServiceTrait for UsersGrpcService {
 
 #[cfg(test)]
 mod tests {
+    use crate::tools::postgres::TestDatabase;
     use std::sync::Arc;
 
     use opaque_ke::rand::rngs::OsRng;
@@ -329,31 +330,26 @@ mod tests {
 
     use super::*;
     use crate::domains::accounts::{
-        AccountsService, DefaultAccountsService, SqliteAccountsStorage,
+        AccountsService, DefaultAccountsService, PostgresAccountsStorage,
     };
     use crate::domains::errors::DefaultErrorsService;
-    use crate::domains::plans::{DefaultPlansService, PlansService, SqlitePlansStorage};
-    use crate::domains::sessions::{DefaultSessionsService, FakeSession, SqliteSessionsStorage};
-    use crate::domains::users::{DefaultUsersService, SqliteUsersStorage};
+    use crate::domains::plans::{DefaultPlansService, PlansService, PostgresPlansStorage};
+    use crate::domains::sessions::{DefaultSessionsService, FakeSession, PostgresSessionsStorage};
+    use crate::domains::users::{DefaultUsersService, PostgresUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::opaque::{DefaultOpaqueServer, FydeCipherSuite};
     use crate::tools::token::DefaultTokenProvider;
-    use crate::tools::transactor::SqliteTransactor;
+    use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
 
-    async fn grpc_service() -> UsersGrpcService {
-        grpc_service_with_pool().await.0
-    }
-
-    /// Like [`grpc_service`], also returning the pool backing it, for tests
-    /// inspecting the database directly.
-    async fn grpc_service_with_pool() -> (UsersGrpcService, sqlx::SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
+    /// The service under test, plus the database backing it, which must be
+    /// kept alive for as long as the service is used: dropping it drops the
+    /// database.
+    async fn grpc_service() -> (UsersGrpcService, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
         let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
 
-        let sessions_storage = SqliteSessionsStorage::new(pool.clone(), uuid_provider.clone());
+        let sessions_storage = PostgresSessionsStorage::new(pool.clone());
         let sessions: Arc<dyn SessionsService> = Arc::new(DefaultSessionsService::new(
             Arc::new(sessions_storage),
             uuid_provider.clone(),
@@ -362,19 +358,19 @@ mod tests {
         ));
 
         let plans: Arc<dyn PlansService> = Arc::new(DefaultPlansService::new(Arc::new(
-            SqlitePlansStorage::new(pool.clone()),
+            PostgresPlansStorage::new(pool.clone()),
         )));
-        let accounts_storage = SqliteAccountsStorage::new(pool.clone(), uuid_provider.clone());
+        let accounts_storage = PostgresAccountsStorage::new(pool.clone());
         let accounts: Arc<dyn AccountsService> = Arc::new(DefaultAccountsService::new(
             Arc::new(accounts_storage),
             plans,
             uuid_provider.clone(),
             Arc::new(DefaultClockProvider),
-            Arc::new(SqliteTransactor::new(pool.clone())),
+            Arc::new(PostgresTransactor::new(pool.clone())),
         ));
 
         let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
-        let users_storage = SqliteUsersStorage::new(pool.clone(), uuid_provider.clone());
+        let users_storage = PostgresUsersStorage::new(pool.clone());
         let mut rng = OsRng;
         let opaque = Arc::new(DefaultOpaqueServer::new(ServerSetupForTests::new(&mut rng)));
         let service: Arc<dyn UsersService> = Arc::new(DefaultUsersService::new(
@@ -385,7 +381,7 @@ mod tests {
             Arc::new(DefaultClockProvider),
             opaque,
             errors_service.clone(),
-            Arc::new(SqliteTransactor::new(pool.clone())),
+            Arc::new(PostgresTransactor::new(pool.clone())),
         ));
 
         (
@@ -506,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn registering_opens_a_session_and_returns_a_token() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let response = create_user(
             &grpc,
@@ -521,7 +517,7 @@ mod tests {
 
     #[tokio::test]
     async fn registering_names_the_session_from_the_device_name_field() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let token = create_user(
             &grpc,
@@ -538,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn finish_registration_rejects_a_duplicate_username() {
-        let (grpc, pool) = grpc_service_with_pool().await;
+        let (grpc, pool) = grpc_service().await;
         create_user(&grpc, "alice", "first-password", "device").await;
 
         let opaque_upload = opaque_register(&grpc, "alice", "second-password").await;
@@ -557,7 +553,7 @@ mod tests {
         // The account created for the rejected registration was rolled back
         // along with it, leaving only the first user's.
         let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
-            .fetch_one(&pool)
+            .fetch_one(&*pool)
             .await
             .unwrap();
         assert_eq!(accounts, 1);
@@ -565,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_returns_a_session_token_on_correct_credentials() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
         let response = opaque_login(&grpc, "alice", "correct horse battery staple", "device").await;
@@ -575,7 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_names_the_session_from_the_device_name_field() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
         let token = opaque_login(
@@ -593,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_rejects_incorrect_credentials() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "correct horse battery staple", "device").await;
 
         let err = try_opaque_login(&grpc, "alice", "wrong password", "device")
@@ -605,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_rejects_an_unknown_username() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let err = try_opaque_login(&grpc, "nobody", "whatever", "device")
             .await
@@ -616,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_revokes_the_session() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "correct horse battery staple", "device").await;
         let login = opaque_login(&grpc, "alice", "correct horse battery staple", "device").await;
 
@@ -638,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_rejects_a_request_without_a_token() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let err = grpc
             .logout(Request::new(LogoutRequest {}))
@@ -699,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn change_password_lets_a_new_password_log_in() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "old password", "device").await;
         let user_id = user_id_for(&grpc, "alice").await;
 
@@ -719,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn change_password_rejects_the_old_password_afterwards() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "old password", "device").await;
         let user_id = user_id_for(&grpc, "alice").await;
 
@@ -742,7 +738,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_change_password_rejects_a_request_without_a_token() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let err = grpc
             .start_change_password(Request::new(StartChangePasswordRequest {
@@ -756,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn finish_change_password_rejects_a_request_without_a_token() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let err = grpc
             .finish_change_password(Request::new(FinishChangePasswordRequest {
@@ -771,7 +767,7 @@ mod tests {
 
     #[tokio::test]
     async fn logout_rejects_an_invalid_token() {
-        let grpc = grpc_service().await;
+        let (grpc, _pool) = grpc_service().await;
 
         let mut request = Request::new(LogoutRequest {});
         request

@@ -1,6 +1,6 @@
 use opaque_ke::ServerSetup;
 use opaque_ke::rand::rngs::OsRng;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 
 use super::service::FydeCipherSuite;
 use super::{OpaqueError, Result};
@@ -15,21 +15,21 @@ fn storage_err(err: impl std::fmt::Display) -> OpaqueError {
 /// stable across restarts: every account's registration record and login
 /// exchange is computed relative to it, so replacing it would lock out
 /// every existing account. Idempotent under concurrent first-boot races
-/// (`INSERT OR IGNORE` followed by a read-back), rather than assuming only
+/// (`ON CONFLICT DO NOTHING` followed by a read-back), rather than assuming only
 /// one server process ever calls this against a fresh database.
-pub async fn load_or_create_server_setup(
-    pool: &SqlitePool,
-) -> Result<ServerSetup<FydeCipherSuite>> {
+pub async fn load_or_create_server_setup(pool: &PgPool) -> Result<ServerSetup<FydeCipherSuite>> {
     let mut rng = OsRng;
     let fresh = ServerSetup::<FydeCipherSuite>::new(&mut rng)
         .serialize()
         .to_vec();
 
-    sqlx::query("INSERT OR IGNORE INTO opaque_server_setup (id, data) VALUES (1, ?)")
-        .bind(&fresh)
-        .execute(pool)
-        .await
-        .map_err(storage_err)?;
+    sqlx::query(
+        "INSERT INTO opaque_server_setup (id, data) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&fresh)
+    .execute(pool)
+    .await
+    .map_err(storage_err)?;
 
     let row = sqlx::query("SELECT data FROM opaque_server_setup WHERE id = 1")
         .fetch_one(pool)
@@ -44,11 +44,10 @@ pub async fn load_or_create_server_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::postgres::TestDatabase;
 
-    async fn pool() -> SqlitePool {
-        crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap()
+    async fn pool() -> TestDatabase {
+        TestDatabase::create().await.unwrap()
     }
 
     #[tokio::test]
@@ -58,7 +57,7 @@ mod tests {
         let setup = load_or_create_server_setup(&pool).await.unwrap();
 
         let row = sqlx::query("SELECT data FROM opaque_server_setup WHERE id = 1")
-            .fetch_one(&pool)
+            .fetch_one(&*pool)
             .await
             .unwrap();
         let data: Vec<u8> = row.try_get("data").unwrap();

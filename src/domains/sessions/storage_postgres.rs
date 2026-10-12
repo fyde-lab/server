@@ -1,13 +1,11 @@
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 
 use crate::tools::transactor::{self, Connection};
-use crate::tools::uuid::UuidProvider;
 
 use super::{Result, Session, SessionsError};
 
@@ -45,21 +43,17 @@ pub trait SessionsStorage: Send + Sync {
     async fn delete_by_token(&self, token: &str) -> Result<bool>;
 }
 
-/// A [`SessionsStorage`] backed by a SQLite database.
-pub struct SqliteSessionsStorage {
-    pool: SqlitePool,
-    uuid_provider: Arc<dyn UuidProvider>,
+/// A [`SessionsStorage`] backed by a Postgres database.
+pub struct PostgresSessionsStorage {
+    pool: PgPool,
 }
 
-impl SqliteSessionsStorage {
+impl PostgresSessionsStorage {
     /// `pool` is expected to already have the `sessions` table migrated onto
-    /// it (see [`crate::tools::sqlite::connect`]), and to be shared with the other
-    /// storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
-        Self {
-            pool,
-            uuid_provider,
-        }
+    /// it (see [`crate::tools::postgres::connect`]), and to be shared with the other
+    /// storages persisting to the same Postgres database.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
     /// The connection every query in this storage runs on — see
@@ -72,14 +66,14 @@ impl SqliteSessionsStorage {
 }
 
 #[async_trait]
-impl SessionsStorage for SqliteSessionsStorage {
+impl SessionsStorage for PostgresSessionsStorage {
     async fn insert(&self, session: &Session) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(session.id.to_string())
-        .bind(session.user_id.to_string())
+        .bind(session.id)
+        .bind(session.user_id)
         .bind(&session.name)
         .bind(&session.token)
         .bind(to_unix_secs(session.created_at)?)
@@ -93,7 +87,7 @@ impl SessionsStorage for SqliteSessionsStorage {
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, token, created_at FROM sessions WHERE token = ?",
+            "SELECT id, user_id, name, token, created_at FROM sessions WHERE token = $1",
         )
         .bind(token)
         .fetch_optional(&mut *conn)
@@ -104,12 +98,12 @@ impl SessionsStorage for SqliteSessionsStorage {
             return Ok(None);
         };
 
-        Ok(Some(self.row_to_session(row)?))
+        Ok(Some(row_to_session(row)?))
     }
 
     async fn delete_by_token(&self, token: &str) -> Result<bool> {
         let mut conn = self.connection().await?;
-        let result = sqlx::query("DELETE FROM sessions WHERE token = ?")
+        let result = sqlx::query("DELETE FROM sessions WHERE token = $1")
             .bind(token)
             .execute(&mut *conn)
             .await
@@ -119,37 +113,31 @@ impl SessionsStorage for SqliteSessionsStorage {
     }
 }
 
-impl SqliteSessionsStorage {
-    fn row_to_session(&self, row: sqlx::sqlite::SqliteRow) -> Result<Session> {
-        let id: String = row.try_get("id").map_err(storage_err)?;
-        let user_id: String = row.try_get("user_id").map_err(storage_err)?;
-        Ok(Session {
-            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
-            user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
-            name: row.try_get("name").map_err(storage_err)?,
-            token: row.try_get("token").map_err(storage_err)?,
-            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
-        })
-    }
+fn row_to_session(row: sqlx::postgres::PgRow) -> Result<Session> {
+    Ok(Session {
+        id: row.try_get("id").map_err(storage_err)?,
+        user_id: row.try_get("user_id").map_err(storage_err)?,
+        name: row.try_get("name").map_err(storage_err)?,
+        token: row.try_get("token").map_err(storage_err)?,
+        created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::postgres::TestDatabase;
     use uuid::Uuid;
 
-    async fn storage() -> (SqliteSessionsStorage, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let storage = SqliteSessionsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+    async fn storage() -> (PostgresSessionsStorage, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        let storage = PostgresSessionsStorage::new(pool.clone());
         (storage, pool)
     }
 
     /// Inserts a fixture user row so sessions referencing `id` satisfy the
     /// `sessions.user_id` foreign key.
-    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+    async fn insert_user(pool: &PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 

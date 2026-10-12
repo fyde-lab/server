@@ -6,11 +6,11 @@ tasks:
     cmd: cargo build
 
   run:
-    desc: Run the gRPC server (listens on 0.0.0.0:40051, DATABASE_URL overrides sqlite path)
+    desc: Run the gRPC server (listens on 0.0.0.0:40051, DATABASE_URL selects the Postgres database)
     cmd: cargo run
 
   test:
-    desc: Run all tests
+    desc: Run all tests (needs Postgres, see TEST_DATABASE_URL)
     cmd: cargo test
 
   test-one:

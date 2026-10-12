@@ -1,12 +1,12 @@
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 #[cfg(test)]
 pub(crate) use models::FakeSession;
 pub use models::{NewSession, Session};
 pub use service::DefaultSessionsService;
-pub use storage_sqlite::SqliteSessionsStorage;
+pub use storage_postgres::PostgresSessionsStorage;
 
 use async_trait::async_trait;
 #[cfg(test)]

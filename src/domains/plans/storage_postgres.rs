@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 
 use crate::tools::transactor::{self, Connection};
 
@@ -20,17 +20,17 @@ pub trait PlansStorage: Send + Sync {
     async fn fetch_by_id(&self, plan_id: &str) -> Result<Option<Plan>>;
 }
 
-/// A [`PlansStorage`] backed by a SQLite database.
-pub struct SqlitePlansStorage {
-    pool: SqlitePool,
+/// A [`PlansStorage`] backed by a Postgres database.
+pub struct PostgresPlansStorage {
+    pool: PgPool,
 }
 
-impl SqlitePlansStorage {
+impl PostgresPlansStorage {
     /// `pool` is expected to already have the `plans` table migrated (and
-    /// seeded) onto it (see [`crate::tools::sqlite::connect`]), and to be
-    /// shared with the other storages persisting to the same SQLite
+    /// seeded) onto it (see [`crate::tools::postgres::connect`]), and to be
+    /// shared with the other storages persisting to the same Postgres
     /// database.
-    pub fn new(pool: SqlitePool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
@@ -44,11 +44,11 @@ impl SqlitePlansStorage {
 }
 
 #[async_trait]
-impl PlansStorage for SqlitePlansStorage {
+impl PlansStorage for PostgresPlansStorage {
     async fn fetch_by_id(&self, plan_id: &str) -> Result<Option<Plan>> {
         let mut conn = self.connection().await?;
         let row =
-            sqlx::query("SELECT id, max_users, max_scripts, max_size FROM plans WHERE id = ?")
+            sqlx::query("SELECT id, max_users, max_scripts, max_size FROM plans WHERE id = $1")
                 .bind(plan_id)
                 .fetch_optional(&mut *conn)
                 .await
@@ -75,17 +75,16 @@ impl PlansStorage for SqlitePlansStorage {
 mod tests {
     use super::*;
     use crate::domains::plans::FakePlan;
+    use crate::tools::postgres::TestDatabase;
 
-    async fn storage() -> SqlitePlansStorage {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        SqlitePlansStorage::new(pool)
+    async fn storage() -> (PostgresPlansStorage, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        (PostgresPlansStorage::new(pool.clone()), pool)
     }
 
     #[tokio::test]
     async fn the_free_plan_is_seeded() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let plan = storage.fetch_by_id("free").await.unwrap();
 
@@ -104,7 +103,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_basic_plan_is_seeded() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let plan = storage.fetch_by_id("basic").await.unwrap();
 
@@ -123,7 +122,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_admin_plan_is_seeded() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let plan = storage.fetch_by_id("admin").await.unwrap();
 
@@ -142,7 +141,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_unknown_plan_returns_none() {
-        let storage = storage().await;
+        let (storage, _pool) = storage().await;
 
         let plan = storage.fetch_by_id("gold").await.unwrap();
 

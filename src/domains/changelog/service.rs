@@ -10,7 +10,7 @@ use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
-use super::{ChangelogEntry, ChangelogError, Result, Service, storage_sqlite::ChangelogStorage};
+use super::{ChangelogEntry, ChangelogError, Result, Service, storage_postgres::ChangelogStorage};
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
 /// before the slowest one starts missing entries.
@@ -93,9 +93,10 @@ impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
         // Held across the latest-id read and the insert — see
         // `record_locks`. Taken before the transaction begins, and released
-        // only once it's committed: the transaction holds the pool's only
-        // connection, so waiting on this lock from inside it could deadlock
-        // against a holder waiting for that connection.
+        // only once it's committed: the transaction holds the unit-of-work
+        // lock every other transaction waits on (see `PostgresTransactor`),
+        // so waiting on this lock from inside it could deadlock against a
+        // holder waiting for that one.
         let lock = self.record_lock_for_user(user_id).await;
         let guard = lock.lock().await;
 
@@ -191,7 +192,7 @@ impl Service for DefaultService {
 mod tests {
     use super::*;
     use crate::domains::changelog::FakeChangelogEntry;
-    use crate::domains::changelog::storage_sqlite::MockChangelogStorage;
+    use crate::domains::changelog::storage_postgres::MockChangelogStorage;
     use crate::domains::users::{MockUsersService, UsersError};
     use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;

@@ -64,6 +64,21 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # Storage and gRPC handler tests each create (and drop) their own
+    # `fyde-test-<random>` database on this server, reached through
+    # `TEST_DATABASE_URL`'s default, postgres://postgres@127.0.0.1:5432.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       # See the clippy job's comment on this step.
       - uses: jlumbroso/free-disk-space@main

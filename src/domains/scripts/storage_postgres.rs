@@ -1,14 +1,12 @@
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
-use crate::tools::uuid::UuidProvider;
 
 use super::{Result, Script, ScriptSettings, ScriptsError};
 
@@ -79,21 +77,17 @@ pub trait ScriptsStorage: Send + Sync {
     async fn list_public(&self) -> Result<Vec<Script>>;
 }
 
-/// A [`ScriptsStorage`] backed by a SQLite database.
-pub struct SqliteScriptsStorage {
-    pool: SqlitePool,
-    uuid_provider: Arc<dyn UuidProvider>,
+/// A [`ScriptsStorage`] backed by a Postgres database.
+pub struct PostgresScriptsStorage {
+    pool: PgPool,
 }
 
-impl SqliteScriptsStorage {
+impl PostgresScriptsStorage {
     /// `pool` is expected to already have the `scripts` table migrated onto
-    /// it (see [`crate::tools::sqlite::connect`]), and to be shared with the
-    /// other storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
-        Self {
-            pool,
-            uuid_provider,
-        }
+    /// it (see [`crate::tools::postgres::connect`]), and to be shared with the
+    /// other storages persisting to the same Postgres database.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
     /// The connection every query in this storage runs on — see
@@ -106,14 +100,14 @@ impl SqliteScriptsStorage {
 }
 
 #[async_trait]
-impl ScriptsStorage for SqliteScriptsStorage {
+impl ScriptsStorage for PostgresScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
-        .bind(script.id.to_string())
-        .bind(script.user_id.to_string())
+        .bind(script.id)
+        .bind(script.user_id)
         .bind(&script.name)
         .bind(&script.description)
         .bind(&script.short_description)
@@ -135,9 +129,9 @@ impl ScriptsStorage for SqliteScriptsStorage {
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type FROM scripts WHERE id = ?",
+            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type FROM scripts WHERE id = $1",
         )
-        .bind(id.to_string())
+        .bind(id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -146,16 +140,16 @@ impl ScriptsStorage for SqliteScriptsStorage {
             return Ok(None);
         };
 
-        Ok(Some(self.row_to_script(row)?))
+        Ok(Some(row_to_script(row)?))
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT OR IGNORE INTO user_scripts (user_id, script_id, enabled_at) VALUES (?, ?, ?)",
+            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
         )
-        .bind(user_id.to_string())
-        .bind(script_id.to_string())
+        .bind(user_id)
+        .bind(script_id)
         .bind(to_unix_secs(enabled_at)?)
         .execute(&mut *conn)
         .await
@@ -166,9 +160,9 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn is_enabled(&self, user_id: Uuid, script_id: Uuid) -> Result<bool> {
         let mut conn = self.connection().await?;
-        let row = sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = ? AND script_id = ?")
-            .bind(user_id.to_string())
-            .bind(script_id.to_string())
+        let row = sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = $1 AND script_id = $2")
+            .bind(user_id)
+            .bind(script_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(storage_err)?;
@@ -181,9 +175,9 @@ impl ScriptsStorage for SqliteScriptsStorage {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM user_scripts \
              INNER JOIN users ON users.id = user_scripts.user_id \
-             WHERE users.account_id = ?",
+             WHERE users.account_id = $1",
         )
-        .bind(account_id.to_string())
+        .bind(account_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -193,9 +187,9 @@ impl ScriptsStorage for SqliteScriptsStorage {
 
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
         let mut conn = self.connection().await?;
-        sqlx::query("DELETE FROM user_scripts WHERE user_id = ? AND script_id = ?")
-            .bind(user_id.to_string())
-            .bind(script_id.to_string())
+        sqlx::query("DELETE FROM user_scripts WHERE user_id = $1 AND script_id = $2")
+            .bind(user_id)
+            .bind(script_id)
             .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
@@ -209,23 +203,21 @@ impl ScriptsStorage for SqliteScriptsStorage {
             "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated, scripts.type \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
-             WHERE user_scripts.user_id = ? \
+             WHERE user_scripts.user_id = $1 \
              ORDER BY user_scripts.enabled_at DESC",
         )
-        .bind(user_id.to_string())
+        .bind(user_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(storage_err)?;
 
-        rows.into_iter()
-            .map(|row| self.row_to_script(row))
-            .collect()
+        rows.into_iter().map(row_to_script).collect()
     }
 
     async fn update(&self, script: &Script) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "UPDATE scripts SET name = ?, description = ?, short_description = ?, is_public = ?, icon = ?, version = ?, script = ?, settings = ?, checksum = ?, last_updated = ?, type = ? WHERE id = ?",
+            "UPDATE scripts SET name = $1, description = $2, short_description = $3, is_public = $4, icon = $5, version = $6, script = $7, settings = $8, checksum = $9, last_updated = $10, type = $11 WHERE id = $12",
         )
         .bind(&script.name)
         .bind(&script.description)
@@ -238,7 +230,7 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .bind(&script.r#type)
-        .bind(script.id.to_string())
+        .bind(script.id)
         .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -258,53 +250,45 @@ impl ScriptsStorage for SqliteScriptsStorage {
         .await
         .map_err(storage_err)?;
 
-        rows.into_iter()
-            .map(|row| self.row_to_script(row))
-            .collect()
+        rows.into_iter().map(row_to_script).collect()
     }
 }
 
-impl SqliteScriptsStorage {
-    fn row_to_script(&self, row: sqlx::sqlite::SqliteRow) -> Result<Script> {
-        let id: String = row.try_get("id").map_err(storage_err)?;
-        let user_id: String = row.try_get("user_id").map_err(storage_err)?;
-        let version: i64 = row.try_get("version").map_err(storage_err)?;
-        let settings: String = row.try_get("settings").map_err(storage_err)?;
-        Ok(Script {
-            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
-            user_id: self.uuid_provider.parse(&user_id).map_err(storage_err)?,
-            name: row.try_get("name").map_err(storage_err)?,
-            description: row.try_get("description").map_err(storage_err)?,
-            short_description: row.try_get("short_description").map_err(storage_err)?,
-            is_public: row.try_get("is_public").map_err(storage_err)?,
-            icon: row.try_get("icon").map_err(storage_err)?,
-            version: version as u64,
-            script: row.try_get("script").map_err(storage_err)?,
-            settings: from_settings_json(&settings)?,
-            checksum: row.try_get("checksum").map_err(storage_err)?,
-            last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
-            r#type: row.try_get("type").map_err(storage_err)?,
-        })
-    }
+fn row_to_script(row: sqlx::postgres::PgRow) -> Result<Script> {
+    let version: i64 = row.try_get("version").map_err(storage_err)?;
+    let settings: String = row.try_get("settings").map_err(storage_err)?;
+    Ok(Script {
+        id: row.try_get("id").map_err(storage_err)?,
+        user_id: row.try_get("user_id").map_err(storage_err)?,
+        name: row.try_get("name").map_err(storage_err)?,
+        description: row.try_get("description").map_err(storage_err)?,
+        short_description: row.try_get("short_description").map_err(storage_err)?,
+        is_public: row.try_get("is_public").map_err(storage_err)?,
+        icon: row.try_get("icon").map_err(storage_err)?,
+        version: version as u64,
+        script: row.try_get("script").map_err(storage_err)?,
+        settings: from_settings_json(&settings)?,
+        checksum: row.try_get("checksum").map_err(storage_err)?,
+        last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
+        r#type: row.try_get("type").map_err(storage_err)?,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domains::scripts::models::{ScriptParameter, ScriptParameterType};
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::postgres::TestDatabase;
 
-    async fn storage() -> (SqliteScriptsStorage, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let storage = SqliteScriptsStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+    async fn storage() -> (PostgresScriptsStorage, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        let storage = PostgresScriptsStorage::new(pool.clone());
         (storage, pool)
     }
 
     /// Inserts a fixture user row so scripts referencing `id` satisfy the
     /// `scripts.user_id` foreign key.
-    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+    async fn insert_user(pool: &PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 
@@ -328,21 +312,21 @@ mod tests {
 
     /// Inserts a fixture script row so `user_scripts` rows referencing `id`
     /// satisfy the `user_scripts.script_id` foreign key.
-    async fn insert_script(pool: &SqlitePool, id: Uuid, user_id: Uuid) {
+    async fn insert_script(pool: &PgPool, id: Uuid, user_id: Uuid) {
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES (?, ?, 1, 'echo hello', 1700000000)",
+            "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES ($1, $2, 1, 'echo hello', 1700000000)",
         )
-        .bind(id.to_string())
-        .bind(user_id.to_string())
+        .bind(id)
+        .bind(user_id)
         .execute(pool)
         .await
         .unwrap();
     }
 
-    async fn is_enabled(pool: &SqlitePool, user_id: Uuid, script_id: Uuid) -> bool {
-        sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = ? AND script_id = ?")
-            .bind(user_id.to_string())
-            .bind(script_id.to_string())
+    async fn is_enabled(pool: &PgPool, user_id: Uuid, script_id: Uuid) -> bool {
+        sqlx::query("SELECT 1 FROM user_scripts WHERE user_id = $1 AND script_id = $2")
+            .bind(user_id)
+            .bind(script_id)
             .fetch_optional(pool)
             .await
             .unwrap()
@@ -455,12 +439,12 @@ mod tests {
         insert_user(&pool, other_account_user_id).await;
         let second_user_id = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES (?, ?, x'01', 1700000000, ?)",
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES ($1, $2, '\\x01', 1700000000, $3)",
         )
-        .bind(second_user_id.to_string())
+        .bind(second_user_id)
         .bind(format!("user-{second_user_id}"))
-        .bind(account_id.to_string())
-        .execute(&pool)
+        .bind(account_id)
+        .execute(&*pool)
         .await
         .unwrap();
 

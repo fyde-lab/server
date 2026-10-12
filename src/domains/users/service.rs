@@ -18,7 +18,7 @@ use crate::tools::uuid::UuidProvider;
 use super::{
     AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
     LoggedInUser, NewUser, Result, Role, StartChangePassword, StartLogin, StartRegistration, User,
-    UsersError, UsersService, storage_sqlite::UsersStorage,
+    UsersError, UsersService, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -363,7 +363,7 @@ mod tests {
     use crate::domains::errors::DefaultErrorsService;
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::FakeUser;
-    use crate::domains::users::storage_sqlite::MockUsersStorage;
+    use crate::domains::users::storage_postgres::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::opaque::MockOpaqueServer;
     use crate::tools::transactor::FakeTransactor;

@@ -5,18 +5,18 @@
 //!
 //! Services depend only on the storage-agnostic [`Transactor`] trait and
 //! wrap their unit of work in [`Transactor::transaction`]; the concrete
-//! [`SqliteTransactor`] makes every storage call issued from inside that
-//! work (through [`acquire`]) run on the same SQLite transaction, committed
+//! [`PostgresTransactor`] makes every storage call issued from inside that
+//! work (through [`acquire`]) run on the same Postgres transaction, committed
 //! if the work succeeds and rolled back if it fails.
 
-mod storage_sqlite;
+mod storage_postgres;
 
 use std::future::Future;
 use std::pin::Pin;
 
 use async_trait::async_trait;
 
-pub use storage_sqlite::{Connection, SqliteTransactor, acquire};
+pub use storage_postgres::{Connection, PostgresTransactor, acquire};
 
 #[derive(Debug, thiserror::Error)]
 #[error("transaction error: {0}")]

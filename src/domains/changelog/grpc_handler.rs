@@ -108,28 +108,27 @@ impl From<ChangelogEntry> for ConsumeSinceResponse {
 
 #[cfg(test)]
 mod tests {
-    use sqlx::SqlitePool;
+    use crate::tools::postgres::TestDatabase;
+    use sqlx::PgPool;
 
     use super::*;
-    use crate::domains::changelog::{DefaultService, SqliteChangelogStorage};
+    use crate::domains::changelog::{DefaultService, PostgresChangelogStorage};
     use crate::domains::sessions::FakeSession;
     use crate::domains::users::MockUsersService;
-    use crate::tools::transactor::SqliteTransactor;
+    use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn grpc_service() -> (GrpcService, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
+    async fn grpc_service() -> (GrpcService, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
 
-        let storage = SqliteChangelogStorage::new(pool.clone());
+        let storage = PostgresChangelogStorage::new(pool.clone());
         let mut users = MockUsersService::new();
         users.expect_add_to_total_size().returning(|_| Ok(()));
         let service: Arc<dyn Service> = Arc::new(DefaultService::new(
             Arc::new(storage),
             Arc::new(DefaultUuidProvider),
             Arc::new(users),
-            Arc::new(SqliteTransactor::new(pool.clone())),
+            Arc::new(PostgresTransactor::new(pool.clone())),
         ));
 
         (GrpcService { service }, pool)
@@ -137,7 +136,7 @@ mod tests {
 
     /// Inserts a fixture user row so entries referencing `id` satisfy the
     /// `changelog.user_id` foreign key.
-    async fn insert_user(pool: &SqlitePool, id: Uuid) {
+    async fn insert_user(pool: &PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 

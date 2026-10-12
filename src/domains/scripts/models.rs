@@ -41,7 +41,7 @@ pub struct ScriptParameter {
 
 /// A script's declared configuration schema: the parameters it needs from
 /// the user before it can run. Persisted as JSON (see
-/// `storage_sqlite.rs`'s `settings` column) rather than normalized into its
+/// `storage_postgres.rs`'s `settings` column) rather than normalized into its
 /// own table, since it's only ever read/written whole, never queried by
 /// field.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::{FetchPlanById, Plan, PlansService, Result, storage_sqlite::PlansStorage};
+use super::{FetchPlanById, Plan, PlansService, Result, storage_postgres::PlansStorage};
 
 /// The default [`PlansService`] implementation, delegating persistence to
 /// an injected [`PlansStorage`].
@@ -26,7 +26,7 @@ impl PlansService for DefaultPlansService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::plans::storage_sqlite::MockPlansStorage;
+    use crate::domains::plans::storage_postgres::MockPlansStorage;
     use crate::domains::plans::{FakePlan, PlansError};
     use mockall::predicate::*;
 

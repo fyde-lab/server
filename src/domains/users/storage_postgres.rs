@@ -1,14 +1,12 @@
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{Row, SqlitePool};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
-use crate::tools::uuid::UuidProvider;
 
 #[cfg(test)]
 use super::Role;
@@ -74,21 +72,17 @@ pub trait UsersStorage: Send + Sync {
     ) -> Result<()>;
 }
 
-/// A [`UsersStorage`] backed by a SQLite database.
-pub struct SqliteUsersStorage {
-    pool: SqlitePool,
-    uuid_provider: Arc<dyn UuidProvider>,
+/// A [`UsersStorage`] backed by a Postgres database.
+pub struct PostgresUsersStorage {
+    pool: PgPool,
 }
 
-impl SqliteUsersStorage {
+impl PostgresUsersStorage {
     /// `pool` is expected to already have the `users` table migrated onto it
-    /// (see [`crate::tools::sqlite::connect`]), and to be shared with the other
-    /// storages persisting to the same SQLite database.
-    pub fn new(pool: SqlitePool, uuid_provider: Arc<dyn UuidProvider>) -> Self {
-        Self {
-            pool,
-            uuid_provider,
-        }
+    /// (see [`crate::tools::postgres::connect`]), and to be shared with the other
+    /// storages persisting to the same Postgres database.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
     /// The connection every query in this storage runs on — see
@@ -101,13 +95,13 @@ impl SqliteUsersStorage {
 }
 
 #[async_trait]
-impl UsersStorage for SqliteUsersStorage {
+impl UsersStorage for PostgresUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
-        .bind(user.id.to_string())
+        .bind(user.id)
         .bind(&user.username)
         .bind(&user.opaque_record)
         .bind(&user.encrypted_master_key)
@@ -115,7 +109,7 @@ impl UsersStorage for SqliteUsersStorage {
         .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
         .bind(user.role.to_string())
-        .bind(user.account_id.to_string())
+        .bind(user.account_id)
         .execute(&mut *conn)
         .await
         .map_err(|err| {
@@ -132,7 +126,7 @@ impl UsersStorage for SqliteUsersStorage {
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE username = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE username = $1",
         )
         .bind(username)
         .fetch_optional(&mut *conn)
@@ -143,30 +137,15 @@ impl UsersStorage for SqliteUsersStorage {
             return Ok(None);
         };
 
-        let id: String = row.try_get("id").map_err(storage_err)?;
-        let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
-        let language: String = row.try_get("language").map_err(storage_err)?;
-        let role: String = row.try_get("role").map_err(storage_err)?;
-        let account_id: String = row.try_get("account_id").map_err(storage_err)?;
-        Ok(Some(User {
-            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
-            username: row.try_get("username").map_err(storage_err)?,
-            opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
-            encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
-            total_size: total_size as u64,
-            language: language.parse().map_err(storage_err)?,
-            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
-            role: role.parse().map_err(storage_err)?,
-            account_id: self.uuid_provider.parse(&account_id).map_err(storage_err)?,
-        }))
+        Ok(Some(row_to_user(row)?))
     }
 
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE id = ?",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE id = $1",
         )
-        .bind(user_id.to_string())
+        .bind(user_id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -175,22 +154,7 @@ impl UsersStorage for SqliteUsersStorage {
             return Ok(None);
         };
 
-        let id: String = row.try_get("id").map_err(storage_err)?;
-        let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
-        let language: String = row.try_get("language").map_err(storage_err)?;
-        let role: String = row.try_get("role").map_err(storage_err)?;
-        let account_id: String = row.try_get("account_id").map_err(storage_err)?;
-        Ok(Some(User {
-            id: self.uuid_provider.parse(&id).map_err(storage_err)?,
-            username: row.try_get("username").map_err(storage_err)?,
-            opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
-            encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
-            total_size: total_size as u64,
-            language: language.parse().map_err(storage_err)?,
-            created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
-            role: role.parse().map_err(storage_err)?,
-            account_id: self.uuid_provider.parse(&account_id).map_err(storage_err)?,
-        }))
+        Ok(Some(row_to_user(row)?))
     }
 
     async fn count(&self) -> Result<u64> {
@@ -206,9 +170,9 @@ impl UsersStorage for SqliteUsersStorage {
 
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
         let mut conn = self.connection().await?;
-        sqlx::query("UPDATE users SET total_size = total_size + ? WHERE id = ?")
+        sqlx::query("UPDATE users SET total_size = total_size + $1 WHERE id = $2")
             .bind(delta_bytes as i64)
-            .bind(user_id.to_string())
+            .bind(user_id)
             .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
@@ -224,11 +188,11 @@ impl UsersStorage for SqliteUsersStorage {
     ) -> Result<()> {
         let mut conn = self.connection().await?;
         let result = sqlx::query(
-            "UPDATE users SET opaque_record = ?, encrypted_master_key = ? WHERE id = ?",
+            "UPDATE users SET opaque_record = $1, encrypted_master_key = $2 WHERE id = $3",
         )
         .bind(opaque_record)
         .bind(encrypted_master_key)
-        .bind(user_id.to_string())
+        .bind(user_id)
         .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -241,22 +205,37 @@ impl UsersStorage for SqliteUsersStorage {
     }
 }
 
+fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
+    let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
+    let language: String = row.try_get("language").map_err(storage_err)?;
+    let role: String = row.try_get("role").map_err(storage_err)?;
+    Ok(User {
+        id: row.try_get("id").map_err(storage_err)?,
+        username: row.try_get("username").map_err(storage_err)?,
+        opaque_record: row.try_get("opaque_record").map_err(storage_err)?,
+        encrypted_master_key: row.try_get("encrypted_master_key").map_err(storage_err)?,
+        total_size: total_size as u64,
+        language: language.parse().map_err(storage_err)?,
+        created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+        role: role.parse().map_err(storage_err)?,
+        account_id: row.try_get("account_id").map_err(storage_err)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::postgres::TestDatabase;
 
-    async fn storage() -> (SqliteUsersStorage, SqlitePool) {
-        let pool = crate::tools::sqlite::connect("sqlite::memory:")
-            .await
-            .unwrap();
-        let storage = SqliteUsersStorage::new(pool.clone(), Arc::new(DefaultUuidProvider));
+    async fn storage() -> (PostgresUsersStorage, TestDatabase) {
+        let pool = TestDatabase::create().await.unwrap();
+        let storage = PostgresUsersStorage::new(pool.clone());
         (storage, pool)
     }
 
     /// Builds a user belonging to a freshly inserted fixture account, so
     /// inserting it satisfies the `users.account_id` foreign key.
-    async fn user(pool: &SqlitePool, username: &str) -> User {
+    async fn user(pool: &PgPool, username: &str) -> User {
         let account_id = Uuid::now_v7();
         crate::testing::insert_fixture_account(pool, account_id).await;
         User {

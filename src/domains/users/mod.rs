@@ -1,7 +1,7 @@
 mod grpc_handler;
 mod models;
 mod service;
-mod storage_sqlite;
+mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
@@ -9,7 +9,7 @@ pub use models::{
     LoggedInUser, NewUser, Role, StartChangePassword, StartLogin, StartRegistration, User,
 };
 pub use service::DefaultUsersService;
-pub use storage_sqlite::SqliteUsersStorage;
+pub use storage_postgres::PostgresUsersStorage;
 
 #[cfg(test)]
 pub(crate) use models::FakeUser;

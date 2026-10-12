@@ -10,7 +10,7 @@ use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvi
 
 use super::{
     NewScript, Result, Script, ScriptsError, ScriptsService, UpdateScript,
-    storage_sqlite::ScriptsStorage,
+    storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -231,7 +231,7 @@ mod tests {
     use super::*;
     use crate::domains::accounts::MockAccountsService;
     use crate::domains::plans::FakePlan;
-    use crate::domains::scripts::storage_sqlite::MockScriptsStorage;
+    use crate::domains::scripts::storage_postgres::MockScriptsStorage;
     use crate::domains::scripts::{FakeScript, ScriptSettings};
     use crate::domains::users::{FakeUser, MockUsersService, User};
     use crate::tools::clock::MockClockProvider;
