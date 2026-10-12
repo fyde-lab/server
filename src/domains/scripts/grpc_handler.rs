@@ -32,11 +32,6 @@ struct GrpcService {
     service: Arc<dyn ScriptsService>,
 }
 
-fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value)
-        .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
-}
-
 #[tonic::async_trait]
 impl ScriptsServiceTrait for GrpcService {
     /// Creates a new script owned by the authenticated user, at version 1.
@@ -228,6 +223,11 @@ impl ScriptsServiceTrait for GrpcService {
             scripts: scripts.into_iter().map(Into::into).collect(),
         }))
     }
+}
+
+fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
+    Uuid::parse_str(value)
+        .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
 }
 
 impl From<Script> for proto::Script {

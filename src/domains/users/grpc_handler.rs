@@ -77,22 +77,6 @@ impl UsersGrpcService {
     }
 }
 
-/// A placeholder [`User`] used only to localize an error response for a
-/// caller this handler has no real account to read the language of.
-fn anonymous_user() -> User {
-    User {
-        id: Uuid::nil(),
-        username: String::new(),
-        opaque_record: Vec::new(),
-        encrypted_master_key: Vec::new(),
-        total_size: 0,
-        language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
-        created_at: std::time::UNIX_EPOCH,
-        role: Role::User,
-        account_id: Uuid::nil(),
-    }
-}
-
 #[tonic::async_trait]
 impl UsersServiceTrait for UsersGrpcService {
     /// First step of registering a new account: forwards the client's
@@ -314,6 +298,22 @@ impl UsersServiceTrait for UsersGrpcService {
                 Err(self.to_status(err))
             }
         }
+    }
+}
+
+/// A placeholder [`User`] used only to localize an error response for a
+/// caller this handler has no real account to read the language of.
+fn anonymous_user() -> User {
+    User {
+        id: Uuid::nil(),
+        username: String::new(),
+        opaque_record: Vec::new(),
+        encrypted_master_key: Vec::new(),
+        total_size: 0,
+        language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
+        created_at: std::time::UNIX_EPOCH,
+        role: Role::User,
+        account_id: Uuid::nil(),
     }
 }
 
