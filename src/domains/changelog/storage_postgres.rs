@@ -32,6 +32,9 @@ pub trait ChangelogStorage: Send + Sync {
     /// `DefaultService::record` to fill in a new entry's `previous_id`,
     /// scoped per user so one user's entries never chain off another's.
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>>;
+
+    /// Counts every entry.
+    async fn count(&self) -> Result<u64>;
 }
 
 /// A [`ChangelogStorage`] backed by a Postgres database.
@@ -112,6 +115,19 @@ impl ChangelogStorage for PostgresChangelogStorage {
 
         row.map(|row| row.try_get("id").map_err(storage_err))
             .transpose()
+    }
+
+    async fn count(&self) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM changelog")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| {
+                ChangelogError::Storage(format!("failed to count changelog entries: {err}"))
+            })?;
+
+        let count: i64 = row.try_get("count").map_err(storage_err)?;
+        Ok(count as u64)
     }
 }
 

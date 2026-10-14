@@ -57,6 +57,14 @@ pub trait AccountsStorage: Send + Sync {
     // Only reached through `AccountsService::delete` — see there.
     #[allow(dead_code)]
     async fn delete(&self, account_id: Uuid) -> Result<bool>;
+
+    /// Moves `account_id` to the plan `plan_id`, returning whether an
+    /// account was actually updated. `plan_id` must name an existing plan:
+    /// checking it does is the service's job.
+    async fn set_plan(&self, account_id: Uuid, plan_id: &str) -> Result<bool>;
+
+    /// Counts every account, and sums their `total_size`.
+    async fn stats(&self) -> Result<(u64, u64)>;
 }
 
 /// An [`AccountsStorage`] backed by a Postgres database.
@@ -144,6 +152,35 @@ impl AccountsStorage for PostgresAccountsStorage {
             })?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_plan(&self, account_id: Uuid, plan_id: &str) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("UPDATE accounts SET plan_id = $1 WHERE id = $2")
+            .bind(plan_id)
+            .bind(account_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| storage_err("failed to update account plan", err))?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn stats(&self) -> Result<(u64, u64)> {
+        let mut conn = self.connection().await?;
+        // `SUM` of a `BIGINT` is a `NUMERIC`, cast back so it decodes as an
+        // `i64`.
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS count, COALESCE(SUM(total_size), 0)::BIGINT AS total_size FROM accounts",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to compute account stats", err))?;
+
+        let decode_err = |err| storage_err("failed to decode account stats", err);
+        let count: i64 = row.try_get("count").map_err(decode_err)?;
+        let total_size: i64 = row.try_get("total_size").map_err(decode_err)?;
+        Ok((count as u64, total_size as u64))
     }
 }
 
@@ -288,5 +325,39 @@ mod tests {
 
         assert!(matches!(err, AccountsError::HasUsers));
         assert!(storage.fetch_by_id(account.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sets_an_accounts_plan() {
+        let (storage, _pool) = storage().await;
+        let account = account();
+        storage.insert(&account).await.unwrap();
+
+        assert!(storage.set_plan(account.id, "basic").await.unwrap());
+
+        let fetched = storage.fetch_by_id(account.id).await.unwrap().unwrap();
+        assert_eq!(fetched.plan_id, "basic");
+    }
+
+    #[tokio::test]
+    async fn setting_the_plan_of_an_unknown_account_returns_false() {
+        let (storage, _pool) = storage().await;
+
+        assert!(!storage.set_plan(Uuid::now_v7(), "basic").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stats_count_accounts_and_sum_their_sizes() {
+        let (storage, _pool) = storage().await;
+        assert_eq!(storage.stats().await.unwrap(), (0, 0));
+
+        let mut first = account();
+        first.total_size = 10;
+        let mut second = account();
+        second.total_size = 32;
+        storage.insert(&first).await.unwrap();
+        storage.insert(&second).await.unwrap();
+
+        assert_eq!(storage.stats().await.unwrap(), (2, 42));
     }
 }

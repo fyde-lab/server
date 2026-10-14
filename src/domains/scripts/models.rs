@@ -213,6 +213,14 @@ pub struct UpdateScript {
     pub r#type: String,
 }
 
+/// Server-wide script counters, returned by
+/// [`super::ScriptsService::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptsStats {
+    pub script_count: u64,
+    pub public_script_count: u64,
+}
+
 /// Builds a [`Script`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]

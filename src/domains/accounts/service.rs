@@ -6,8 +6,9 @@ use crate::domains::plans::{FetchPlanById, Plan, PlansService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    Account, AccountsError, AccountsService, DeleteAccount, FetchAccountById, FetchAccountPlan,
-    NewAccount, ReserveSize, Result, storage_postgres::AccountsStorage,
+    Account, AccountsError, AccountsService, AccountsStats, DeleteAccount, FetchAccountById,
+    FetchAccountPlan, NewAccount, ReserveSize, Result, SetAccountPlan,
+    storage_postgres::AccountsStorage,
 };
 
 /// The default [`AccountsService`] implementation: generates account ids,
@@ -140,6 +141,37 @@ impl AccountsService for DefaultAccountsService {
         } else {
             Err(AccountsError::NotFound)
         }
+    }
+
+    async fn set_plan(&self, input: SetAccountPlan) -> Result<()> {
+        let SetAccountPlan {
+            account_id,
+            plan_id,
+        } = input;
+
+        self.plans
+            .fetch_by_id(FetchPlanById {
+                plan_id: plan_id.clone(),
+            })
+            .await
+            .map_err(|err| {
+                AccountsError::Storage(format!("failed to fetch plan {plan_id}: {err}"))
+            })?
+            .ok_or(AccountsError::PlanNotFound)?;
+
+        if self.storage.set_plan(account_id, &plan_id).await? {
+            Ok(())
+        } else {
+            Err(AccountsError::NotFound)
+        }
+    }
+
+    async fn stats(&self) -> Result<AccountsStats> {
+        let (account_count, total_size) = self.storage.stats().await?;
+        Ok(AccountsStats {
+            account_count,
+            total_size,
+        })
     }
 }
 
@@ -617,5 +649,139 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AccountsError::HasUsers));
+    }
+
+    #[tokio::test]
+    async fn sets_an_accounts_plan() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+        let mut plans = MockPlansService::new();
+
+        // Variables
+        let account_id = Uuid::now_v7();
+        let plan = FakePlan::new().with_id("basic").build();
+
+        // Mocks
+        plans
+            .expect_fetch_by_id()
+            .with(eq(FetchPlanById {
+                plan_id: "basic".to_string(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(Some(plan)));
+        storage
+            .expect_set_plan()
+            .withf(move |id, plan_id| *id == account_id && plan_id == "basic")
+            .times(1)
+            .return_once(|_, _| Ok(true));
+
+        // Run
+        service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_plan(SetAccountPlan {
+            account_id,
+            plan_id: "basic".to_string(),
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn setting_an_unknown_plan_fails_with_plan_not_found() {
+        // Init
+        let mut plans = MockPlansService::new();
+
+        // Mocks
+        plans
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+        // No `expect_set_plan()`: nothing must be updated.
+
+        // Run
+        let err = service_with_plans(
+            MockAccountsStorage::new(),
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_plan(SetAccountPlan {
+            account_id: Uuid::now_v7(),
+            plan_id: "gold".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::PlanNotFound));
+    }
+
+    #[tokio::test]
+    async fn setting_the_plan_of_an_unknown_account_fails_with_not_found() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+        let mut plans = MockPlansService::new();
+
+        // Mocks
+        let plan = FakePlan::new().build();
+        plans
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(plan)));
+        storage
+            .expect_set_plan()
+            .times(1)
+            .return_once(|_, _| Ok(false));
+
+        // Run
+        let err = service_with_plans(
+            storage,
+            plans,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_plan(SetAccountPlan {
+            account_id: Uuid::now_v7(),
+            plan_id: "basic".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AccountsError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn stats_count_accounts_and_sum_their_sizes() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+
+        // Mocks
+        storage
+            .expect_stats()
+            .times(1)
+            .return_once(|| Ok((3, 1024)));
+
+        // Run
+        let stats = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .stats()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(
+            stats,
+            AccountsStats {
+                account_count: 3,
+                total_size: 1024
+            }
+        );
     }
 }

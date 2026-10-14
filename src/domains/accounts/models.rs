@@ -85,6 +85,24 @@ pub struct DeleteAccount {
     pub account_id: Uuid,
 }
 
+/// Input to [`super::AccountsService::set_plan`]. Not validated here: only
+/// reachable through `admin::AdminService::set_account_plan`, which
+/// validates its own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAccountPlan {
+    pub account_id: Uuid,
+    pub plan_id: String,
+}
+
+/// Server-wide account counters, returned by
+/// [`super::AccountsService::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountsStats {
+    pub account_count: u64,
+    /// Total size, in bytes, of everything stored by every account.
+    pub total_size: u64,
+}
+
 /// Builds an [`Account`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]

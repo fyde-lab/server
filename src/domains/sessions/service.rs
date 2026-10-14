@@ -76,6 +76,10 @@ impl SessionsService for DefaultSessionsService {
             Err(SessionsError::NotFound)
         }
     }
+
+    async fn count(&self) -> Result<u64> {
+        self.storage.count().await
+    }
 }
 
 #[cfg(test)]
@@ -357,5 +361,29 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, SessionsError::NotFound));
+    }
+
+    fn service(storage: MockSessionsStorage) -> DefaultSessionsService {
+        DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockTokenProvider::new()),
+            Arc::new(MockClockProvider::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn counts_every_open_session() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+
+        // Mocks
+        storage.expect_count().times(1).return_once(|| Ok(4));
+
+        // Run
+        let count = service(storage).count().await.unwrap();
+
+        // Asserts
+        assert_eq!(count, 4);
     }
 }

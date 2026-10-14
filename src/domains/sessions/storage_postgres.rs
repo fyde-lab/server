@@ -51,6 +51,9 @@ pub trait SessionsStorage: Send + Sync {
     /// Deletes the session matching `id`, returning whether a session was
     /// actually deleted.
     async fn delete_by_id(&self, id: Uuid) -> Result<bool>;
+
+    /// Counts every open session.
+    async fn count(&self) -> Result<u64>;
 }
 
 /// A [`SessionsStorage`] backed by a Postgres database.
@@ -153,6 +156,17 @@ impl SessionsStorage for PostgresSessionsStorage {
             .map_err(|err| SessionsError::Storage(format!("failed to delete session: {err}")))?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn count(&self) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM sessions")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| SessionsError::Storage(format!("failed to count sessions: {err}")))?;
+
+        let count: i64 = row.try_get("count").map_err(storage_err)?;
+        Ok(count as u64)
     }
 }
 

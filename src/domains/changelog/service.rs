@@ -186,6 +186,10 @@ impl Service for DefaultService {
 
         Ok(Box::pin(replay.chain(live)))
     }
+
+    async fn count(&self) -> Result<u64> {
+        self.storage.count().await
+    }
 }
 
 #[cfg(test)]
@@ -646,5 +650,29 @@ mod tests {
 
         // Asserts
         assert!(matches!(result, ChangelogError::Lagged(_)));
+    }
+
+    fn service(storage: MockChangelogStorage) -> DefaultService {
+        DefaultService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn counts_every_entry() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+
+        // Mocks
+        storage.expect_count().times(1).return_once(|| Ok(9));
+
+        // Run
+        let count = service(storage).count().await.unwrap();
+
+        // Asserts
+        assert_eq!(count, 9);
     }
 }

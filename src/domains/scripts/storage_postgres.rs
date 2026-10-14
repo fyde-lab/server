@@ -75,6 +75,9 @@ pub trait ScriptsStorage: Send + Sync {
 
     /// Lists every script marked public, most recently updated first.
     async fn list_public(&self) -> Result<Vec<Script>>;
+
+    /// Counts every script, and how many of them are public.
+    async fn stats(&self) -> Result<(u64, u64)>;
 }
 
 /// A [`ScriptsStorage`] backed by a Postgres database.
@@ -251,6 +254,20 @@ impl ScriptsStorage for PostgresScriptsStorage {
         .map_err(storage_err)?;
 
         rows.into_iter().map(row_to_script).collect()
+    }
+
+    async fn stats(&self) -> Result<(u64, u64)> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS count, COUNT(*) FILTER (WHERE is_public) AS public_count FROM scripts",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| ScriptsError::Storage(format!("failed to count scripts: {err}")))?;
+
+        let count: i64 = row.try_get("count").map_err(storage_err)?;
+        let public_count: i64 = row.try_get("public_count").map_err(storage_err)?;
+        Ok((count as u64, public_count as u64))
     }
 }
 
@@ -600,5 +617,21 @@ mod tests {
         let listed = storage.list_public().await.unwrap();
 
         assert_eq!(listed, vec![]);
+    }
+
+    #[tokio::test]
+    async fn stats_count_every_script_and_the_public_ones() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut public = script(Uuid::now_v7(), user_id);
+        public.is_public = true;
+        storage.insert(&public).await.unwrap();
+        storage
+            .insert(&script(Uuid::now_v7(), user_id))
+            .await
+            .unwrap();
+
+        assert_eq!(storage.stats().await.unwrap(), (2, 1));
     }
 }

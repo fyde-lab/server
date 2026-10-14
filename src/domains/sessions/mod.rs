@@ -52,4 +52,7 @@ pub trait SessionsService: Send + Sync {
     /// Revokes the session identified by `input.session_id`. Fails with
     /// [`SessionsError::NotFound`] if it doesn't exist.
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()>;
+
+    /// Counts every open session, across every user.
+    async fn count(&self) -> Result<u64>;
 }
