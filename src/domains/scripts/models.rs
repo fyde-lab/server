@@ -108,9 +108,7 @@ impl Script {
         self.id
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// script's user id back.
-    #[cfg(test)]
+    /// The user owning this script.
     pub fn user_id(&self) -> Uuid {
         self.user_id
     }
@@ -211,6 +209,39 @@ pub struct UpdateScript {
     pub script: String,
     pub settings: ScriptSettings,
     pub r#type: String,
+}
+
+/// Input to [`super::ScriptsService::list_all`]. Not validated here: only
+/// reachable through `admin::AdminService::list_scripts`, which validates
+/// its own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListScripts {
+    pub offset: u64,
+    pub limit: u32,
+}
+
+/// A page of scripts returned by [`super::ScriptsService::list_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptsPage {
+    pub scripts: Vec<Script>,
+    /// How many scripts exist in total, across every page.
+    pub total: u64,
+}
+
+/// Input to [`super::ScriptsService::set_public`]. Not validated here: only
+/// reachable through `admin::AdminService`, which parses `script_id` from
+/// its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetScriptVisibility {
+    pub script_id: Uuid,
+    pub is_public: bool,
+}
+
+/// Input to [`super::ScriptsService::delete`]. Not validated here, for the
+/// same reason as [`SetScriptVisibility`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteScript {
+    pub script_id: Uuid,
 }
 
 /// Server-wide script counters, returned by

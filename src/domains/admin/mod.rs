@@ -4,8 +4,8 @@ mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    GetUser, ListUsers, RevokeSession, RevokeUserSessions, SetAccountPlan, Stats, UserDetails,
-    UserSummary, UsersPage,
+    DeleteScript, GetUser, ListScripts, ListUsers, RevokeSession, RevokeUserSessions,
+    SetAccountPlan, SetScriptVisibility, Stats, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use mockall::automock;
 
 use crate::domains::plans::Plan;
+use crate::domains::scripts::ScriptsPage;
 use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error)]
@@ -72,4 +73,16 @@ pub trait AdminService: Send + Sync {
     /// closed. Fails with [`AdminError::NotFound`] if the user doesn't
     /// exist.
     async fn revoke_user_sessions(&self, input: RevokeUserSessions) -> Result<u64>;
+
+    /// Lists every script, public or not, most recently updated first, a
+    /// page at a time.
+    async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage>;
+
+    /// Publishes or unpublishes `input.script_id`, whoever owns it. Fails
+    /// with [`AdminError::NotFound`] if it doesn't exist.
+    async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()>;
+
+    /// Deletes `input.script_id`, whoever owns it. Fails with
+    /// [`AdminError::NotFound`] if it doesn't exist.
+    async fn delete_script(&self, input: DeleteScript) -> Result<()>;
 }

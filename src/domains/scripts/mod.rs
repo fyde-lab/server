@@ -6,7 +6,10 @@ mod storage_postgres;
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
-pub use models::{NewScript, Script, ScriptSettings, ScriptsStats, UpdateScript};
+pub use models::{
+    DeleteScript, ListScripts, NewScript, Script, ScriptSettings, ScriptsPage, ScriptsStats,
+    SetScriptVisibility, UpdateScript,
+};
 pub use service::DefaultScriptsService;
 pub use storage_postgres::PostgresScriptsStorage;
 
@@ -70,6 +73,20 @@ pub trait ScriptsService: Send + Sync {
     /// Lists every script marked public, regardless of who owns it or
     /// whether the caller has it enabled.
     async fn list_public(&self) -> Result<Vec<Script>>;
+
+    /// Lists every script, public or not, most recently updated first, a
+    /// page at a time — see [`ListScripts`].
+    async fn list_all(&self, input: ListScripts) -> Result<ScriptsPage>;
+
+    /// Publishes or unpublishes `input.script_id`, whoever owns it, without
+    /// changing its version. Fails with [`ScriptsError::NotFound`] if it
+    /// doesn't exist.
+    async fn set_public(&self, input: SetScriptVisibility) -> Result<()>;
+
+    /// Deletes `input.script_id`, whoever owns it, disabling it for every
+    /// user that had it enabled. Fails with [`ScriptsError::NotFound`] if it
+    /// doesn't exist.
+    async fn delete(&self, input: DeleteScript) -> Result<()>;
 
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<ScriptsStats>;

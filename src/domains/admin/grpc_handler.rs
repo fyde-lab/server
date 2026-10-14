@@ -5,11 +5,12 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, GetUser, ListUsers, RevokeSession, RevokeUserSessions,
-    SetAccountPlan, UserSummary,
+    AdminError, AdminService, DeleteScript, GetUser, ListScripts, ListUsers, RevokeSession,
+    RevokeUserSessions, SetAccountPlan, SetScriptVisibility, UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
+use crate::domains::scripts::Script;
 use crate::domains::sessions::Session;
 use crate::domains::users::Role;
 
@@ -224,27 +225,55 @@ impl AdminServiceTrait for GrpcService {
 
     async fn list_scripts(
         &self,
-        _request: Request<ListScriptsRequest>,
+        request: Request<ListScriptsRequest>,
     ) -> Result<Response<ListScriptsResponse>, Status> {
-        Err(Status::unimplemented("list_scripts is not implemented yet"))
+        let page = request.into_inner().page.unwrap_or_default();
+
+        let page = self
+            .service
+            .list_scripts(ListScripts {
+                offset: page.offset,
+                limit: page.limit,
+            })
+            .await
+            .map_err(|err| to_status(err, "list scripts"))?;
+
+        Ok(Response::new(ListScriptsResponse {
+            scripts: page.scripts.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
     }
 
     async fn set_script_visibility(
         &self,
-        _request: Request<SetScriptVisibilityRequest>,
+        request: Request<SetScriptVisibilityRequest>,
     ) -> Result<Response<SetScriptVisibilityResponse>, Status> {
-        Err(Status::unimplemented(
-            "set_script_visibility is not implemented yet",
-        ))
+        let request = request.into_inner();
+        let script_id = parse_uuid("script_id", &request.script_id)?;
+
+        self.service
+            .set_script_visibility(SetScriptVisibility {
+                script_id,
+                is_public: request.is_public,
+            })
+            .await
+            .map_err(|err| to_status(err, "set script visibility"))?;
+
+        Ok(Response::new(SetScriptVisibilityResponse {}))
     }
 
     async fn delete_script(
         &self,
-        _request: Request<DeleteScriptRequest>,
+        request: Request<DeleteScriptRequest>,
     ) -> Result<Response<DeleteScriptResponse>, Status> {
-        Err(Status::unimplemented(
-            "delete_script is not implemented yet",
-        ))
+        let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
+
+        self.service
+            .delete_script(DeleteScript { script_id })
+            .await
+            .map_err(|err| to_status(err, "delete script"))?;
+
+        Ok(Response::new(DeleteScriptResponse {}))
     }
 }
 
@@ -298,6 +327,21 @@ impl From<Session> for proto::Session {
             user_id: session.user_id().to_string(),
             device_name: session.name().to_string(),
             created_at: unix_secs(session.created_at()),
+        }
+    }
+}
+
+impl From<Script> for proto::Script {
+    fn from(script: Script) -> Self {
+        Self {
+            id: script.id().to_string(),
+            owner_user_id: script.user_id().to_string(),
+            name: script.name().to_string(),
+            short_description: script.short_description().to_string(),
+            is_public: script.is_public(),
+            r#type: script.r#type().to_string(),
+            version: script.version(),
+            last_updated: unix_secs(script.last_updated()),
         }
     }
 }
@@ -498,5 +542,19 @@ mod tests {
             .into_inner();
 
         assert_eq!(response.revoked, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_page() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+
+        let err = client(&url)
+            .await
+            .list_scripts(authorized(ListScriptsRequest { page: None }, &admin_token))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }
