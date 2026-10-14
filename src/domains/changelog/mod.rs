@@ -4,7 +4,7 @@ mod service;
 mod storage_postgres;
 
 pub use grpc_handler::server;
-pub use models::ChangelogEntry;
+pub use models::{ChangelogEntry, DeleteUserEntries};
 pub use service::DefaultService;
 pub use storage_postgres::PostgresChangelogStorage;
 
@@ -67,6 +67,12 @@ pub trait Service: Send + Sync {
         &self,
         id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
+
+    /// Deletes every entry recorded by `input.user_id`, returning how many
+    /// were deleted. Doesn't release the size they took on the user's
+    /// account: only called by `admin::AdminService::delete_user`, which
+    /// deletes the user (and so its share of the account's size) too.
+    async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64>;
 
     /// Counts every entry, across every user.
     async fn count(&self) -> Result<u64>;

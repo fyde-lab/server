@@ -20,10 +20,10 @@ use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin, ListUsers,
-    LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersError, UsersPage, UsersService, UsersStats,
-    storage_postgres::UsersStorage,
+    AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    ListUsers, LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, SetRole,
+    StartChangePassword, StartLogin, StartRegistration, User, UsersError, UsersPage, UsersService,
+    UsersStats, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -435,6 +435,18 @@ impl UsersService for DefaultUsersService {
             user_count: self.storage.count().await?,
             admin_count: self.storage.count_by_role(Role::Admin).await?,
         })
+    }
+
+    async fn set_role(&self, input: SetRole) -> Result<()> {
+        self.storage.set_role(input.user_id, input.role).await
+    }
+
+    async fn delete(&self, input: DeleteUser) -> Result<()> {
+        if self.storage.delete(input.user_id).await? {
+            Ok(())
+        } else {
+            Err(UsersError::NotFound)
+        }
     }
 }
 
@@ -2203,5 +2215,89 @@ mod tests {
                 admin_count: 2
             }
         );
+    }
+
+    #[tokio::test]
+    async fn sets_a_users_role() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_set_role()
+            .with(eq(user_id), eq(Role::Admin))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        // Run
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .set_role(SetRole {
+            user_id,
+            role: Role::Admin,
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletes_a_user() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .delete(DeleteUser { user_id })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_user_fails_with_not_found() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+
+        // Mocks
+        storage.expect_delete().times(1).return_once(|_| Ok(false));
+
+        // Run
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .delete(DeleteUser {
+            user_id: Uuid::now_v7(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, UsersError::NotFound));
     }
 }

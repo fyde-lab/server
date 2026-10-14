@@ -103,7 +103,7 @@ async fn serve(
         accounts_service.clone(),
         uuid_provider,
         clock_provider,
-        transactor,
+        transactor.clone(),
     ));
 
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
@@ -113,6 +113,7 @@ async fn serve(
         sessions_service.clone(),
         scripts_service.clone(),
         changelog_service.clone(),
+        transactor,
     ));
 
     tonic::transport::Server::builder()

@@ -5,9 +5,9 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin, ListUsers,
-    LoggedInUser, LoginOutcome, NewUser, Role, SessionLimitReached, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersPage, UsersStats,
+    AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    ListUsers, LoggedInUser, LoginOutcome, NewUser, Role, SessionLimitReached, SetRole,
+    StartChangePassword, StartLogin, StartRegistration, User, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -162,4 +162,14 @@ pub trait UsersService: Send + Sync {
 
     /// Counts every user, and how many of them are admins.
     async fn stats(&self) -> Result<UsersStats>;
+
+    /// Changes `input.user_id`'s role. Fails with [`UsersError::NotFound`]
+    /// if the user doesn't exist.
+    async fn set_role(&self, input: SetRole) -> Result<()>;
+
+    /// Deletes `input.user_id`. Fails with [`UsersError::NotFound`] if the
+    /// user doesn't exist. Everything referencing the user (its sessions,
+    /// scripts, changelog entries) must be deleted first, by their own
+    /// domains — see `admin::AdminService::delete_user`.
+    async fn delete(&self, input: DeleteUser) -> Result<()>;
 }

@@ -4,7 +4,7 @@ use validator::Validate;
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
 use crate::domains::sessions::Session;
-use crate::domains::users::User;
+use crate::domains::users::{Role, User};
 
 /// The most items a listing returns per page.
 const MAX_PAGE_SIZE: u32 = 100;
@@ -35,6 +35,25 @@ pub struct ListUsers {
 /// `user_id` being a UUID, which its type already guarantees.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct GetUser {
+    pub user_id: Uuid,
+}
+
+/// Input to [`super::AdminService::set_user_role`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetUserRole {
+    /// The admin making the change, from its authenticated session — never
+    /// a request field.
+    pub actor_id: Uuid,
+    pub user_id: Uuid,
+    pub role: Role,
+}
+
+/// Input to [`super::AdminService::delete_user`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct DeleteUser {
+    /// The admin making the change, from its authenticated session — never
+    /// a request field.
+    pub actor_id: Uuid,
     pub user_id: Uuid,
 }
 

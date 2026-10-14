@@ -7,8 +7,8 @@ use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvi
 
 use super::{
     Account, AccountsError, AccountsService, AccountsStats, DeleteAccount, FetchAccountById,
-    FetchAccountPlan, ListAccountsByIds, NewAccount, ReserveSize, Result, SetAccountPlan,
-    storage_postgres::AccountsStorage,
+    FetchAccountPlan, ListAccountsByIds, NewAccount, ReleaseSize, ReserveSize, Result,
+    SetAccountPlan, storage_postgres::AccountsStorage,
 };
 
 /// The default [`AccountsService`] implementation: generates account ids,
@@ -171,6 +171,12 @@ impl AccountsService for DefaultAccountsService {
         } else {
             Err(AccountsError::NotFound)
         }
+    }
+
+    async fn release_size(&self, input: ReleaseSize) -> Result<()> {
+        self.storage
+            .release_size(input.account_id, input.delta_bytes)
+            .await
     }
 
     async fn stats(&self) -> Result<AccountsStats> {
@@ -810,6 +816,29 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AccountsError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn releases_size() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+        let account_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_release_size()
+            .with(eq(account_id), eq(42))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        // Run
+        service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .release_size(ReleaseSize {
+                account_id,
+                delta_bytes: 42,
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
