@@ -58,6 +58,28 @@ pub struct RevokeUserSessions {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::AdminService::list_scripts`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListScripts {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+}
+
+/// Input to [`super::AdminService::set_script_visibility`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetScriptVisibility {
+    pub script_id: Uuid,
+    pub is_public: bool,
+}
+
+/// Input to [`super::AdminService::delete_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct DeleteScript {
+    pub script_id: Uuid,
+}
+
 /// Server-wide counters, returned by [`super::AdminService::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {

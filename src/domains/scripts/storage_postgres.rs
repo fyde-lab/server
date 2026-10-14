@@ -76,6 +76,21 @@ pub trait ScriptsStorage: Send + Sync {
     /// Lists every script marked public, most recently updated first.
     async fn list_public(&self) -> Result<Vec<Script>>;
 
+    /// Lists up to `limit` scripts, public or not, after skipping `offset`,
+    /// most recently updated first. Returns them alongside how many scripts
+    /// exist in total.
+    async fn list_all(&self, offset: u64, limit: u32) -> Result<(Vec<Script>, u64)>;
+
+    /// Sets whether `script_id` is public, leaving every other column
+    /// untouched. Returns whether a script was actually updated.
+    async fn set_public(&self, script_id: Uuid, is_public: bool) -> Result<bool>;
+
+    /// Deletes `script_id`, after disabling it for every user that had it
+    /// enabled, returning whether a script was actually deleted. Issues
+    /// several statements: run it inside a unit of work for them to be
+    /// atomic.
+    async fn delete(&self, script_id: Uuid) -> Result<bool>;
+
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<(u64, u64)>;
 }
@@ -254,6 +269,69 @@ impl ScriptsStorage for PostgresScriptsStorage {
         .map_err(storage_err)?;
 
         rows.into_iter().map(row_to_script).collect()
+    }
+
+    async fn list_all(&self, offset: u64, limit: u32) -> Result<(Vec<Script>, u64)> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM scripts")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| ScriptsError::Storage(format!("failed to count scripts: {err}")))?;
+        let total: i64 = row.try_get("count").map_err(storage_err)?;
+
+        // `id` breaks ties between scripts updated within the same second,
+        // so pages never overlap.
+        let rows = sqlx::query(
+            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type \
+             FROM scripts \
+             ORDER BY last_updated DESC, id DESC \
+             OFFSET $1 LIMIT $2",
+        )
+        .bind(offset as i64)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| ScriptsError::Storage(format!("failed to list scripts: {err}")))?;
+
+        let scripts = rows.into_iter().map(row_to_script).collect::<Result<_>>()?;
+        Ok((scripts, total as u64))
+    }
+
+    async fn set_public(&self, script_id: Uuid, is_public: bool) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("UPDATE scripts SET is_public = $1 WHERE id = $2")
+            .bind(is_public)
+            .bind(script_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!(
+                    "failed to set the visibility of script {script_id}: {err}"
+                ))
+            })?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn delete(&self, script_id: Uuid) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        sqlx::query("DELETE FROM user_scripts WHERE script_id = $1")
+            .bind(script_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to disable script {script_id}: {err}"))
+            })?;
+
+        let result = sqlx::query("DELETE FROM scripts WHERE id = $1")
+            .bind(script_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to delete script {script_id}: {err}"))
+            })?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     async fn stats(&self) -> Result<(u64, u64)> {
@@ -617,6 +695,65 @@ mod tests {
         let listed = storage.list_public().await.unwrap();
 
         assert_eq!(listed, vec![]);
+    }
+
+    #[tokio::test]
+    async fn lists_every_script_most_recently_updated_first_with_the_total() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut oldest = script(Uuid::now_v7(), user_id);
+        oldest.last_updated = from_unix_secs(1_700_000_000);
+        let mut middle = script(Uuid::now_v7(), user_id);
+        middle.last_updated = from_unix_secs(1_700_000_100);
+        middle.is_public = true;
+        let mut newest = script(Uuid::now_v7(), user_id);
+        newest.last_updated = from_unix_secs(1_700_000_200);
+        for script in [&oldest, &middle, &newest] {
+            storage.insert(script).await.unwrap();
+        }
+
+        let (scripts, total) = storage.list_all(1, 5).await.unwrap();
+
+        assert_eq!(scripts, vec![middle, oldest]);
+        assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn sets_whether_a_script_is_public() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script = script(Uuid::now_v7(), user_id);
+        storage.insert(&script).await.unwrap();
+
+        assert!(storage.set_public(script.id, true).await.unwrap());
+
+        let fetched = storage.fetch_by_id(script.id).await.unwrap().unwrap();
+        assert!(fetched.is_public);
+        assert_eq!(fetched.version, script.version);
+        assert!(!storage.set_public(Uuid::now_v7(), true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn deletes_a_script_enabled_by_other_users() {
+        let (storage, pool) = storage().await;
+        let owner_id = Uuid::now_v7();
+        let other_id = Uuid::now_v7();
+        insert_user(&pool, owner_id).await;
+        insert_user(&pool, other_id).await;
+        let script = script(Uuid::now_v7(), owner_id);
+        storage.insert(&script).await.unwrap();
+        storage
+            .enable(other_id, script.id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        assert!(storage.delete(script.id).await.unwrap());
+
+        assert_eq!(storage.fetch_by_id(script.id).await.unwrap(), None);
+        assert!(!is_enabled(&pool, other_id, script.id).await);
+        assert!(!storage.delete(script.id).await.unwrap());
     }
 
     #[tokio::test]

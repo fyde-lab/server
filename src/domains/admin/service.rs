@@ -5,13 +5,14 @@ use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
 use super::{
-    AdminError, AdminService, GetUser, ListUsers, Result, RevokeSession, RevokeUserSessions,
-    SetAccountPlan, Stats, UserDetails, UserSummary, UsersPage,
+    AdminError, AdminService, DeleteScript, GetUser, ListScripts, ListUsers, Result, RevokeSession,
+    RevokeUserSessions, SetAccountPlan, SetScriptVisibility, Stats, UserDetails, UserSummary,
+    UsersPage,
 };
 use crate::domains::accounts::{self, AccountsError, AccountsService};
 use crate::domains::changelog;
 use crate::domains::plans::{Plan, PlansService};
-use crate::domains::scripts::ScriptsService;
+use crate::domains::scripts::{self, ScriptsError, ScriptsPage, ScriptsService};
 use crate::domains::sessions::{self, SessionsError, SessionsService};
 use crate::domains::users::{self, User, UsersService};
 
@@ -262,6 +263,50 @@ impl AdminService for DefaultAdminService {
                 "failed to revoke the sessions of user {user_id}"
             )))
     }
+
+    async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListScripts { offset, limit } = input;
+
+        self.scripts
+            .list_all(scripts::ListScripts { offset, limit })
+            .await
+            .map_err(storage_err("failed to list scripts"))
+    }
+
+    async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+        let SetScriptVisibility {
+            script_id,
+            is_public,
+        } = input;
+
+        self.scripts
+            .set_public(scripts::SetScriptVisibility {
+                script_id,
+                is_public,
+            })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::NotFound => AdminError::NotFound("script not found".to_string()),
+                err => AdminError::Storage(format!(
+                    "failed to set the visibility of script {script_id}: {err}"
+                )),
+            })
+    }
+
+    async fn delete_script(&self, input: DeleteScript) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+        let DeleteScript { script_id } = input;
+
+        self.scripts
+            .delete(scripts::DeleteScript { script_id })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::NotFound => AdminError::NotFound("script not found".to_string()),
+                err => AdminError::Storage(format!("failed to delete script {script_id}: {err}")),
+            })
+    }
 }
 
 #[cfg(test)]
@@ -270,7 +315,7 @@ mod tests {
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::plans::{FakePlan, MockPlansService};
-    use crate::domains::scripts::{MockScriptsService, ScriptsStats};
+    use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::{FakeUser, MockUsersService, UsersStats};
     use mockall::predicate::*;
@@ -735,6 +780,112 @@ mod tests {
             .revoke_user_sessions(RevokeUserSessions {
                 user_id: Uuid::now_v7(),
             })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_of_scripts() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let scripts = vec![FakeScript::new().build()];
+
+        // Mocks
+        let returned = scripts.clone();
+        mocks
+            .scripts
+            .expect_list_all()
+            .with(eq(scripts::ListScripts {
+                offset: 50,
+                limit: 25,
+            }))
+            .times(1)
+            .return_once(move |_| {
+                Ok(ScriptsPage {
+                    scripts: returned,
+                    total: 51,
+                })
+            });
+
+        // Run
+        let page = mocks
+            .service()
+            .list_scripts(ListScripts {
+                offset: 50,
+                limit: 25,
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page, ScriptsPage { scripts, total: 51 });
+    }
+
+    #[tokio::test]
+    async fn list_scripts_rejects_an_offset_storage_cant_bind() {
+        let err = Mocks::new()
+            .service()
+            .list_scripts(ListScripts {
+                offset: u64::MAX,
+                limit: 10,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn sets_a_scripts_visibility() {
+        // Init
+        let mut mocks = Mocks::new();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        mocks
+            .scripts
+            .expect_set_public()
+            .with(eq(scripts::SetScriptVisibility {
+                script_id,
+                is_public: false,
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        mocks
+            .service()
+            .set_script_visibility(SetScriptVisibility {
+                script_id,
+                is_public: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_script_fails_with_not_found() {
+        // Init
+        let mut mocks = Mocks::new();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        mocks
+            .scripts
+            .expect_delete()
+            .with(eq(scripts::DeleteScript { script_id }))
+            .times(1)
+            .return_once(|_| Err(ScriptsError::NotFound));
+
+        // Run
+        let err = mocks
+            .service()
+            .delete_script(DeleteScript { script_id })
             .await
             .unwrap_err();
 
