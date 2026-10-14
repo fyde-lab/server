@@ -5,9 +5,9 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin, ListUsers,
     LoggedInUser, LoginOutcome, NewUser, Role, SessionLimitReached, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersStats,
+    StartLogin, StartRegistration, User, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -156,6 +156,9 @@ pub trait UsersService: Send + Sync {
     /// in place of the old value. Fails if `user_id` doesn't match a known
     /// account.
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()>;
+
+    /// Lists users, oldest first, a page at a time — see [`ListUsers`].
+    async fn list(&self, input: ListUsers) -> Result<UsersPage>;
 
     /// Counts every user, and how many of them are admins.
     async fn stats(&self) -> Result<UsersStats>;

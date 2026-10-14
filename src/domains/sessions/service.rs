@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    ListMyAccountSessions, NewSession, Result, RevokeSessionById, Session, SessionsError,
-    SessionsService, storage_postgres::SessionsStorage,
+    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeSessionById, Session,
+    SessionsError, SessionsService, storage_postgres::SessionsStorage,
 };
 
 /// The default [`SessionsService`] implementation: generates session ids and
@@ -75,6 +75,10 @@ impl SessionsService for DefaultSessionsService {
         } else {
             Err(SessionsError::NotFound)
         }
+    }
+
+    async fn list_by_user(&self, input: ListUserSessions) -> Result<Vec<Session>> {
+        self.storage.list_by_user(input.user_id).await
     }
 
     async fn count(&self) -> Result<u64> {
@@ -370,6 +374,36 @@ mod tests {
             Arc::new(MockTokenProvider::new()),
             Arc::new(MockClockProvider::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn lists_a_users_sessions() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+
+        // Variables
+        let user_id = Uuid::now_v7();
+        let sessions = vec![
+            FakeSession::new().with_user_id(user_id).build(),
+            FakeSession::new().with_user_id(user_id).build(),
+        ];
+
+        // Mocks
+        let returned = sessions.clone();
+        storage
+            .expect_list_by_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = service(storage)
+            .list_by_user(ListUserSessions { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, sessions);
     }
 
     #[tokio::test]

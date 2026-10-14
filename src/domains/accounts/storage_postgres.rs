@@ -58,6 +58,10 @@ pub trait AccountsStorage: Send + Sync {
     #[allow(dead_code)]
     async fn delete(&self, account_id: Uuid) -> Result<bool>;
 
+    /// Fetches every account whose id is in `account_ids`, in no particular
+    /// order. Unknown ids are skipped.
+    async fn list_by_ids(&self, account_ids: &[Uuid]) -> Result<Vec<Account>>;
+
     /// Moves `account_id` to the plan `plan_id`, returning whether an
     /// account was actually updated. `plan_id` must name an existing plan:
     /// checking it does is the service's job.
@@ -152,6 +156,19 @@ impl AccountsStorage for PostgresAccountsStorage {
             })?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_by_ids(&self, account_ids: &[Uuid]) -> Result<Vec<Account>> {
+        let mut conn = self.connection().await?;
+        let rows = sqlx::query(
+            "SELECT id, total_size, plan_id, created_at, principal_user_id FROM accounts WHERE id = ANY($1)",
+        )
+        .bind(account_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to list accounts", err))?;
+
+        rows.into_iter().map(row_to_account).collect()
     }
 
     async fn set_plan(&self, account_id: Uuid, plan_id: &str) -> Result<bool> {
@@ -325,6 +342,25 @@ mod tests {
 
         assert!(matches!(err, AccountsError::HasUsers));
         assert!(storage.fetch_by_id(account.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn lists_accounts_by_ids_skipping_unknown_ones() {
+        let (storage, _pool) = storage().await;
+        let first = account();
+        let second = account();
+        let unlisted = account();
+        for account in [&first, &second, &unlisted] {
+            storage.insert(account).await.unwrap();
+        }
+
+        let mut listed = storage
+            .list_by_ids(&[first.id, second.id, Uuid::now_v7()])
+            .await
+            .unwrap();
+        listed.sort_by_key(|account| account.id);
+
+        assert_eq!(listed, vec![first, second]);
     }
 
     #[tokio::test]

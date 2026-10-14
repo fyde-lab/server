@@ -26,15 +26,18 @@ impl Account {
         self.id
     }
 
-    /// Only read by tests today — production code never needs an account's
-    /// principal back.
-    #[cfg(test)]
+    pub fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    pub fn plan_id(&self) -> &str {
+        &self.plan_id
+    }
+
     pub fn principal_user_id(&self) -> Uuid {
         self.principal_user_id
     }
 
-    /// Only read by tests today.
-    #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
@@ -83,6 +86,13 @@ pub struct ReserveSize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteAccount {
     pub account_id: Uuid,
+}
+
+/// Input to [`super::AccountsService::list_by_ids`]. Not validated: the ids
+/// are read back from already-persisted users.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAccountsByIds {
+    pub account_ids: Vec<Uuid>,
 }
 
 /// Input to [`super::AccountsService::set_plan`]. Not validated here: only

@@ -20,9 +20,9 @@ use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
+    AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin, ListUsers,
     LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersError, UsersService, UsersStats,
+    StartLogin, StartRegistration, User, UsersError, UsersPage, UsersService, UsersStats,
     storage_postgres::UsersStorage,
 };
 
@@ -416,6 +416,18 @@ impl UsersService for DefaultUsersService {
         self.storage
             .update_password(user_id, opaque_record, encrypted_master_key)
             .await
+    }
+
+    async fn list(&self, input: ListUsers) -> Result<UsersPage> {
+        let ListUsers {
+            offset,
+            limit,
+            username_contains,
+        } = input;
+
+        let (users, total) = self.storage.list(offset, limit, username_contains).await?;
+
+        Ok(UsersPage { users, total })
     }
 
     async fn stats(&self) -> Result<UsersStats> {
@@ -2118,6 +2130,43 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_of_users() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+
+        // Variables
+        let users = vec![FakeUser::new().build(), FakeUser::new().build()];
+
+        // Mocks
+        let returned = users.clone();
+        storage
+            .expect_list()
+            .with(eq(10), eq(2), eq(Some("ali".to_string())))
+            .times(1)
+            .return_once(move |_, _, _| Ok((returned, 12)));
+
+        // Run
+        let page = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .list(ListUsers {
+            offset: 10,
+            limit: 2,
+            username_contains: Some("ali".to_string()),
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(page, UsersPage { users, total: 12 });
     }
 
     #[tokio::test]

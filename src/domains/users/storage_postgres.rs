@@ -69,6 +69,17 @@ pub trait UsersStorage: Send + Sync {
         encrypted_master_key: Vec<u8>,
     ) -> Result<()>;
 
+    /// Lists up to `limit` users after skipping `offset`, oldest first,
+    /// keeping only those whose username contains `username_contains`
+    /// (ignoring case) when it's set. Returns them alongside how many users
+    /// match in total, across every page.
+    async fn list(
+        &self,
+        offset: u64,
+        limit: u32,
+        username_contains: Option<String>,
+    ) -> Result<(Vec<User>, u64)>;
+
     /// Counts the users with `role`.
     async fn count_by_role(&self, role: Role) -> Result<u64>;
 }
@@ -203,6 +214,44 @@ impl UsersStorage for PostgresUsersStorage {
         }
 
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        offset: u64,
+        limit: u32,
+        username_contains: Option<String>,
+    ) -> Result<(Vec<User>, u64)> {
+        let mut conn = self.connection().await?;
+        // `strpos` rather than `LIKE`, so `_` (allowed in usernames) isn't
+        // read as a wildcard. A NULL filter matches every user.
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS count FROM users \
+             WHERE ($1::TEXT IS NULL OR strpos(lower(username), lower($1)) > 0)",
+        )
+        .bind(&username_contains)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| UsersError::Storage(format!("failed to count users: {err}")))?;
+        let total: i64 = row.try_get("count").map_err(storage_err)?;
+
+        // `id` breaks ties between users registered within the same second:
+        // ids are UUIDv7, so they sort by creation time too.
+        let rows = sqlx::query(
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id \
+             FROM users \
+             WHERE ($1::TEXT IS NULL OR strpos(lower(username), lower($1)) > 0) \
+             ORDER BY created_at, id OFFSET $2 LIMIT $3",
+        )
+        .bind(&username_contains)
+        .bind(offset as i64)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| UsersError::Storage(format!("failed to list users: {err}")))?;
+
+        let users = rows.into_iter().map(row_to_user).collect::<Result<_>>()?;
+        Ok((users, total as u64))
     }
 
     async fn count_by_role(&self, role: Role) -> Result<u64> {
@@ -383,6 +432,54 @@ mod tests {
 
         let fetched = storage.fetch_by_username("alice").await.unwrap().unwrap();
         assert_eq!(fetched.role, Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn lists_users_oldest_first_with_the_total() {
+        let (storage, pool) = storage().await;
+        let alice = user(&pool, "alice").await;
+        let bob = user(&pool, "bob").await;
+        let carol = user(&pool, "carol").await;
+        for user in [&alice, &bob, &carol] {
+            storage.insert(user).await.unwrap();
+        }
+
+        let (users, total) = storage.list(1, 1, None).await.unwrap();
+
+        assert_eq!(users, vec![bob]);
+        assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn lists_only_users_whose_username_contains_the_filter_ignoring_case() {
+        let (storage, pool) = storage().await;
+        let alice = user(&pool, "Alice_1").await;
+        let malice = user(&pool, "malice").await;
+        let bob = user(&pool, "bob").await;
+        for user in [&alice, &malice, &bob] {
+            storage.insert(user).await.unwrap();
+        }
+
+        let (users, total) = storage
+            .list(0, 10, Some("ALICE".to_string()))
+            .await
+            .unwrap();
+
+        assert_eq!(users, vec![alice, malice]);
+        assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
+    async fn listing_users_treats_an_underscore_literally() {
+        let (storage, pool) = storage().await;
+        let underscored = user(&pool, "a_b").await;
+        storage.insert(&underscored).await.unwrap();
+        storage.insert(&user(&pool, "axb").await).await.unwrap();
+
+        let (users, total) = storage.list(0, 10, Some("a_b".to_string())).await.unwrap();
+
+        assert_eq!(users, vec![underscored]);
+        assert_eq!(total, 1);
     }
 
     #[tokio::test]

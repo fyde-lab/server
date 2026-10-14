@@ -3,7 +3,7 @@ mod models;
 mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
-pub use models::{SetAccountPlan, Stats};
+pub use models::{GetUser, ListUsers, SetAccountPlan, Stats, UserDetails, UserSummary, UsersPage};
 pub use service::DefaultAdminService;
 
 use async_trait::async_trait;
@@ -45,6 +45,14 @@ impl From<TransactorError> for AdminError {
 pub trait AdminService: Send + Sync {
     /// Gathers server-wide counters, for an administration dashboard.
     async fn stats(&self) -> Result<Stats>;
+
+    /// Lists users, oldest first, a page at a time, each with its
+    /// account's plan.
+    async fn list_users(&self, input: ListUsers) -> Result<UsersPage>;
+
+    /// Fetches `input.user_id` with its account, plan and open sessions.
+    /// Fails with [`AdminError::NotFound`] if the user doesn't exist.
+    async fn get_user(&self, input: GetUser) -> Result<UserDetails>;
 
     /// Lists every plan an account can be on.
     async fn list_plans(&self) -> Result<Vec<Plan>>;

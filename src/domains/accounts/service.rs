@@ -7,7 +7,7 @@ use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvi
 
 use super::{
     Account, AccountsError, AccountsService, AccountsStats, DeleteAccount, FetchAccountById,
-    FetchAccountPlan, NewAccount, ReserveSize, Result, SetAccountPlan,
+    FetchAccountPlan, ListAccountsByIds, NewAccount, ReserveSize, Result, SetAccountPlan,
     storage_postgres::AccountsStorage,
 };
 
@@ -141,6 +141,13 @@ impl AccountsService for DefaultAccountsService {
         } else {
             Err(AccountsError::NotFound)
         }
+    }
+
+    async fn list_by_ids(&self, input: ListAccountsByIds) -> Result<Vec<Account>> {
+        if input.account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.storage.list_by_ids(&input.account_ids).await
     }
 
     async fn set_plan(&self, input: SetAccountPlan) -> Result<()> {
@@ -649,6 +656,53 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AccountsError::HasUsers));
+    }
+
+    #[tokio::test]
+    async fn lists_accounts_by_ids() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+
+        // Variables
+        let accounts = vec![FakeAccount::new().build(), FakeAccount::new().build()];
+        let ids: Vec<Uuid> = accounts.iter().map(Account::id).collect();
+
+        // Mocks
+        let returned = accounts.clone();
+        storage
+            .expect_list_by_ids()
+            .withf({
+                let ids = ids.clone();
+                move |requested| requested == ids.as_slice()
+            })
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .list_by_ids(ListAccountsByIds { account_ids: ids })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, accounts);
+    }
+
+    #[tokio::test]
+    async fn listing_no_account_ids_skips_storage() {
+        // No `expect_list_by_ids()`: storage must not be reached.
+        let listed = service(
+            MockAccountsStorage::new(),
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+        )
+        .list_by_ids(ListAccountsByIds {
+            account_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        assert!(listed.is_empty());
     }
 
     #[tokio::test]

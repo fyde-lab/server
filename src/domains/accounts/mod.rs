@@ -5,8 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
 pub use models::{
-    Account, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan, NewAccount,
-    ReserveSize, SetAccountPlan,
+    Account, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan, ListAccountsByIds,
+    NewAccount, ReserveSize, SetAccountPlan,
 };
 pub use service::DefaultAccountsService;
 pub use storage_postgres::PostgresAccountsStorage;
@@ -58,9 +58,6 @@ pub trait AccountsService: Send + Sync {
     async fn create(&self, input: NewAccount) -> Result<Account>;
 
     /// Fetches an account by id, or `None` if it doesn't exist.
-    // No production caller yet: part of the accounts API ahead of its first
-    // consumer.
-    #[allow(dead_code)]
     async fn fetch_by_id(&self, input: FetchAccountById) -> Result<Option<Account>>;
 
     /// Fetches the [`Plan`] `input.account_id` is on. Fails with
@@ -84,6 +81,10 @@ pub trait AccountsService: Send + Sync {
     // the accounts API ahead of its next consumer (e.g. account removal).
     #[allow(dead_code)]
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
+
+    /// Fetches every account in `input.account_ids`, in no particular
+    /// order, skipping unknown ids.
+    async fn list_by_ids(&self, input: ListAccountsByIds) -> Result<Vec<Account>>;
 
     /// Moves `input.account_id` to the plan `input.plan_id`. Fails with
     /// [`AccountsError::PlanNotFound`] if the plan doesn't exist, or

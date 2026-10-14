@@ -131,6 +131,25 @@ pub struct FinishChangePassword {
     pub encrypted_master_key: Vec<u8>,
 }
 
+/// Input to [`super::UsersService::list`]. Not validated here: only
+/// reachable through `admin::AdminService::list_users`, which validates its
+/// own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListUsers {
+    pub offset: u64,
+    pub limit: u32,
+    /// Only lists users whose username contains this, ignoring case.
+    pub username_contains: Option<String>,
+}
+
+/// A page of users returned by [`super::UsersService::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsersPage {
+    pub users: Vec<User>,
+    /// How many users match the listing in total, across every page.
+    pub total: u64,
+}
+
 /// Server-wide user counters, returned by [`super::UsersService::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsersStats {
@@ -234,15 +253,16 @@ impl User {
         &self.language
     }
 
-    /// Only read by tests today — production code never needs a user's
-    /// creation time back.
-    #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
 
     pub fn account_id(&self) -> Uuid {
         self.account_id
+    }
+
+    pub fn total_size(&self) -> u64 {
+        self.total_size
     }
 }
 
