@@ -4,7 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{AdminError, AdminService, GetUser, ListUsers, SetAccountPlan, UserSummary};
+use super::{
+    AdminError, AdminService, GetUser, ListUsers, RevokeSession, RevokeUserSessions,
+    SetAccountPlan, UserSummary,
+};
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
 use crate::domains::sessions::Session;
@@ -192,20 +195,31 @@ impl AdminServiceTrait for GrpcService {
 
     async fn revoke_session(
         &self,
-        _request: Request<RevokeSessionRequest>,
+        request: Request<RevokeSessionRequest>,
     ) -> Result<Response<RevokeSessionResponse>, Status> {
-        Err(Status::unimplemented(
-            "revoke_session is not implemented yet",
-        ))
+        let session_id = parse_uuid("session_id", &request.into_inner().session_id)?;
+
+        self.service
+            .revoke_session(RevokeSession { session_id })
+            .await
+            .map_err(|err| to_status(err, "revoke session"))?;
+
+        Ok(Response::new(RevokeSessionResponse {}))
     }
 
     async fn revoke_user_sessions(
         &self,
-        _request: Request<RevokeUserSessionsRequest>,
+        request: Request<RevokeUserSessionsRequest>,
     ) -> Result<Response<RevokeUserSessionsResponse>, Status> {
-        Err(Status::unimplemented(
-            "revoke_user_sessions is not implemented yet",
-        ))
+        let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
+
+        let revoked = self
+            .service
+            .revoke_user_sessions(RevokeUserSessions { user_id })
+            .await
+            .map_err(|err| to_status(err, "revoke user sessions"))?;
+
+        Ok(Response::new(RevokeUserSessionsResponse { revoked }))
     }
 
     async fn list_scripts(
@@ -463,5 +477,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn an_admin_revokes_every_session_of_a_user() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, _) = insert_user(&database, "alice", "user").await;
+
+        let response = client(&url)
+            .await
+            .revoke_user_sessions(authorized(
+                RevokeUserSessionsRequest {
+                    user_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.revoked, 1);
     }
 }

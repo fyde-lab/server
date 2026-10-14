@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeSessionById, Session,
-    SessionsError, SessionsService, storage_postgres::SessionsStorage,
+    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeSessionById,
+    RevokeUserSessions, Session, SessionsError, SessionsService, storage_postgres::SessionsStorage,
 };
 
 /// The default [`SessionsService`] implementation: generates session ids and
@@ -79,6 +79,10 @@ impl SessionsService for DefaultSessionsService {
 
     async fn list_by_user(&self, input: ListUserSessions) -> Result<Vec<Session>> {
         self.storage.list_by_user(input.user_id).await
+    }
+
+    async fn revoke_all_for_user(&self, input: RevokeUserSessions) -> Result<u64> {
+        self.storage.delete_by_user(input.user_id).await
     }
 
     async fn count(&self) -> Result<u64> {
@@ -404,6 +408,29 @@ mod tests {
 
         // Asserts
         assert_eq!(listed, sessions);
+    }
+
+    #[tokio::test]
+    async fn revokes_every_session_of_a_user() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete_by_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(3));
+
+        // Run
+        let revoked = service(storage)
+            .revoke_all_for_user(RevokeUserSessions { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(revoked, 3);
     }
 
     #[tokio::test]

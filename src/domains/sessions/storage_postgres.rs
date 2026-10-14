@@ -55,6 +55,9 @@ pub trait SessionsStorage: Send + Sync {
     /// Lists every session of `user_id`, oldest first.
     async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<Session>>;
 
+    /// Deletes every session of `user_id`, returning how many were deleted.
+    async fn delete_by_user(&self, user_id: Uuid) -> Result<u64>;
+
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
 }
@@ -176,6 +179,21 @@ impl SessionsStorage for PostgresSessionsStorage {
         })?;
 
         rows.into_iter().map(row_to_session).collect()
+    }
+
+    async fn delete_by_user(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                SessionsError::Storage(format!(
+                    "failed to delete sessions of user {user_id}: {err}"
+                ))
+            })?;
+
+        Ok(result.rows_affected())
     }
 
     async fn count(&self) -> Result<u64> {
@@ -354,5 +372,33 @@ mod tests {
         let listed = storage.list_by_user(user_id).await.unwrap();
 
         assert_eq!(listed, vec![older, newer]);
+    }
+
+    #[tokio::test]
+    async fn deletes_every_session_of_a_user_and_counts_the_rest() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        storage.insert(&session("one", user_id)).await.unwrap();
+        storage.insert(&session("two", user_id)).await.unwrap();
+        storage
+            .insert(&session("someone-elses", other_user_id))
+            .await
+            .unwrap();
+        assert_eq!(storage.count().await.unwrap(), 3);
+
+        let deleted = storage.delete_by_user(user_id).await.unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!(storage.count().await.unwrap(), 1);
+        assert!(
+            storage
+                .fetch_by_token("someone-elses")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

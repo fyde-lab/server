@@ -5,14 +5,14 @@ use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
 use super::{
-    AdminError, AdminService, GetUser, ListUsers, Result, SetAccountPlan, Stats, UserDetails,
-    UserSummary, UsersPage,
+    AdminError, AdminService, GetUser, ListUsers, Result, RevokeSession, RevokeUserSessions,
+    SetAccountPlan, Stats, UserDetails, UserSummary, UsersPage,
 };
 use crate::domains::accounts::{self, AccountsError, AccountsService};
 use crate::domains::changelog;
 use crate::domains::plans::{Plan, PlansService};
 use crate::domains::scripts::ScriptsService;
-use crate::domains::sessions::{self, SessionsService};
+use crate::domains::sessions::{self, SessionsError, SessionsService};
 use crate::domains::users::{self, User, UsersService};
 
 fn invalid_input(errors: ValidationErrors) -> AdminError {
@@ -234,6 +234,33 @@ impl AdminService for DefaultAdminService {
                     "failed to move account {account_id} to plan {plan_id}: {err}"
                 )),
             })
+    }
+
+    async fn revoke_session(&self, input: RevokeSession) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+        let RevokeSession { session_id } = input;
+
+        self.sessions
+            .revoke_by_id(sessions::RevokeSessionById { session_id })
+            .await
+            .map_err(|err| match err {
+                SessionsError::NotFound => AdminError::NotFound("session not found".to_string()),
+                err => AdminError::Storage(format!("failed to revoke session {session_id}: {err}")),
+            })
+    }
+
+    async fn revoke_user_sessions(&self, input: RevokeUserSessions) -> Result<u64> {
+        input.validate().map_err(invalid_input)?;
+        let RevokeUserSessions { user_id } = input;
+
+        self.fetch_user(user_id).await?;
+
+        self.sessions
+            .revoke_all_for_user(sessions::RevokeUserSessions { user_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to revoke the sessions of user {user_id}"
+            )))
     }
 }
 
@@ -634,5 +661,84 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn revoking_an_unknown_session_fails_with_not_found() {
+        // Init
+        let mut mocks = Mocks::new();
+        let session_id = Uuid::now_v7();
+
+        // Mocks
+        mocks
+            .sessions
+            .expect_revoke_by_id()
+            .with(eq(sessions::RevokeSessionById { session_id }))
+            .times(1)
+            .return_once(|_| Err(SessionsError::NotFound));
+
+        // Run
+        let err = mocks
+            .service()
+            .revoke_session(RevokeSession { session_id })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn revokes_every_session_of_a_user() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+
+        // Mocks
+        expect_user(&mut mocks.users, &user);
+        mocks
+            .sessions
+            .expect_revoke_all_for_user()
+            .with(eq(sessions::RevokeUserSessions { user_id: user.id() }))
+            .times(1)
+            .return_once(|_| Ok(3));
+
+        // Run
+        let revoked = mocks
+            .service()
+            .revoke_user_sessions(RevokeUserSessions { user_id: user.id() })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(revoked, 3);
+    }
+
+    #[tokio::test]
+    async fn revoking_the_sessions_of_an_unknown_user_fails_with_not_found() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+        // No `expect_revoke_all_for_user()`: nothing must be revoked.
+
+        // Run
+        let err = mocks
+            .service()
+            .revoke_user_sessions(RevokeUserSessions {
+                user_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)));
     }
 }
