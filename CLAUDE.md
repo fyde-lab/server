@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `fyde-server` is the Rust gRPC backend for the Fyde project. It's one component of a larger workspace of sibling directories (not a Cargo workspace, just adjacent checkouts under `../`):
 
-- `../api-protos` — protobuf definitions shared across components, also published to the BSR as `buf.build/fyde-lab/api` (this repo consumes the BSR module at build time, not the local checkout)
+- `../api-protos` — protobuf definitions shared across components, also published to the BSR as `buf.build/fyde-lab/api` (this repo consumes the BSR module at build time, not the local checkout, unless `FYDE_PROTO_DIR` says otherwise)
 - `../sdk` — client SDK
 - `../cli` — terminal client
 - `../server` — this repository
@@ -25,11 +25,11 @@ There is no separate integration test suite; unit tests live inline in each modu
 
 Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. It connects to the Postgres database at `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`), creating it if it doesn't exist. Log verbosity comes from `RUST_LOG` (`EnvFilter` directives, default `info`, e.g. `RUST_LOG=fyde_server=debug,info`) and the format from `LOG_FORMAT` (`text`, the default, or `json` for one object per line) — see the Logging section below.
 
-The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files, and `buf` (on `PATH`) is required for `build.rs` to fetch them from the BSR — `cargo build` needs network access to `buf.build` as a result.
+The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files, and `buf` (on `PATH`) is required for `build.rs` to fetch them from the BSR — `cargo build` needs network access to `buf.build` as a result. Set `FYDE_PROTO_DIR=../api-protos` to build against the local checkout instead (offline, or to try a proto change before it's published to the BSR).
 
 ## Architecture
 
-Protobuf schemas are published to the Buf Schema Registry as `buf.build/fyde-lab/api` (sourced from `../api-protos`, but `build.rs` never reads that local checkout). At build time, `build.rs` shells out to `buf export buf.build/fyde-lab/api` into `OUT_DIR`, then compiles the exported `.proto` files via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
+Protobuf schemas are published to the Buf Schema Registry as `buf.build/fyde-lab/api` (sourced from `../api-protos`; `build.rs` only reads that local checkout when `FYDE_PROTO_DIR` points at it). At build time, `build.rs` shells out to `buf export buf.build/fyde-lab/api` into `OUT_DIR`, then compiles the exported `.proto` files via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
 Each domain (`src/domains/accounts/`, `src/domains/changelog/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
