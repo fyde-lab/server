@@ -52,6 +52,9 @@ pub trait SessionsStorage: Send + Sync {
     /// actually deleted.
     async fn delete_by_id(&self, id: Uuid) -> Result<bool>;
 
+    /// Lists every session of `user_id`, oldest first.
+    async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<Session>>;
+
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
 }
@@ -156,6 +159,23 @@ impl SessionsStorage for PostgresSessionsStorage {
             .map_err(|err| SessionsError::Storage(format!("failed to delete session: {err}")))?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<Session>> {
+        let mut conn = self.connection().await?;
+        // `id` breaks ties, as in `list_by_user_account`.
+        let rows = sqlx::query(
+            "SELECT id, user_id, name, token, created_at FROM sessions \
+             WHERE user_id = $1 ORDER BY created_at, id",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!("failed to list sessions of user {user_id}: {err}"))
+        })?;
+
+        rows.into_iter().map(row_to_session).collect()
     }
 
     async fn count(&self) -> Result<u64> {
@@ -312,5 +332,27 @@ mod tests {
         let deleted = storage.delete_by_id(Uuid::now_v7()).await.unwrap();
 
         assert!(!deleted);
+    }
+
+    #[tokio::test]
+    async fn lists_only_a_users_own_sessions_oldest_first() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let mut newer = session("newer", user_id);
+        newer.created_at = from_unix_secs(1_700_000_100);
+        let older = session("older", user_id);
+        storage.insert(&newer).await.unwrap();
+        storage.insert(&older).await.unwrap();
+        storage
+            .insert(&session("someone-elses", other_user_id))
+            .await
+            .unwrap();
+
+        let listed = storage.list_by_user(user_id).await.unwrap();
+
+        assert_eq!(listed, vec![older, newer]);
     }
 }

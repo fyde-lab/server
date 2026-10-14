@@ -1,10 +1,14 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{AdminError, AdminService, SetAccountPlan};
+use super::{AdminError, AdminService, GetUser, ListUsers, SetAccountPlan, UserSummary};
+use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
+use crate::domains::sessions::Session;
+use crate::domains::users::Role;
 
 pub mod proto {
     tonic::include_proto!("admin.v1");
@@ -17,7 +21,7 @@ use proto::{
     ListUsersResponse, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
     RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse,
     SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
-    SetUserRoleResponse,
+    SetUserRoleResponse, UserRole,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
 };
 
@@ -56,6 +60,12 @@ fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
         .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
 }
 
+fn unix_secs(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 #[tonic::async_trait]
 impl AdminServiceTrait for GrpcService {
     async fn get_stats(
@@ -82,16 +92,53 @@ impl AdminServiceTrait for GrpcService {
 
     async fn list_users(
         &self,
-        _request: Request<ListUsersRequest>,
+        request: Request<ListUsersRequest>,
     ) -> Result<Response<ListUsersResponse>, Status> {
-        Err(Status::unimplemented("list_users is not implemented yet"))
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+
+        let page = self
+            .service
+            .list_users(ListUsers {
+                offset: page.offset,
+                limit: page.limit,
+                username_contains: (!request.username_contains.is_empty())
+                    .then_some(request.username_contains),
+            })
+            .await
+            .map_err(|err| to_status(err, "list users"))?;
+
+        Ok(Response::new(ListUsersResponse {
+            users: page.users.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
     }
 
     async fn get_user(
         &self,
-        _request: Request<GetUserRequest>,
+        request: Request<GetUserRequest>,
     ) -> Result<Response<GetUserResponse>, Status> {
-        Err(Status::unimplemented("get_user is not implemented yet"))
+        let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
+
+        let details = self
+            .service
+            .get_user(GetUser { user_id })
+            .await
+            .map_err(|err| to_status(err, "get user"))?;
+
+        let plan_id = details.plan.id().to_string();
+        Ok(Response::new(GetUserResponse {
+            user: Some(
+                UserSummary {
+                    user: details.user,
+                    plan_id,
+                }
+                .into(),
+            ),
+            account: Some(details.account.into()),
+            plan: Some(details.plan.into()),
+            sessions: details.sessions.into_iter().map(Into::into).collect(),
+        }))
     }
 
     async fn set_user_role(
@@ -187,6 +234,37 @@ impl AdminServiceTrait for GrpcService {
     }
 }
 
+impl From<UserSummary> for proto::User {
+    fn from(summary: UserSummary) -> Self {
+        let UserSummary { user, plan_id } = summary;
+        Self {
+            id: user.id().to_string(),
+            username: user.username().to_string(),
+            role: match user.role() {
+                Role::User => UserRole::User,
+                Role::Admin => UserRole::Admin,
+            } as i32,
+            language: user.language().to_string(),
+            created_at: unix_secs(user.created_at()),
+            total_size: user.total_size(),
+            account_id: user.account_id().to_string(),
+            plan_id,
+        }
+    }
+}
+
+impl From<Account> for proto::Account {
+    fn from(account: Account) -> Self {
+        Self {
+            id: account.id().to_string(),
+            plan_id: account.plan_id().to_string(),
+            total_size: account.total_size(),
+            created_at: unix_secs(account.created_at()),
+            principal_user_id: account.principal_user_id().to_string(),
+        }
+    }
+}
+
 impl From<Plan> for proto::Plan {
     fn from(plan: Plan) -> Self {
         Self {
@@ -195,6 +273,17 @@ impl From<Plan> for proto::Plan {
             max_scripts: plan.max_scripts(),
             max_sessions: plan.max_sessions(),
             max_size: plan.max_size(),
+        }
+    }
+}
+
+impl From<Session> for proto::Session {
+    fn from(session: Session) -> Self {
+        Self {
+            id: session.id().to_string(),
+            user_id: session.user_id().to_string(),
+            device_name: session.name().to_string(),
+            created_at: unix_secs(session.created_at()),
         }
     }
 }
@@ -269,6 +358,36 @@ mod tests {
         request
     }
 
+    fn page(limit: u32) -> Option<proto::Page> {
+        Some(proto::Page { offset: 0, limit })
+    }
+
+    #[tokio::test]
+    async fn an_admin_lists_every_user_with_its_plan() {
+        let (url, database) = start_server().await;
+        let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, _) = insert_user(&database, "alice", "user").await;
+
+        let response = client(&url)
+            .await
+            .list_users(authorized(
+                ListUsersRequest {
+                    page: page(10),
+                    username_contains: String::new(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.total, 2);
+        let ids: Vec<_> = response.users.iter().map(|user| user.id.clone()).collect();
+        assert_eq!(ids, vec![admin_id.to_string(), user_id.to_string()]);
+        assert_eq!(response.users[0].role, UserRole::Admin as i32);
+        assert_eq!(response.users[1].plan_id, "free");
+    }
+
     #[tokio::test]
     async fn a_regular_user_is_denied_every_admin_rpc() {
         let (url, database) = start_server().await;
@@ -299,5 +418,50 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn an_admin_moves_an_account_to_another_plan() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, _) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        client
+            .set_account_plan(authorized(
+                SetAccountPlanRequest {
+                    account_id: user_id.to_string(),
+                    plan_id: "basic".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        let details = client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(details.plan.unwrap().id, "basic");
+        assert_eq!(details.user.unwrap().plan_id, "basic");
+        assert_eq!(details.sessions.len(), 1);
+
+        let err = client
+            .set_account_plan(authorized(
+                SetAccountPlanRequest {
+                    account_id: user_id.to_string(),
+                    plan_id: "gold".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 }

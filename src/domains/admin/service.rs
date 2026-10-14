@@ -1,15 +1,20 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
-use super::{AdminError, AdminService, Result, SetAccountPlan, Stats};
+use super::{
+    AdminError, AdminService, GetUser, ListUsers, Result, SetAccountPlan, Stats, UserDetails,
+    UserSummary, UsersPage,
+};
 use crate::domains::accounts::{self, AccountsError, AccountsService};
 use crate::domains::changelog;
 use crate::domains::plans::{Plan, PlansService};
 use crate::domains::scripts::ScriptsService;
-use crate::domains::sessions::SessionsService;
-use crate::domains::users::UsersService;
+use crate::domains::sessions::{self, SessionsService};
+use crate::domains::users::{self, User, UsersService};
+
 fn invalid_input(errors: ValidationErrors) -> AdminError {
     AdminError::InvalidInput(errors.to_string())
 }
@@ -20,6 +25,10 @@ fn storage_err<E: std::fmt::Display>(
     context: impl std::fmt::Display,
 ) -> impl FnOnce(E) -> AdminError {
     move |err| AdminError::Storage(format!("{context}: {err}"))
+}
+
+fn user_not_found() -> AdminError {
+    AdminError::NotFound("user not found".to_string())
 }
 
 /// The default [`AdminService`] implementation: validates each request,
@@ -50,6 +59,16 @@ impl DefaultAdminService {
             scripts,
             changelog,
         }
+    }
+
+    /// Fetches `user_id`, failing with [`AdminError::NotFound`] if it
+    /// doesn't exist.
+    async fn fetch_user(&self, user_id: uuid::Uuid) -> Result<User> {
+        self.users
+            .fetch_by_id(users::FetchUserById { user_id })
+            .await
+            .map_err(storage_err(format!("failed to fetch user {user_id}")))?
+            .ok_or_else(user_not_found)
     }
 }
 
@@ -94,6 +113,100 @@ impl AdminService for DefaultAdminService {
         })
     }
 
+    async fn list_users(&self, input: ListUsers) -> Result<UsersPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListUsers {
+            offset,
+            limit,
+            username_contains,
+        } = input;
+
+        let page = self
+            .users
+            .list(users::ListUsers {
+                offset,
+                limit,
+                username_contains,
+            })
+            .await
+            .map_err(storage_err("failed to list users"))?;
+
+        let account_ids: HashSet<_> = page.users.iter().map(User::account_id).collect();
+        let plan_ids: HashMap<_, _> = self
+            .accounts
+            .list_by_ids(accounts::ListAccountsByIds {
+                account_ids: account_ids.into_iter().collect(),
+            })
+            .await
+            .map_err(storage_err("failed to list the users' accounts"))?
+            .into_iter()
+            .map(|account| (account.id(), account.plan_id().to_string()))
+            .collect();
+
+        let users = page
+            .users
+            .into_iter()
+            .map(|user| {
+                // `users.account_id` is a foreign key, so a missing account
+                // means the data is inconsistent, not that the caller asked
+                // for something that doesn't exist.
+                let plan_id = plan_ids.get(&user.account_id()).cloned().ok_or_else(|| {
+                    AdminError::Storage(format!(
+                        "user {} references unknown account {}",
+                        user.id(),
+                        user.account_id()
+                    ))
+                })?;
+                Ok(UserSummary { user, plan_id })
+            })
+            .collect::<Result<_>>()?;
+
+        Ok(UsersPage {
+            users,
+            total: page.total,
+        })
+    }
+
+    async fn get_user(&self, input: GetUser) -> Result<UserDetails> {
+        input.validate().map_err(invalid_input)?;
+        let GetUser { user_id } = input;
+
+        let user = self.fetch_user(user_id).await?;
+        let account_id = user.account_id();
+
+        let account = self
+            .accounts
+            .fetch_by_id(accounts::FetchAccountById { account_id })
+            .await
+            .map_err(storage_err(format!("failed to fetch account {account_id}")))?
+            .ok_or_else(|| {
+                AdminError::Storage(format!(
+                    "user {user_id} references unknown account {account_id}"
+                ))
+            })?;
+        let plan = self
+            .accounts
+            .fetch_plan(accounts::FetchAccountPlan { account_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to fetch the plan of account {account_id}"
+            )))?;
+        let sessions = self
+            .sessions
+            .list_by_user(sessions::ListUserSessions { user_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to list the sessions of user {user_id}"
+            )))?;
+
+        Ok(UserDetails {
+            user,
+            account,
+            plan,
+            sessions,
+        })
+    }
+
     async fn list_plans(&self) -> Result<Vec<Plan>> {
         self.plans
             .list()
@@ -127,12 +240,12 @@ impl AdminService for DefaultAdminService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::{AccountsStats, MockAccountsService};
+    use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::plans::{FakePlan, MockPlansService};
     use crate::domains::scripts::{MockScriptsService, ScriptsStats};
-    use crate::domains::sessions::MockSessionsService;
-    use crate::domains::users::{MockUsersService, UsersStats};
+    use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::users::{FakeUser, MockUsersService, UsersStats};
     use mockall::predicate::*;
     use uuid::Uuid;
 
@@ -169,6 +282,15 @@ mod tests {
                 Arc::new(self.changelog),
             )
         }
+    }
+
+    fn expect_user(users: &mut MockUsersService, user: &User) {
+        let returned = user.clone();
+        users
+            .expect_fetch_by_id()
+            .with(eq(users::FetchUserById { user_id: user.id() }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
     }
 
     #[tokio::test]
@@ -219,6 +341,208 @@ mod tests {
                 total_size: 4096,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn list_users_attaches_each_users_plan() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let free = FakeAccount::new().with_plan_id("free").build();
+        let basic = FakeAccount::new().with_plan_id("basic").build();
+        let alice = FakeUser::new().with_account_id(free.id()).build();
+        let bob = FakeUser::new().with_account_id(basic.id()).build();
+
+        // Mocks
+        let returned = vec![alice.clone(), bob.clone()];
+        mocks
+            .users
+            .expect_list()
+            .with(eq(users::ListUsers {
+                offset: 0,
+                limit: 2,
+                username_contains: Some("a".to_string()),
+            }))
+            .times(1)
+            .return_once(move |_| {
+                Ok(users::UsersPage {
+                    users: returned,
+                    total: 5,
+                })
+            });
+        let returned = vec![basic.clone(), free.clone()];
+        mocks
+            .accounts
+            .expect_list_by_ids()
+            .withf({
+                let (free, basic) = (free.id(), basic.id());
+                move |input| {
+                    input.account_ids.len() == 2
+                        && input.account_ids.contains(&free)
+                        && input.account_ids.contains(&basic)
+                }
+            })
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let page = mocks
+            .service()
+            .list_users(ListUsers {
+                offset: 0,
+                limit: 2,
+                username_contains: Some("a".to_string()),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(
+            page,
+            UsersPage {
+                users: vec![
+                    UserSummary {
+                        user: alice,
+                        plan_id: "free".to_string(),
+                    },
+                    UserSummary {
+                        user: bob,
+                        plan_id: "basic".to_string(),
+                    },
+                ],
+                total: 5,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn list_users_rejects_a_page_bigger_than_the_limit() {
+        // No expectations: nothing must be listed.
+        let err = Mocks::new()
+            .service()
+            .list_users(ListUsers {
+                offset: 0,
+                limit: 101,
+                username_contains: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn list_users_rejects_an_empty_page() {
+        let err = Mocks::new()
+            .service()
+            .list_users(ListUsers {
+                offset: 0,
+                limit: 0,
+                username_contains: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn list_users_rejects_an_overlong_username_filter() {
+        let err = Mocks::new()
+            .service()
+            .list_users(ListUsers {
+                offset: 0,
+                limit: 10,
+                username_contains: Some("a".repeat(33)),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn get_user_returns_its_account_plan_and_sessions() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new().with_account_id(account.id()).build();
+        let plan = FakePlan::new().build();
+        let sessions = vec![FakeSession::new().with_user_id(user.id()).build()];
+
+        // Mocks
+        expect_user(&mut mocks.users, &user);
+        let returned = account.clone();
+        mocks
+            .accounts
+            .expect_fetch_by_id()
+            .with(eq(accounts::FetchAccountById {
+                account_id: account.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        let returned = plan.clone();
+        mocks
+            .accounts
+            .expect_fetch_plan()
+            .with(eq(accounts::FetchAccountPlan {
+                account_id: account.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+        let returned = sessions.clone();
+        mocks
+            .sessions
+            .expect_list_by_user()
+            .with(eq(sessions::ListUserSessions { user_id: user.id() }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let details = mocks
+            .service()
+            .get_user(GetUser { user_id: user.id() })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(
+            details,
+            UserDetails {
+                user,
+                account,
+                plan,
+                sessions,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn get_user_fails_with_not_found_for_an_unknown_user() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service()
+            .get_user(GetUser {
+                user_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)));
     }
 
     #[tokio::test]

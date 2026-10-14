@@ -60,6 +60,14 @@ pub struct RevokeSessionById {
     pub session_id: Uuid,
 }
 
+/// Input to [`super::SessionsService::list_by_user`]. Not validated here:
+/// only reachable through `admin::AdminService`, which parses `user_id`
+/// from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListUserSessions {
+    pub user_id: Uuid,
+}
+
 /// Builds a [`Session`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
