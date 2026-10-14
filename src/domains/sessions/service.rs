@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    ListAccountSessions, NewSession, Result, RevokeSessionById, Session, SessionsError,
+    ListMyAccountSessions, NewSession, Result, RevokeSessionById, Session, SessionsError,
     SessionsService, storage_postgres::SessionsStorage,
 };
 
@@ -65,8 +65,8 @@ impl SessionsService for DefaultSessionsService {
         }
     }
 
-    async fn list_for_account(&self, input: ListAccountSessions) -> Result<Vec<Session>> {
-        self.storage.list_by_account(input.account_id).await
+    async fn list_my_account(&self, input: ListMyAccountSessions) -> Result<Vec<Session>> {
+        self.storage.list_by_user_account(input.user_id).await
     }
 
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()> {
@@ -270,14 +270,14 @@ mod tests {
         let clock_provider = MockClockProvider::new();
 
         // Variables
-        let account_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
         let sessions = vec![FakeSession::new().build(), FakeSession::new().build()];
 
         // Mocks
         let returned = sessions.clone();
         storage
-            .expect_list_by_account()
-            .with(eq(account_id))
+            .expect_list_by_user_account()
+            .with(eq(user_id))
             .times(1)
             .return_once(move |_| Ok(returned));
 
@@ -288,7 +288,7 @@ mod tests {
             Arc::new(token_provider),
             Arc::new(clock_provider),
         )
-        .list_for_account(ListAccountSessions { account_id })
+        .list_my_account(ListMyAccountSessions { user_id })
         .await
         .unwrap();
 

@@ -12,7 +12,7 @@ use crate::domains::accounts::{
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
 use crate::domains::sessions::{
-    ListAccountSessions, NewSession, RevokeSessionById, SessionsService,
+    ListMyAccountSessions, NewSession, RevokeSessionById, SessionsService,
 };
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -294,7 +294,7 @@ impl UsersService for DefaultUsersService {
 
                 let sessions = self
                     .sessions
-                    .list_for_account(ListAccountSessions { account_id })
+                    .list_my_account(ListMyAccountSessions { user_id: user.id() })
                     .await
                     .map_err(|err| {
                         UsersError::Storage(format!(
@@ -494,10 +494,8 @@ mod tests {
             .times(1)
             .return_once(move |_| Ok(plan));
         sessions
-            .expect_list_for_account()
-            .with(eq(ListAccountSessions {
-                account_id: user.account_id(),
-            }))
+            .expect_list_my_account()
+            .with(eq(ListMyAccountSessions { user_id: user.id() }))
             .times(1)
             .return_once(move |_| Ok(open));
     }

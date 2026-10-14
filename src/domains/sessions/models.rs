@@ -44,12 +44,12 @@ pub struct NewSession {
     pub name: String,
 }
 
-/// Input to [`super::SessionsService::list_for_account`]. Not validated:
-/// `account_id` is never client-supplied, only ever read back from an
-/// already-persisted user.
+/// Input to [`super::SessionsService::list_my_account`]. Not validated:
+/// `user_id` is never client-supplied, only ever the authenticated caller's
+/// (e.g. the user `users::finish_login` just authenticated).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListAccountSessions {
-    pub account_id: Uuid,
+pub struct ListMyAccountSessions {
+    pub user_id: Uuid,
 }
 
 /// Input to [`super::SessionsService::revoke_by_id`]. Not validated here:

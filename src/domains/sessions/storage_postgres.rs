@@ -44,8 +44,9 @@ pub trait SessionsStorage: Send + Sync {
     /// actually deleted.
     async fn delete_by_token(&self, token: &str) -> Result<bool>;
 
-    /// Lists every session of every user of `account_id`, oldest first.
-    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>>;
+    /// Lists every session of every user of the account `user_id` belongs
+    /// to, oldest first.
+    async fn list_by_user_account(&self, user_id: Uuid) -> Result<Vec<Session>>;
 
     /// Deletes the session matching `id`, returning whether a session was
     /// actually deleted.
@@ -121,21 +122,23 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>> {
+    async fn list_by_user_account(&self, user_id: Uuid) -> Result<Vec<Session>> {
         let mut conn = self.connection().await?;
         // `id` breaks ties between sessions opened within the same second:
         // ids are UUIDv7, so they sort by creation time too.
         let rows = sqlx::query(
             "SELECT s.id, s.user_id, s.name, s.token, s.created_at FROM sessions s \
              JOIN users u ON u.id = s.user_id \
-             WHERE u.account_id = $1 \
+             WHERE u.account_id = (SELECT account_id FROM users WHERE id = $1) \
              ORDER BY s.created_at, s.id",
         )
-        .bind(account_id)
+        .bind(user_id)
         .fetch_all(&mut *conn)
         .await
         .map_err(|err| {
-            SessionsError::Storage(format!("failed to list sessions of account: {err}"))
+            SessionsError::Storage(format!(
+                "failed to list sessions of user {user_id}'s account: {err}"
+            ))
         })?;
 
         rows.into_iter().map(row_to_session).collect()
@@ -236,26 +239,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_an_accounts_sessions_oldest_first() {
+    async fn lists_a_users_account_sessions_oldest_first() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
+        let teammate_id = Uuid::now_v7();
         let other_user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
         insert_user(&pool, other_user_id).await;
+        // `insert_fixture_user` gives each user an account sharing its id:
+        // the teammate joins `user_id`'s account instead.
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(teammate_id)
+        .bind(format!("user-{teammate_id}"))
+        .bind(vec![1u8, 2, 3])
+        .bind(1_700_000_000_i64)
+        .bind(user_id)
+        .execute(&*pool)
+        .await
+        .unwrap();
         let mut newer = session("newer", user_id);
-        newer.created_at = from_unix_secs(1_700_000_100);
+        newer.created_at = from_unix_secs(1_700_000_200);
+        let mut teammates = session("teammates", teammate_id);
+        teammates.created_at = from_unix_secs(1_700_000_100);
         let older = session("older", user_id);
         storage.insert(&newer).await.unwrap();
+        storage.insert(&teammates).await.unwrap();
         storage.insert(&older).await.unwrap();
         storage
             .insert(&session("someone-elses", other_user_id))
             .await
             .unwrap();
 
-        // `insert_fixture_user` gives each user an account sharing its id.
-        let listed = storage.list_by_account(user_id).await.unwrap();
+        let listed = storage.list_by_user_account(user_id).await.unwrap();
 
-        assert_eq!(listed, vec![older, newer]);
+        assert_eq!(listed, vec![older, teammates, newer]);
     }
 
     #[tokio::test]
