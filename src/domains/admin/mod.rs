@@ -3,7 +3,10 @@ mod models;
 mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
-pub use models::{GetUser, ListUsers, SetAccountPlan, Stats, UserDetails, UserSummary, UsersPage};
+pub use models::{
+    GetUser, ListUsers, RevokeSession, RevokeUserSessions, SetAccountPlan, Stats, UserDetails,
+    UserSummary, UsersPage,
+};
 pub use service::DefaultAdminService;
 
 use async_trait::async_trait;
@@ -60,4 +63,13 @@ pub trait AdminService: Send + Sync {
     /// Moves `input.account_id` to the plan `input.plan_id`. Fails with
     /// [`AdminError::NotFound`] if either doesn't exist.
     async fn set_account_plan(&self, input: SetAccountPlan) -> Result<()>;
+
+    /// Closes `input.session_id`. Fails with [`AdminError::NotFound`] if it
+    /// doesn't exist.
+    async fn revoke_session(&self, input: RevokeSession) -> Result<()>;
+
+    /// Closes every session of `input.user_id`, returning how many were
+    /// closed. Fails with [`AdminError::NotFound`] if the user doesn't
+    /// exist.
+    async fn revoke_user_sessions(&self, input: RevokeUserSessions) -> Result<u64>;
 }

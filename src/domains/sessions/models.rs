@@ -68,6 +68,13 @@ pub struct ListUserSessions {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::SessionsService::revoke_all_for_user`]. Not validated
+/// here, for the same reason as [`ListUserSessions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeUserSessions {
+    pub user_id: Uuid,
+}
+
 /// Builds a [`Session`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]

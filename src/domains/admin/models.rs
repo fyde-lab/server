@@ -46,6 +46,18 @@ pub struct SetAccountPlan {
     pub plan_id: String,
 }
 
+/// Input to [`super::AdminService::revoke_session`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct RevokeSession {
+    pub session_id: Uuid,
+}
+
+/// Input to [`super::AdminService::revoke_user_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct RevokeUserSessions {
+    pub user_id: Uuid,
+}
+
 /// Server-wide counters, returned by [`super::AdminService::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
