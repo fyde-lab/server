@@ -83,6 +83,11 @@ pub struct FinishLogin {
     pub opaque_upload: Vec<u8>,
     #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
     pub device_name: String,
+    /// One of the account's open sessions to close in favor of the new one,
+    /// when it's already at its plan's session limit. Checked against the
+    /// account's sessions by `finish_login` itself, once the caller is
+    /// authenticated.
+    pub replace_session_id: Option<Uuid>,
 }
 
 /// Input to [`super::UsersService::fetch_by_id`]. Not validated: `user_id`
@@ -269,6 +274,29 @@ pub struct NewUser {
 pub struct LoggedInUser {
     pub(super) user: User,
     pub(super) session: Session,
+}
+
+/// The outcome of a login whose credentials checked out.
+// Built once per login and immediately unpacked, so not worth boxing the
+// larger variant over.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginOutcome {
+    /// A new session was opened.
+    LoggedIn(LoggedInUser),
+    /// The account is already at its plan's session limit: no session was
+    /// opened, and none was closed.
+    SessionLimitReached(SessionLimitReached),
+}
+
+/// Why a login didn't open a session: the account already has as many open
+/// sessions as its plan allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLimitReached {
+    pub(super) max_sessions: u32,
+    /// Every session the account has open, oldest first, for the user to
+    /// pick one to replace.
+    pub(super) sessions: Vec<Session>,
 }
 
 /// Builds a [`User`] filled with random-but-plausible data, overridable

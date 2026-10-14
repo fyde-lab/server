@@ -6,10 +6,14 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::Validate;
 
-use crate::domains::accounts::{AccountsError, AccountsService, NewAccount, ReserveSize};
+use crate::domains::accounts::{
+    AccountsError, AccountsService, FetchAccountPlan, NewAccount, ReserveSize,
+};
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
-use crate::domains::sessions::{NewSession, SessionsService};
+use crate::domains::sessions::{
+    ListAccountSessions, NewSession, RevokeSessionById, SessionsService,
+};
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
 use crate::tools::transactor::Transactor;
@@ -17,8 +21,8 @@ use crate::tools::uuid::UuidProvider;
 
 use super::{
     AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    LoggedInUser, NewUser, Result, Role, StartChangePassword, StartLogin, StartRegistration, User,
-    UsersError, UsersService, storage_postgres::UsersStorage,
+    LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, StartChangePassword,
+    StartLogin, StartRegistration, User, UsersError, UsersService, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -241,12 +245,13 @@ impl UsersService for DefaultUsersService {
         Ok((login_id, response))
     }
 
-    async fn finish_login(&self, input: FinishLogin) -> Result<LoggedInUser> {
+    async fn finish_login(&self, input: FinishLogin) -> Result<LoginOutcome> {
         validate(self.errors_service.as_ref(), &input)?;
         let FinishLogin {
             login_id,
             opaque_upload,
             device_name,
+            replace_session_id,
         } = input;
 
         let pending = self
@@ -270,16 +275,73 @@ impl UsersService for DefaultUsersService {
             .await?
             .ok_or(UsersError::InvalidCredentials)?;
 
-        let session = self
-            .sessions
-            .create(NewSession {
-                user_id: user.id(),
-                name: device_name,
+        let account_id = user.account_id();
+
+        // One unit of work, so the session count the limit is checked
+        // against can't change under it (units of work are serialized), and
+        // a replaced session is only closed if the new one is opened.
+        self.transactor
+            .transaction(async {
+                let plan = self
+                    .accounts
+                    .fetch_plan(FetchAccountPlan { account_id })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to fetch the plan of account {account_id}: {err}"
+                        ))
+                    })?;
+
+                let sessions = self
+                    .sessions
+                    .list_for_account(ListAccountSessions { account_id })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to list the sessions of account {account_id}: {err}"
+                        ))
+                    })?;
+
+                // Only ever one of the account's own sessions: checked
+                // against the list rather than trusting the id, so a caller
+                // can't close another account's session.
+                if let Some(session_id) = replace_session_id
+                    && !sessions.iter().any(|session| session.id() == session_id)
+                {
+                    return Err(UsersError::NotFound);
+                }
+
+                let remaining = sessions.len() - usize::from(replace_session_id.is_some());
+                if remaining >= plan.max_sessions() as usize {
+                    return Ok(LoginOutcome::SessionLimitReached(SessionLimitReached {
+                        max_sessions: plan.max_sessions(),
+                        sessions,
+                    }));
+                }
+
+                if let Some(session_id) = replace_session_id {
+                    self.sessions
+                        .revoke_by_id(RevokeSessionById { session_id })
+                        .await
+                        .map_err(|err| {
+                            UsersError::Storage(format!(
+                                "failed to close session {session_id}: {err}"
+                            ))
+                        })?;
+                }
+
+                let session = self
+                    .sessions
+                    .create(NewSession {
+                        user_id: user.id(),
+                        name: device_name,
+                    })
+                    .await
+                    .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
+
+                Ok(LoginOutcome::LoggedIn(LoggedInUser { user, session }))
             })
             .await
-            .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
-
-        Ok(LoggedInUser { user, session })
     }
 
     async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()> {
@@ -361,7 +423,8 @@ mod tests {
     use super::*;
     use crate::domains::accounts::{AccountsError, FakeAccount, MockAccountsService};
     use crate::domains::errors::DefaultErrorsService;
-    use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::plans::FakePlan;
+    use crate::domains::sessions::{FakeSession, MockSessionsService, Session};
     use crate::domains::users::FakeUser;
     use crate::domains::users::storage_postgres::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
@@ -410,6 +473,86 @@ mod tests {
             Arc::new(DefaultErrorsService::new()),
             transactor,
         )
+    }
+
+    /// Sets up `accounts` and `sessions` for a `finish_login` by `user`
+    /// whose account is on a plan allowing `max_sessions`, and already has
+    /// `open` sessions.
+    fn expect_session_limit_check(
+        accounts: &mut MockAccountsService,
+        sessions: &mut MockSessionsService,
+        user: &User,
+        max_sessions: u32,
+        open: Vec<Session>,
+    ) {
+        let plan = FakePlan::new().with_max_sessions(max_sessions).build();
+        accounts
+            .expect_fetch_plan()
+            .with(eq(FetchAccountPlan {
+                account_id: user.account_id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(plan));
+        sessions
+            .expect_list_for_account()
+            .with(eq(ListAccountSessions {
+                account_id: user.account_id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(open));
+    }
+
+    /// Sets up `storage`, `uuid_provider` and `opaque` for a login by `user`
+    /// whose credentials check out.
+    fn expect_successful_login(
+        storage: &mut MockUsersStorage,
+        uuid_provider: &mut MockUuidProvider,
+        opaque: &mut MockOpaqueServer,
+        user: &User,
+    ) {
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_username()
+            .with(eq(user.username().to_string()))
+            .times(2)
+            .returning(move |_| Ok(Some(returned.clone())));
+        opaque
+            .expect_login_start()
+            .times(1)
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        opaque
+            .expect_login_finish()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+    }
+
+    /// Runs a `start_login`/`finish_login` round trip for `user` against
+    /// `service`, from a device named "new device".
+    async fn login(
+        service: &DefaultUsersService,
+        user: &User,
+        replace_session_id: Option<uuid::Uuid>,
+    ) -> Result<LoginOutcome> {
+        let (login_id, _response) = service
+            .start_login(StartLogin {
+                username: user.username().to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap();
+
+        service
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "new device".to_string(),
+                replace_session_id,
+            })
+            .await
     }
 
     #[tokio::test]
@@ -912,7 +1055,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
-        let accounts = MockAccountsService::new();
+        let mut accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -941,6 +1084,7 @@ mod tests {
             .times(1)
             .return_const(uuid::Uuid::now_v7());
 
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 1, Vec::new());
         let created_session = session.clone();
         sessions
             .expect_create()
@@ -972,10 +1116,14 @@ mod tests {
                 login_id,
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: session.name().to_string(),
+                replace_session_id: None,
             })
             .await
             .unwrap();
 
+        let LoginOutcome::LoggedIn(logged_in) = logged_in else {
+            panic!("expected the login to open a session");
+        };
         assert_eq!(logged_in.user, user);
         assert_eq!(logged_in.session, session);
     }
@@ -1004,6 +1152,7 @@ mod tests {
             login_id: "unknown-login-id".to_string(),
             opaque_upload: b"the-upload".to_vec(),
             device_name: "device".to_string(),
+            replace_session_id: None,
         })
         .await
         .unwrap_err();
@@ -1061,6 +1210,7 @@ mod tests {
                 login_id,
                 opaque_upload: b"wrong-upload".to_vec(),
                 device_name: "device".to_string(),
+                replace_session_id: None,
             })
             .await
             .unwrap_err();
@@ -1073,7 +1223,7 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
-        let accounts = MockAccountsService::new();
+        let mut accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
@@ -1101,6 +1251,7 @@ mod tests {
             .expect_generate()
             .times(1)
             .return_const(uuid::Uuid::now_v7());
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 1, Vec::new());
         sessions
             .expect_create()
             .times(1)
@@ -1127,6 +1278,7 @@ mod tests {
                 login_id: login_id.clone(),
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
+                replace_session_id: None,
             })
             .await
             .unwrap();
@@ -1135,11 +1287,219 @@ mod tests {
                 login_id,
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
+                replace_session_id: None,
             })
             .await
             .unwrap_err();
 
         assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn finish_login_opens_no_session_once_the_plans_limit_is_reached() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().build();
+        let open = vec![
+            FakeSession::new().with_user_id(user.id()).build(),
+            FakeSession::new().with_user_id(user.id()).build(),
+        ];
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        // No `expect_create()`/`expect_revoke_by_id()`: the mock panics if
+        // a session is opened or closed.
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 2, open.clone());
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login(&service, &user, None).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            LoginOutcome::SessionLimitReached(SessionLimitReached {
+                max_sessions: 2,
+                sessions: open,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_login_replaces_a_session_at_the_plans_limit() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().build();
+        let replaced = FakeSession::new().with_user_id(user.id()).build();
+        let new_session = FakeSession::new().with_user_id(user.id()).build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(
+            &mut accounts,
+            &mut sessions,
+            &user,
+            1,
+            vec![replaced.clone()],
+        );
+        sessions
+            .expect_revoke_by_id()
+            .with(eq(RevokeSessionById {
+                session_id: replaced.id(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+        let returned = new_session.clone();
+        sessions
+            .expect_create()
+            .with(eq(NewSession {
+                user_id: user.id(),
+                name: "new device".to_string(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login(&service, &user, Some(replaced.id())).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            LoginOutcome::LoggedIn(LoggedInUser {
+                user,
+                session: new_session,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_login_closes_nothing_if_replacing_still_leaves_the_account_at_its_limit() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        // E.g. the account moved to a plan allowing fewer sessions: it's
+        // over its limit by more than one.
+        let user = FakeUser::new().build();
+        let open = vec![
+            FakeSession::new().with_user_id(user.id()).build(),
+            FakeSession::new().with_user_id(user.id()).build(),
+        ];
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        // No `expect_revoke_by_id()`/`expect_create()`: nothing is closed
+        // or opened.
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 1, open.clone());
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login(&service, &user, Some(open[0].id())).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            LoginOutcome::SessionLimitReached(SessionLimitReached {
+                max_sessions: 1,
+                sessions: open,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_login_rejects_replacing_a_session_outside_the_account() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().build();
+        let open = vec![FakeSession::new().with_user_id(user.id()).build()];
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 1, open);
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let err = login(&service, &user, Some(uuid::Uuid::now_v7()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn finish_login_rolls_back_if_the_replacing_session_cant_be_opened() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let user = FakeUser::new().build();
+        let replaced = FakeSession::new().with_user_id(user.id()).build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(
+            &mut accounts,
+            &mut sessions,
+            &user,
+            1,
+            vec![replaced.clone()],
+        );
+        sessions
+            .expect_revoke_by_id()
+            .times(1)
+            .return_once(|_| Ok(()));
+        sessions.expect_create().times(1).return_once(|_| {
+            Err(crate::domains::sessions::SessionsError::Storage(
+                "boom".to_string(),
+            ))
+        });
+
+        let service = service_with_transactor(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        );
+        let err = login(&service, &user, Some(replaced.id()))
+            .await
+            .unwrap_err();
+
+        // The replaced session's deletion is rolled back with it.
+        assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]
@@ -1657,6 +2017,7 @@ mod tests {
             login_id: oversized_login_id,
             opaque_upload: b"the-upload".to_vec(),
             device_name: "device".to_string(),
+            replace_session_id: None,
         })
         .await
         .unwrap_err();
@@ -1685,6 +2046,7 @@ mod tests {
             login_id: "some-login-id".to_string(),
             opaque_upload: b"the-upload".to_vec(),
             device_name: String::new(),
+            replace_session_id: None,
         })
         .await
         .unwrap_err();

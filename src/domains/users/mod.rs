@@ -6,7 +6,8 @@ mod storage_postgres;
 pub use grpc_handler::server;
 pub use models::{
     AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    LoggedInUser, NewUser, Role, StartChangePassword, StartLogin, StartRegistration, User,
+    LoggedInUser, LoginOutcome, NewUser, Role, SessionLimitReached, StartChangePassword,
+    StartLogin, StartRegistration, User,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -121,7 +122,14 @@ pub trait UsersService: Send + Sync {
     /// succeeds or fails. Fails with [`UsersError::InvalidCredentials`] if
     /// `login_id` is unknown/already used, or the credentials don't check
     /// out.
-    async fn finish_login(&self, input: FinishLogin) -> Result<LoggedInUser>;
+    ///
+    /// The account's plan bounds how many sessions it may have open at once
+    /// (`max_sessions`): if opening one more would exceed it, nothing is
+    /// written and [`LoginOutcome::SessionLimitReached`] lists the account's
+    /// open sessions instead. `input.replace_session_id` names one of them to
+    /// close in favor of the new session, atomically; it fails with
+    /// [`UsersError::NotFound`] if it isn't one of the account's sessions.
+    async fn finish_login(&self, input: FinishLogin) -> Result<LoginOutcome>;
 
     /// Atomically adds `input.delta_bytes` to `input.user_id`'s
     /// [`User::total_size`] and to its account's, after checking the

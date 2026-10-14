@@ -16,9 +16,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// Only read by test fixtures (`FakeSession`/`FakeLoggedInUser`) today —
-    /// production code never needs a session's id back.
-    #[cfg(test)]
     pub fn id(&self) -> Uuid {
         self.id
     }
@@ -27,9 +24,6 @@ impl Session {
         self.user_id
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// session's name back.
-    #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -38,9 +32,6 @@ impl Session {
         &self.token
     }
 
-    /// Only read by test fixtures today — production code never needs a
-    /// session's creation time back.
-    #[cfg(test)]
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
@@ -51,6 +42,22 @@ impl Session {
 pub struct NewSession {
     pub user_id: Uuid,
     pub name: String,
+}
+
+/// Input to [`super::SessionsService::list_for_account`]. Not validated:
+/// `account_id` is never client-supplied, only ever read back from an
+/// already-persisted user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAccountSessions {
+    pub account_id: Uuid,
+}
+
+/// Input to [`super::SessionsService::revoke_by_id`]. Not validated here:
+/// callers check `session_id` belongs to the right account first (see
+/// `users::finish_login`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeSessionById {
+    pub session_id: Uuid,
 }
 
 /// Builds a [`Session`] filled with random-but-plausible data, overridable

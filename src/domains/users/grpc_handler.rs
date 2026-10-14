@@ -4,11 +4,12 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    FinishChangePassword, FinishLogin, LoggedInUser, NewUser, Role, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersError, UsersService,
+    FinishChangePassword, FinishLogin, LoggedInUser, LoginOutcome, NewUser, Role,
+    SessionLimitReached, StartChangePassword, StartLogin, StartRegistration, User, UsersError,
+    UsersService,
 };
 use crate::domains::errors::ErrorsService;
-use crate::domains::sessions::{SessionsError, SessionsService};
+use crate::domains::sessions::{Session, SessionsError, SessionsService};
 use crate::tools::auth;
 
 pub mod proto {
@@ -17,9 +18,11 @@ pub mod proto {
 
 use proto::{
     FinishChangePasswordRequest, FinishChangePasswordResponse, FinishLoginRequest,
-    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse, LogoutRequest,
-    LogoutResponse, Role as ProtoRole, StartChangePasswordRequest, StartChangePasswordResponse,
-    StartLoginRequest, StartLoginResponse, StartRegistrationRequest, StartRegistrationResponse,
+    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse, LoginSucceeded,
+    LogoutRequest, LogoutResponse, Role as ProtoRole, SessionInfo,
+    SessionLimitReached as ProtoSessionLimitReached, StartChangePasswordRequest,
+    StartChangePasswordResponse, StartLoginRequest, StartLoginResponse, StartRegistrationRequest,
+    StartRegistrationResponse, finish_login_response,
     users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
 
@@ -28,6 +31,20 @@ impl From<Role> for ProtoRole {
         match role {
             Role::Admin => ProtoRole::Admin,
             Role::User => ProtoRole::User,
+        }
+    }
+}
+
+impl From<Session> for SessionInfo {
+    fn from(session: Session) -> Self {
+        SessionInfo {
+            id: session.id().to_string(),
+            device_name: session.name().to_string(),
+            created_at: session
+                .created_at()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
         }
     }
 }
@@ -174,12 +191,22 @@ impl UsersServiceTrait for UsersGrpcService {
     /// `request.login_id` and opens a new session linked to the
     /// authenticated user, named from `request.device_name`, failing with
     /// `UNAUTHENTICATED` if the credentials are invalid or `login_id` is
-    /// unknown.
+    /// unknown. Answers with `session_limit_reached` instead if the account
+    /// is already at its plan's session limit, and fails with `NOT_FOUND` if
+    /// `request.replace_session_id` isn't one of the account's sessions.
     async fn finish_login(
         &self,
         request: Request<FinishLoginRequest>,
     ) -> Result<Response<FinishLoginResponse>, Status> {
         let request = request.into_inner();
+
+        let replace_session_id = if request.replace_session_id.is_empty() {
+            None
+        } else {
+            Some(Uuid::parse_str(&request.replace_session_id).map_err(|err| {
+                Status::invalid_argument(format!("invalid replace_session_id: {err}"))
+            })?)
+        };
 
         match self
             .service
@@ -187,13 +214,29 @@ impl UsersServiceTrait for UsersGrpcService {
                 login_id: request.login_id,
                 opaque_upload: request.opaque_upload,
                 device_name: request.device_name,
+                replace_session_id,
             })
             .await
         {
-            Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishLoginResponse {
-                session_token: session.token().to_string(),
-                encrypted_master_key: user.encrypted_master_key().to_vec(),
-                role: ProtoRole::from(user.role()) as i32,
+            Ok(LoginOutcome::LoggedIn(LoggedInUser { session, user })) => {
+                Ok(Response::new(FinishLoginResponse {
+                    result: Some(finish_login_response::Result::Succeeded(LoginSucceeded {
+                        session_token: session.token().to_string(),
+                        encrypted_master_key: user.encrypted_master_key().to_vec(),
+                        role: ProtoRole::from(user.role()) as i32,
+                    })),
+                }))
+            }
+            Ok(LoginOutcome::SessionLimitReached(SessionLimitReached {
+                max_sessions,
+                sessions,
+            })) => Ok(Response::new(FinishLoginResponse {
+                result: Some(finish_login_response::Result::SessionLimitReached(
+                    ProtoSessionLimitReached {
+                        max_sessions,
+                        sessions: sessions.into_iter().map(Into::into).collect(),
+                    },
+                )),
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
@@ -427,18 +470,23 @@ mod tests {
     }
 
     /// Drives a full client-side OPAQUE login against `grpc`, returning the
-    /// resulting `FinishLoginResponse`. Panics (via `unwrap`) if the server
-    /// rejects the finalization; use [`try_opaque_login`] to assert on
-    /// failure instead.
+    /// session it opened. Panics if the server rejects the finalization or
+    /// opens no session; use [`try_opaque_login`] to assert on those
+    /// instead.
     async fn opaque_login(
         grpc: &UsersGrpcService,
         username: &str,
         password: &str,
         device_name: &str,
-    ) -> FinishLoginResponse {
-        try_opaque_login(grpc, username, password, device_name)
+    ) -> LoginSucceeded {
+        match try_opaque_login(grpc, username, password, device_name)
             .await
             .unwrap()
+            .result
+        {
+            Some(finish_login_response::Result::Succeeded(succeeded)) => succeeded,
+            other => panic!("expected the login to open a session, got {other:?}"),
+        }
     }
 
     async fn try_opaque_login(
@@ -446,6 +494,18 @@ mod tests {
         username: &str,
         password: &str,
         device_name: &str,
+    ) -> Result<FinishLoginResponse, Status> {
+        try_opaque_login_replacing(grpc, username, password, device_name, "").await
+    }
+
+    /// Like [`try_opaque_login`], asking the server to close the session
+    /// `replace_session_id` in favor of the new one.
+    async fn try_opaque_login_replacing(
+        grpc: &UsersGrpcService,
+        username: &str,
+        password: &str,
+        device_name: &str,
+        replace_session_id: &str,
     ) -> Result<FinishLoginResponse, Status> {
         let mut rng = OsRng;
         let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
@@ -475,9 +535,18 @@ mod tests {
             login_id: start_response.login_id,
             opaque_upload: finish.message.serialize().to_vec(),
             device_name: device_name.to_string(),
+            replace_session_id: replace_session_id.to_string(),
         }))
         .await
         .map(Response::into_inner)
+    }
+
+    /// Unwraps a `FinishLoginResponse` expected to report the session limit.
+    fn session_limit_reached(response: FinishLoginResponse) -> ProtoSessionLimitReached {
+        match response.result {
+            Some(finish_login_response::Result::SessionLimitReached(reached)) => reached,
+            other => panic!("expected the session limit to be reached, got {other:?}"),
+        }
     }
 
     async fn create_user(
@@ -608,6 +677,128 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    // The first user ever registered is the admin, on the admin plan (3
+    // sessions); every later one is on the free plan (1 session), which the
+    // session opened at registration already fills.
+
+    #[tokio::test]
+    async fn login_reports_the_session_limit_once_reached() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "admin", "admin password", "device").await;
+        let registration = create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+
+        let response = try_opaque_login(&grpc, "bob", "bob password", "Bob's phone")
+            .await
+            .unwrap();
+
+        let reached = session_limit_reached(response);
+        assert_eq!(reached.max_sessions, 1);
+        assert_eq!(reached.sessions.len(), 1);
+        assert_eq!(reached.sessions[0].device_name, "Bob's laptop");
+        // No session was opened: only the registration's is left.
+        let session = grpc
+            .sessions
+            .fetch_by_token(&registration.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached.sessions[0].id, session.id().to_string());
+    }
+
+    #[tokio::test]
+    async fn login_replacing_a_session_closes_it_and_opens_a_new_one() {
+        let (grpc, pool) = grpc_service().await;
+        create_user(&grpc, "admin", "admin password", "device").await;
+        let registration = create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+        let reached = session_limit_reached(
+            try_opaque_login(&grpc, "bob", "bob password", "Bob's phone")
+                .await
+                .unwrap(),
+        );
+
+        let response = try_opaque_login_replacing(
+            &grpc,
+            "bob",
+            "bob password",
+            "Bob's phone",
+            &reached.sessions[0].id,
+        )
+        .await
+        .unwrap();
+
+        let Some(finish_login_response::Result::Succeeded(succeeded)) = response.result else {
+            panic!("expected the login to open a session");
+        };
+        let replaced = grpc
+            .sessions
+            .fetch_by_token(&registration.session_token)
+            .await
+            .unwrap();
+        assert_eq!(replaced, None);
+        let session = grpc
+            .sessions
+            .fetch_by_token(&succeeded.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.name(), "Bob's phone");
+        // Admin's session plus bob's new one.
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(sessions, 2);
+    }
+
+    #[tokio::test]
+    async fn login_cannot_replace_another_accounts_session() {
+        let (grpc, _pool) = grpc_service().await;
+        let admin = create_user(&grpc, "admin", "admin password", "device").await;
+        create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+        let admin_session = grpc
+            .sessions
+            .fetch_by_token(&admin.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = try_opaque_login_replacing(
+            &grpc,
+            "bob",
+            "bob password",
+            "Bob's phone",
+            &admin_session.id().to_string(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let still_open = grpc
+            .sessions
+            .fetch_by_token(&admin.session_token)
+            .await
+            .unwrap();
+        assert_eq!(still_open, Some(admin_session));
+    }
+
+    #[tokio::test]
+    async fn login_rejects_a_malformed_replace_session_id() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
+
+        let err = try_opaque_login_replacing(
+            &grpc,
+            "alice",
+            "correct horse battery staple",
+            "device",
+            "not-a-uuid",
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

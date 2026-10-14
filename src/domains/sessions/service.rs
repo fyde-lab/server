@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    NewSession, Result, Session, SessionsError, SessionsService, storage_postgres::SessionsStorage,
+    ListAccountSessions, NewSession, Result, RevokeSessionById, Session, SessionsError,
+    SessionsService, storage_postgres::SessionsStorage,
 };
 
 /// The default [`SessionsService`] implementation: generates session ids and
@@ -63,6 +64,18 @@ impl SessionsService for DefaultSessionsService {
             Err(SessionsError::NotFound)
         }
     }
+
+    async fn list_for_account(&self, input: ListAccountSessions) -> Result<Vec<Session>> {
+        self.storage.list_by_account(input.account_id).await
+    }
+
+    async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()> {
+        if self.storage.delete_by_id(input.session_id).await? {
+            Ok(())
+        } else {
+            Err(SessionsError::NotFound)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +87,7 @@ mod tests {
     use crate::tools::token::MockTokenProvider;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn creates_a_session_successfully() {
@@ -240,6 +254,104 @@ mod tests {
             Arc::new(clock_provider),
         )
         .revoke("nope")
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, SessionsError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn lists_an_accounts_sessions() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let account_id = Uuid::now_v7();
+        let sessions = vec![FakeSession::new().build(), FakeSession::new().build()];
+
+        // Mocks
+        let returned = sessions.clone();
+        storage
+            .expect_list_by_account()
+            .with(eq(account_id))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .list_for_account(ListAccountSessions { account_id })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(listed, sessions);
+    }
+
+    #[tokio::test]
+    async fn revokes_a_session_by_id() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Variables
+        let session = FakeSession::new().build();
+
+        // Mocks
+        storage
+            .expect_delete_by_id()
+            .with(eq(session.id()))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .revoke_by_id(RevokeSessionById {
+            session_id: session.id(),
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoking_an_unknown_id_fails_with_not_found() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let uuid_provider = MockUuidProvider::new();
+        let token_provider = MockTokenProvider::new();
+        let clock_provider = MockClockProvider::new();
+
+        // Mocks
+        storage
+            .expect_delete_by_id()
+            .times(1)
+            .return_once(|_| Ok(false));
+
+        // Run
+        let err = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(token_provider),
+            Arc::new(clock_provider),
+        )
+        .revoke_by_id(RevokeSessionById {
+            session_id: Uuid::now_v7(),
+        })
         .await
         .unwrap_err();
 

@@ -7,6 +7,8 @@ use sqlx::{PgPool, Row};
 
 use crate::tools::transactor::{self, Connection};
 
+use uuid::Uuid;
+
 use super::{Result, Session, SessionsError};
 
 fn storage_err(err: impl std::fmt::Display) -> SessionsError {
@@ -41,6 +43,13 @@ pub trait SessionsStorage: Send + Sync {
     /// Deletes the session matching `token`, returning whether a session was
     /// actually deleted.
     async fn delete_by_token(&self, token: &str) -> Result<bool>;
+
+    /// Lists every session of every user of `account_id`, oldest first.
+    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>>;
+
+    /// Deletes the session matching `id`, returning whether a session was
+    /// actually deleted.
+    async fn delete_by_id(&self, id: Uuid) -> Result<bool>;
 }
 
 /// A [`SessionsStorage`] backed by a Postgres database.
@@ -111,6 +120,37 @@ impl SessionsStorage for PostgresSessionsStorage {
 
         Ok(result.rows_affected() > 0)
     }
+
+    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>> {
+        let mut conn = self.connection().await?;
+        // `id` breaks ties between sessions opened within the same second:
+        // ids are UUIDv7, so they sort by creation time too.
+        let rows = sqlx::query(
+            "SELECT s.id, s.user_id, s.name, s.token, s.created_at FROM sessions s \
+             JOIN users u ON u.id = s.user_id \
+             WHERE u.account_id = $1 \
+             ORDER BY s.created_at, s.id",
+        )
+        .bind(account_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!("failed to list sessions of account: {err}"))
+        })?;
+
+        rows.into_iter().map(row_to_session).collect()
+    }
+
+    async fn delete_by_id(&self, id: Uuid) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("DELETE FROM sessions WHERE id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| SessionsError::Storage(format!("failed to delete session: {err}")))?;
+
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 fn row_to_session(row: sqlx::postgres::PgRow) -> Result<Session> {
@@ -127,7 +167,6 @@ fn row_to_session(row: sqlx::postgres::PgRow) -> Result<Session> {
 mod tests {
     use super::*;
     use crate::tools::postgres::TestDatabase;
-    use uuid::Uuid;
 
     async fn storage() -> (PostgresSessionsStorage, TestDatabase) {
         let pool = TestDatabase::create().await.unwrap();
@@ -192,6 +231,52 @@ mod tests {
         let (storage, _pool) = storage().await;
 
         let deleted = storage.delete_by_token("nope").await.unwrap();
+
+        assert!(!deleted);
+    }
+
+    #[tokio::test]
+    async fn lists_an_accounts_sessions_oldest_first() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let mut newer = session("newer", user_id);
+        newer.created_at = from_unix_secs(1_700_000_100);
+        let older = session("older", user_id);
+        storage.insert(&newer).await.unwrap();
+        storage.insert(&older).await.unwrap();
+        storage
+            .insert(&session("someone-elses", other_user_id))
+            .await
+            .unwrap();
+
+        // `insert_fixture_user` gives each user an account sharing its id.
+        let listed = storage.list_by_account(user_id).await.unwrap();
+
+        assert_eq!(listed, vec![older, newer]);
+    }
+
+    #[tokio::test]
+    async fn deletes_a_session_by_id() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let session = session("a-token", user_id);
+        storage.insert(&session).await.unwrap();
+
+        let deleted = storage.delete_by_id(session.id).await.unwrap();
+
+        assert!(deleted);
+        assert_eq!(storage.fetch_by_token("a-token").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_id_returns_false() {
+        let (storage, _pool) = storage().await;
+
+        let deleted = storage.delete_by_id(Uuid::now_v7()).await.unwrap();
 
         assert!(!deleted);
     }

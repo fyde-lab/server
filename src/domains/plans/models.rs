@@ -40,10 +40,6 @@ impl Plan {
         self.max_scripts
     }
 
-    /// Not enforced yet: there's no flow for a user to list or revoke
-    /// their other sessions, so refusing a login over quota would lock them
-    /// out of their account.
-    #[allow(dead_code)]
     pub fn max_sessions(&self) -> u32 {
         self.max_sessions
     }

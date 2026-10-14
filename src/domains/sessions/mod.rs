@@ -4,7 +4,7 @@ mod storage_postgres;
 
 #[cfg(test)]
 pub(crate) use models::FakeSession;
-pub use models::{NewSession, Session};
+pub use models::{ListAccountSessions, NewSession, RevokeSessionById, Session};
 pub use service::DefaultSessionsService;
 pub use storage_postgres::PostgresSessionsStorage;
 
@@ -44,4 +44,12 @@ pub trait SessionsService: Send + Sync {
     /// Revokes (logs out) the session matching `token`. Fails with
     /// [`SessionsError::NotFound`] if it doesn't exist.
     async fn revoke(&self, token: &str) -> Result<()>;
+
+    /// Lists every open session of every user of `input.account_id`, oldest
+    /// first.
+    async fn list_for_account(&self, input: ListAccountSessions) -> Result<Vec<Session>>;
+
+    /// Revokes the session identified by `input.session_id`. Fails with
+    /// [`SessionsError::NotFound`] if it doesn't exist.
+    async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()>;
 }
