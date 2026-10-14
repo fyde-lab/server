@@ -55,13 +55,14 @@ When a `service.rs` method issues more than one storage call that must succeed o
 
 ### Plans and account quotas (`src/domains/plans/`)
 
-Every account is on a plan (`accounts.plan_id`, a NOT NULL foreign key to `plans`), chosen at registration by `users::finish_registration` from the principal user's role: `plans::ADMIN_PLAN_ID` for the admin, `plans::FREE_PLAN_ID` otherwise. Plans are reference data seeded in `migrations/0001_create_users.sql` (`free`, `basic`, `admin`), not created at runtime. Each bounds `max_users`, `max_scripts` (enabled at once, across the account's users) and `max_size` (bytes, against `accounts.total_size`). `plans` has no `grpc_handler.rs`; it's only read in-process by `accounts`.
+Every account is on a plan (`accounts.plan_id`, a NOT NULL foreign key to `plans`), chosen at registration by `users::finish_registration` from the principal user's role: `plans::ADMIN_PLAN_ID` for the admin, `plans::FREE_PLAN_ID` otherwise. Plans are reference data seeded in `migrations/0001_create_users.sql` (`free`, `basic`, `admin`), not created at runtime. Each bounds `max_users`, `max_scripts` (enabled at once, across the account's users), `max_sessions` (open at once, across the account's users; `free` 1, `basic`/`admin` 3) and `max_size` (bytes, against `accounts.total_size`). `plans` has no `grpc_handler.rs`; it's only read in-process by `accounts`.
 
 Quotas are enforced in `service.rs`, before anything is written, inside the caller's unit of work:
 
 - **Size** — `changelog::record` calls `users::add_to_total_size` first, which calls `accounts::reserve_size`; that fails with `AccountsError::SizeQuotaExceeded` (surfaced as `UsersError::QuotaExceeded` → `ChangelogError::QuotaExceeded` → gRPC `RESOURCE_EXHAUSTED`) if the account would go over its plan's `max_size`.
 - **Scripts** — `scripts::enable` counts the account's enabled scripts (`ScriptsStorage::count_enabled_for_account`) against `AccountsService::fetch_plan`'s `max_scripts`, failing with `ScriptsError::QuotaExceeded` (`RESOURCE_EXHAUSTED`). Re-enabling an already-enabled script short-circuits as a no-op before the check.
 - **Users** — `max_users` isn't enforced yet: registration always creates a fresh single-user account, so there's no flow adding a user to an existing one.
+- **Sessions** — `max_sessions` isn't enforced yet: there's no RPC for a user to list or revoke their other sessions, so refusing a login over quota would lock them out.
 
 ### Users service and OPAQUE authentication (`src/domains/users/`, `src/tools/opaque/`)
 

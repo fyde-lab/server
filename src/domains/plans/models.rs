@@ -17,6 +17,9 @@ pub struct Plan {
     /// Upper bound on the number of scripts an account on this plan may
     /// have enabled at once, across all of its users.
     pub(super) max_scripts: u32,
+    /// Upper bound on the number of sessions (logged-in devices) an account
+    /// on this plan may have open at once, across all of its users.
+    pub(super) max_sessions: u32,
     /// Upper bound, in bytes, on an account's total stored size.
     pub(super) max_size: u64,
 }
@@ -35,6 +38,14 @@ impl Plan {
 
     pub fn max_scripts(&self) -> u32 {
         self.max_scripts
+    }
+
+    /// Not enforced yet: there's no flow for a user to list or revoke
+    /// their other sessions, so refusing a login over quota would lock them
+    /// out of their account.
+    #[allow(dead_code)]
+    pub fn max_sessions(&self) -> u32 {
+        self.max_sessions
     }
 
     pub fn max_size(&self) -> u64 {
@@ -65,6 +76,7 @@ impl FakePlan {
                 id: crate::testing::random_hex(8),
                 max_users: crate::testing::random_u64(10) as u32 + 1,
                 max_scripts: crate::testing::random_u64(50) as u32 + 1,
+                max_sessions: crate::testing::random_u64(10) as u32 + 1,
                 max_size: crate::testing::random_u64(1 << 30) + 1,
             },
         }
@@ -82,6 +94,11 @@ impl FakePlan {
 
     pub(crate) fn with_max_scripts(mut self, max_scripts: u32) -> Self {
         self.plan.max_scripts = max_scripts;
+        self
+    }
+
+    pub(crate) fn with_max_sessions(mut self, max_sessions: u32) -> Self {
+        self.plan.max_sessions = max_sessions;
         self
     }
 
@@ -105,6 +122,7 @@ mod tests {
             .with_id("basic")
             .with_max_users(1)
             .with_max_scripts(20)
+            .with_max_sessions(3)
             .with_max_size(100)
             .build();
 
@@ -114,6 +132,7 @@ mod tests {
                 id: "basic".to_string(),
                 max_users: 1,
                 max_scripts: 20,
+                max_sessions: 3,
                 max_size: 100,
             }
         );

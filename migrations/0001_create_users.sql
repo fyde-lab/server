@@ -6,16 +6,19 @@ CREATE TABLE IF NOT EXISTS plans (
     -- Upper bound on the number of scripts an account on this plan may have
     -- enabled at once, across all of its users.
     max_scripts BIGINT NOT NULL,
+    -- Upper bound on the number of sessions (logged-in devices) an account
+    -- on this plan may have open at once, across all of its users.
+    max_sessions BIGINT NOT NULL,
     -- Upper bound, in bytes, on an account's `total_size`.
     max_size BIGINT NOT NULL
 );
 
 -- `BIGINT` literals, since plain integer arithmetic is 32-bit and the admin
 -- plan's 10 GiB would overflow it.
-INSERT INTO plans (id, max_users, max_scripts, max_size) VALUES
-    ('free', 1, 5, 5::BIGINT * 1024 * 1024),
-    ('basic', 1, 20, 100::BIGINT * 1024 * 1024),
-    ('admin', 1, 200, 10::BIGINT * 1024 * 1024 * 1024);
+INSERT INTO plans (id, max_users, max_scripts, max_sessions, max_size) VALUES
+    ('free', 1, 5, 1, 5::BIGINT * 1024 * 1024),
+    ('basic', 1, 20, 3, 100::BIGINT * 1024 * 1024),
+    ('admin', 1, 200, 3, 10::BIGINT * 1024 * 1024 * 1024);
 
 CREATE TABLE IF NOT EXISTS accounts (
     id UUID PRIMARY KEY,

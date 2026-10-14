@@ -47,12 +47,13 @@ impl PostgresPlansStorage {
 impl PlansStorage for PostgresPlansStorage {
     async fn fetch_by_id(&self, plan_id: &str) -> Result<Option<Plan>> {
         let mut conn = self.connection().await?;
-        let row =
-            sqlx::query("SELECT id, max_users, max_scripts, max_size FROM plans WHERE id = $1")
-                .bind(plan_id)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|err| storage_err("failed to fetch plan", err))?;
+        let row = sqlx::query(
+            "SELECT id, max_users, max_scripts, max_sessions, max_size FROM plans WHERE id = $1",
+        )
+        .bind(plan_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to fetch plan", err))?;
 
         let Some(row) = row else {
             return Ok(None);
@@ -61,11 +62,13 @@ impl PlansStorage for PostgresPlansStorage {
         let decode_err = |err| storage_err("failed to decode plan row", err);
         let max_users: i64 = row.try_get("max_users").map_err(decode_err)?;
         let max_scripts: i64 = row.try_get("max_scripts").map_err(decode_err)?;
+        let max_sessions: i64 = row.try_get("max_sessions").map_err(decode_err)?;
         let max_size: i64 = row.try_get("max_size").map_err(decode_err)?;
         Ok(Some(Plan {
             id: row.try_get("id").map_err(decode_err)?,
             max_users: max_users as u32,
             max_scripts: max_scripts as u32,
+            max_sessions: max_sessions as u32,
             max_size: max_size as u64,
         }))
     }
@@ -95,6 +98,7 @@ mod tests {
                     .with_id("free")
                     .with_max_users(1)
                     .with_max_scripts(5)
+                    .with_max_sessions(1)
                     .with_max_size(5 * 1024 * 1024)
                     .build()
             )
@@ -114,6 +118,7 @@ mod tests {
                     .with_id("basic")
                     .with_max_users(1)
                     .with_max_scripts(20)
+                    .with_max_sessions(3)
                     .with_max_size(100 * 1024 * 1024)
                     .build()
             )
@@ -133,6 +138,7 @@ mod tests {
                     .with_id("admin")
                     .with_max_users(1)
                     .with_max_scripts(200)
+                    .with_max_sessions(3)
                     .with_max_size(10 * 1024 * 1024 * 1024)
                     .build()
             )
