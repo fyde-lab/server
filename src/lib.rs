@@ -114,7 +114,10 @@ async fn serve(
                 .on_eos(logging::on_eos)
                 .on_failure(logging::on_failure),
         )
-        .layer(AuthLayer::new(sessions_service.clone()))
+        .layer(AuthLayer::new(
+            sessions_service.clone(),
+            users_service.clone(),
+        ))
         .add_service(users::server(
             users_service,
             sessions_service,
