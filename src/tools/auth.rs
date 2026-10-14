@@ -9,6 +9,7 @@ use tonic::body::Body;
 use tower::{Layer, Service};
 
 use crate::domains::sessions::{Session, SessionsService};
+use crate::domains::users::{FetchUserById, Role, UsersService};
 use crate::tools::logging;
 
 /// gRPC method paths exempt from authentication: the four OPAQUE
@@ -27,18 +28,27 @@ const UNAUTHENTICATED_PATHS: [&str; 6] = [
     "/grpc.health.v1.Health/Watch",
 ];
 
+/// gRPC method path prefixes reserved for admins: on top of an active
+/// session, every RPC under one requires the session's user to be a
+/// [`Role::Admin`]. The admin API lives in its own service, apart from the
+/// public ones, precisely so this can be a single prefix check that also
+/// covers any RPC added to it later.
+const ADMIN_PATH_PREFIXES: [&str; 1] = ["/admin.v1.AdminService/"];
+
 /// Authenticates every gRPC call against an active session before it
-/// reaches its handler. Wired into the server once, in `lib.rs`'s `serve`, via
+/// reaches its handler, and checks calls to the admin API come from an
+/// admin. Wired into the server once, in `lib.rs`'s `serve`, via
 /// [`tonic::transport::Server::layer`] — individual `grpc_handler.rs` files
-/// never authenticate a call themselves.
+/// never authenticate or authorize a call themselves.
 #[derive(Clone)]
 pub struct AuthLayer {
     sessions: Arc<dyn SessionsService>,
+    users: Arc<dyn UsersService>,
 }
 
 impl AuthLayer {
-    pub fn new(sessions: Arc<dyn SessionsService>) -> Self {
-        Self { sessions }
+    pub fn new(sessions: Arc<dyn SessionsService>, users: Arc<dyn UsersService>) -> Self {
+        Self { sessions, users }
     }
 }
 
@@ -49,6 +59,7 @@ impl<S> Layer<S> for AuthLayer {
         AuthMiddleware {
             inner,
             sessions: self.sessions.clone(),
+            users: self.users.clone(),
         }
     }
 }
@@ -57,6 +68,7 @@ impl<S> Layer<S> for AuthLayer {
 pub struct AuthMiddleware<S> {
     inner: S,
     sessions: Arc<dyn SessionsService>,
+    users: Arc<dyn UsersService>,
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -77,12 +89,17 @@ where
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
         let sessions = self.sessions.clone();
+        let users = self.users.clone();
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
-            match authenticate(&sessions, request.uri().path(), request.headers()).await {
+            let path = request.uri().path();
+            match authenticate(&sessions, path, request.headers()).await {
                 Ok(Some(session)) => {
                     logging::record_user_id(session.user_id());
+                    if let Err(status) = authorize(&users, path, &session).await {
+                        return Ok(status.into_http());
+                    }
                     request.extensions_mut().insert(session);
                     inner.call(request).await
                 }
@@ -124,6 +141,35 @@ async fn authenticate(
     }
 }
 
+/// Checks the user behind `session` may call `path`: anyone with a session
+/// may call any RPC, except those under one of [`ADMIN_PATH_PREFIXES`],
+/// which fail with `PERMISSION_DENIED` unless the user is a
+/// [`Role::Admin`]. The role is read afresh on every call, never cached on
+/// the session, so demoting an admin takes effect on its very next call.
+async fn authorize(
+    users: &Arc<dyn UsersService>,
+    path: &str,
+    session: &Session,
+) -> Result<(), Status> {
+    if !ADMIN_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        return Ok(());
+    }
+
+    let user_id = session.user_id();
+    match users.fetch_by_id(FetchUserById { user_id }).await {
+        Ok(Some(user)) if user.role() == Role::Admin => Ok(()),
+        // A session whose user is gone can't be an admin's either.
+        Ok(_) => Err(Status::permission_denied("admin role required")),
+        Err(err) => {
+            tracing::error!(error = %err, %user_id, "failed to authorize request");
+            Err(Status::internal("failed to authorize request"))
+        }
+    }
+}
+
 fn header_bearer_token(headers: &HeaderMap) -> Result<&str, Status> {
     headers
         .get("authorization")
@@ -149,6 +195,7 @@ pub fn session<T>(request: &tonic::Request<T>) -> Result<&Session, Status> {
 mod tests {
     use super::*;
     use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::users::{FakeUser, MockUsersService, UsersError};
 
     fn headers_with_token(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -265,5 +312,91 @@ mod tests {
         .await;
 
         assert_eq!(result.unwrap(), None);
+    }
+
+    const ADMIN_PATH: &str = "/admin.v1.AdminService/ListUsers";
+
+    /// A users mock resolving `session`'s user to one with `role`.
+    fn user_with_role(session: &Session, role: Role) -> Arc<dyn UsersService> {
+        let user = FakeUser::new()
+            .with_id(session.user_id())
+            .with_role(role)
+            .build();
+        let mut users = MockUsersService::new();
+        users
+            .expect_fetch_by_id()
+            .withf({
+                let user_id = session.user_id();
+                move |input| input.user_id == user_id
+            })
+            .times(1)
+            .return_once(move |_| Ok(Some(user)));
+        Arc::new(users)
+    }
+
+    #[tokio::test]
+    async fn authorize_lets_an_admin_call_the_admin_api() {
+        let session = FakeSession::new().build();
+        let users = user_with_role(&session, Role::Admin);
+
+        let result = authorize(&users, ADMIN_PATH, &session).await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn authorize_denies_a_non_admin_the_admin_api() {
+        let session = FakeSession::new().build();
+        let users = user_with_role(&session, Role::User);
+
+        let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn authorize_denies_the_admin_api_to_a_session_whose_user_is_gone() {
+        let session = FakeSession::new().build();
+        let mut users = MockUsersService::new();
+        users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+        let users: Arc<dyn UsersService> = Arc::new(users);
+
+        let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn authorize_fails_closed_when_the_role_cant_be_read() {
+        let session = FakeSession::new().build();
+        let mut users = MockUsersService::new();
+        users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Err(UsersError::Storage("boom".to_string())));
+        let users: Arc<dyn UsersService> = Arc::new(users);
+
+        let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn authorize_lets_any_session_call_the_public_api_without_reading_its_role() {
+        let session = FakeSession::new().build();
+        // No `expect_fetch_by_id()`: the role must not even be read.
+        let users: Arc<dyn UsersService> = Arc::new(MockUsersService::new());
+
+        let result = authorize(
+            &users,
+            "/scripts.v1.ScriptsService/ListPublicScripts",
+            &session,
+        )
+        .await;
+
+        assert!(result.is_ok());
     }
 }
