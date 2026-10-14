@@ -30,8 +30,8 @@ impl Plan {
     }
 
     /// Not enforced yet: every registration creates a fresh, single-user
-    /// account, so there's no flow adding a user to an existing one.
-    #[allow(dead_code)]
+    /// account, so there's no flow adding a user to an existing one. Only
+    /// read by `admin` to display it.
     pub fn max_users(&self) -> u32 {
         self.max_users
     }

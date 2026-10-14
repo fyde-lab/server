@@ -25,10 +25,13 @@ pub type Result<T> = std::result::Result<T, PlansError>;
 /// size.
 ///
 /// Not exposed as its own gRPC service: plans are only read in-process, by
-/// `accounts` resolving an account's quotas.
+/// `accounts` resolving an account's quotas and by `admin` listing them.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait PlansService: Send + Sync {
     /// Fetches a plan by id, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, input: FetchPlanById) -> Result<Option<Plan>>;
+
+    /// Lists every plan, smallest `max_size` first.
+    async fn list(&self) -> Result<Vec<Plan>>;
 }

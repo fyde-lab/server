@@ -22,7 +22,8 @@ use crate::tools::uuid::UuidProvider;
 use super::{
     AddToTotalSize, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
     LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, StartChangePassword,
-    StartLogin, StartRegistration, User, UsersError, UsersService, storage_postgres::UsersStorage,
+    StartLogin, StartRegistration, User, UsersError, UsersService, UsersStats,
+    storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -415,6 +416,13 @@ impl UsersService for DefaultUsersService {
         self.storage
             .update_password(user_id, opaque_record, encrypted_master_key)
             .await
+    }
+
+    async fn stats(&self) -> Result<UsersStats> {
+        Ok(UsersStats {
+            user_count: self.storage.count().await?,
+            admin_count: self.storage.count_by_role(Role::Admin).await?,
+        })
     }
 }
 
@@ -2110,5 +2118,41 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, UsersError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn stats_count_every_user_and_the_admins() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+
+        // Mocks
+        storage.expect_count().times(1).return_once(|| Ok(7));
+        storage
+            .expect_count_by_role()
+            .with(eq(Role::Admin))
+            .times(1)
+            .return_once(|_| Ok(2));
+
+        // Run
+        let stats = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .stats()
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(
+            stats,
+            UsersStats {
+                user_count: 7,
+                admin_count: 2
+            }
+        );
     }
 }

@@ -13,6 +13,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tower_http::trace::TraceLayer;
 
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
+use domains::admin::{self, DefaultAdminService};
 use domains::changelog::{
     self, DefaultService as DefaultChangelogService, PostgresChangelogStorage,
 };
@@ -67,7 +68,7 @@ async fn serve(
     let accounts_service: Arc<dyn accounts::AccountsService> =
         Arc::new(DefaultAccountsService::new(
             Arc::new(accounts_storage),
-            plans_service,
+            plans_service.clone(),
             uuid_provider.clone(),
             clock_provider.clone(),
             transactor.clone(),
@@ -99,10 +100,19 @@ async fn serve(
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
         users_service.clone(),
-        accounts_service,
+        accounts_service.clone(),
         uuid_provider,
         clock_provider,
         transactor,
+    ));
+
+    let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
+        users_service.clone(),
+        accounts_service,
+        plans_service,
+        sessions_service.clone(),
+        scripts_service.clone(),
+        changelog_service.clone(),
     ));
 
     tonic::transport::Server::builder()
@@ -126,6 +136,8 @@ async fn serve(
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
         .add_service(status::server())
+        // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
+        .add_service(admin::server(admin_service))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await?;
 

@@ -18,6 +18,9 @@ fn storage_err(context: &str, err: impl std::fmt::Display) -> PlansError {
 pub trait PlansStorage: Send + Sync {
     /// Fetches a plan by id, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, plan_id: &str) -> Result<Option<Plan>>;
+
+    /// Lists every plan, smallest `max_size` first.
+    async fn list(&self) -> Result<Vec<Plan>>;
 }
 
 /// A [`PlansStorage`] backed by a Postgres database.
@@ -59,19 +62,35 @@ impl PlansStorage for PostgresPlansStorage {
             return Ok(None);
         };
 
-        let decode_err = |err| storage_err("failed to decode plan row", err);
-        let max_users: i64 = row.try_get("max_users").map_err(decode_err)?;
-        let max_scripts: i64 = row.try_get("max_scripts").map_err(decode_err)?;
-        let max_sessions: i64 = row.try_get("max_sessions").map_err(decode_err)?;
-        let max_size: i64 = row.try_get("max_size").map_err(decode_err)?;
-        Ok(Some(Plan {
-            id: row.try_get("id").map_err(decode_err)?,
-            max_users: max_users as u32,
-            max_scripts: max_scripts as u32,
-            max_sessions: max_sessions as u32,
-            max_size: max_size as u64,
-        }))
+        Ok(Some(row_to_plan(row)?))
     }
+
+    async fn list(&self) -> Result<Vec<Plan>> {
+        let mut conn = self.connection().await?;
+        let rows = sqlx::query(
+            "SELECT id, max_users, max_scripts, max_sessions, max_size FROM plans ORDER BY max_size, id",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to list plans", err))?;
+
+        rows.into_iter().map(row_to_plan).collect()
+    }
+}
+
+fn row_to_plan(row: sqlx::postgres::PgRow) -> Result<Plan> {
+    let decode_err = |err| storage_err("failed to decode plan row", err);
+    let max_users: i64 = row.try_get("max_users").map_err(decode_err)?;
+    let max_scripts: i64 = row.try_get("max_scripts").map_err(decode_err)?;
+    let max_sessions: i64 = row.try_get("max_sessions").map_err(decode_err)?;
+    let max_size: i64 = row.try_get("max_size").map_err(decode_err)?;
+    Ok(Plan {
+        id: row.try_get("id").map_err(decode_err)?,
+        max_users: max_users as u32,
+        max_scripts: max_scripts as u32,
+        max_sessions: max_sessions as u32,
+        max_size: max_size as u64,
+    })
 }
 
 #[cfg(test)]
@@ -152,5 +171,15 @@ mod tests {
         let plan = storage.fetch_by_id("gold").await.unwrap();
 
         assert_eq!(plan, None);
+    }
+
+    #[tokio::test]
+    async fn lists_every_seeded_plan_smallest_first() {
+        let (storage, _pool) = storage().await;
+
+        let plans = storage.list().await.unwrap();
+
+        let ids: Vec<&str> = plans.iter().map(Plan::id).collect();
+        assert_eq!(ids, vec!["free", "basic", "admin"]);
     }
 }

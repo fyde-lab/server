@@ -8,9 +8,7 @@ use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-#[cfg(test)]
-use super::Role;
-use super::{Result, User, UsersError};
+use super::{Result, Role, User, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
@@ -70,6 +68,9 @@ pub trait UsersStorage: Send + Sync {
         opaque_record: Vec<u8>,
         encrypted_master_key: Vec<u8>,
     ) -> Result<()>;
+
+    /// Counts the users with `role`.
+    async fn count_by_role(&self, role: Role) -> Result<u64>;
 }
 
 /// A [`UsersStorage`] backed by a Postgres database.
@@ -202,6 +203,18 @@ impl UsersStorage for PostgresUsersStorage {
         }
 
         Ok(())
+    }
+
+    async fn count_by_role(&self, role: Role) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM users WHERE role = $1")
+            .bind(role.to_string())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to count {role} users: {err}")))?;
+
+        let count: i64 = row.try_get("count").map_err(storage_err)?;
+        Ok(count as u64)
     }
 }
 
@@ -370,5 +383,18 @@ mod tests {
 
         let fetched = storage.fetch_by_username("alice").await.unwrap().unwrap();
         assert_eq!(fetched.role, Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn counts_users_by_role() {
+        let (storage, pool) = storage().await;
+        let mut admin = user(&pool, "alice").await;
+        admin.role = Role::Admin;
+        storage.insert(&admin).await.unwrap();
+        storage.insert(&user(&pool, "bob").await).await.unwrap();
+        storage.insert(&user(&pool, "carol").await).await.unwrap();
+
+        assert_eq!(storage.count_by_role(Role::Admin).await.unwrap(), 1);
+        assert_eq!(storage.count_by_role(Role::User).await.unwrap(), 2);
     }
 }

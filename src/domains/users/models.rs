@@ -131,6 +131,13 @@ pub struct FinishChangePassword {
     pub encrypted_master_key: Vec<u8>,
 }
 
+/// Server-wide user counters, returned by [`super::UsersService::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsersStats {
+    pub user_count: u64,
+    pub admin_count: u64,
+}
+
 /// A user account's privilege level. The very first account ever
 /// registered is promoted to [`Role::Admin`] by
 /// [`super::UsersService::finish_registration`]; every account after that

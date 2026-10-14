@@ -5,7 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
 pub use models::{
-    Account, DeleteAccount, FetchAccountById, FetchAccountPlan, NewAccount, ReserveSize,
+    Account, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan, NewAccount,
+    ReserveSize, SetAccountPlan,
 };
 pub use service::DefaultAccountsService;
 pub use storage_postgres::PostgresAccountsStorage;
@@ -27,6 +28,8 @@ pub enum AccountsError {
     HasUsers,
     #[error("account size quota exceeded: {0}")]
     SizeQuotaExceeded(String),
+    #[error("plan not found")]
+    PlanNotFound,
 }
 
 pub type Result<T> = std::result::Result<T, AccountsError>;
@@ -43,8 +46,8 @@ impl From<TransactorError> for AccountsError {
 ///
 /// Not exposed as its own gRPC service: an account is only ever created as
 /// part of registering its first, principal user (see
-/// `users::UsersService::finish_registration`), so other code depends on
-/// this trait in-process instead.
+/// `users::UsersService::finish_registration`), and only ever managed
+/// through `admin`, so other code depends on this trait in-process instead.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait AccountsService: Send + Sync {
@@ -81,4 +84,14 @@ pub trait AccountsService: Send + Sync {
     // the accounts API ahead of its next consumer (e.g. account removal).
     #[allow(dead_code)]
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
+
+    /// Moves `input.account_id` to the plan `input.plan_id`. Fails with
+    /// [`AccountsError::PlanNotFound`] if the plan doesn't exist, or
+    /// [`AccountsError::NotFound`] if the account doesn't. Whatever the
+    /// account already stores is kept even if it's over the new plan's
+    /// quotas, which then only block further writes.
+    async fn set_plan(&self, input: SetAccountPlan) -> Result<()>;
+
+    /// Counts every account, and sums what they store.
+    async fn stats(&self) -> Result<AccountsStats>;
 }

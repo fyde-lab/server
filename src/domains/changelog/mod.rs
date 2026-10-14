@@ -14,6 +14,8 @@ pub(crate) use models::FakeChangelogEntry;
 use std::pin::Pin;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use mockall::automock;
 use tokio_stream::Stream;
 use uuid::Uuid;
 
@@ -39,6 +41,7 @@ impl From<TransactorError> for ChangelogError {
 
 /// Relays opaque, client-encrypted write events. The server has no
 /// visibility into their contents.
+#[cfg_attr(test, automock)]
 #[async_trait]
 pub trait Service: Send + Sync {
     /// Persists `encrypted_content` and returns the stored entry, including
@@ -64,4 +67,7 @@ pub trait Service: Send + Sync {
         &self,
         id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
+
+    /// Counts every entry, across every user.
+    async fn count(&self) -> Result<u64>;
 }

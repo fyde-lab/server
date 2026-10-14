@@ -21,6 +21,10 @@ impl PlansService for DefaultPlansService {
     async fn fetch_by_id(&self, input: FetchPlanById) -> Result<Option<Plan>> {
         self.storage.fetch_by_id(&input.plan_id).await
     }
+
+    async fn list(&self) -> Result<Vec<Plan>> {
+        self.storage.list().await
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +106,30 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, PlansError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_every_plan() {
+        // Init
+        let mut storage = MockPlansStorage::new();
+
+        // Variables
+        let plans = vec![FakePlan::new().build(), FakePlan::new().build()];
+
+        // Mocks
+        let returned = plans.clone();
+        storage
+            .expect_list()
+            .times(1)
+            .return_once(move || Ok(returned));
+
+        // Run
+        let listed = DefaultPlansService::new(Arc::new(storage))
+            .list()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, plans);
     }
 }

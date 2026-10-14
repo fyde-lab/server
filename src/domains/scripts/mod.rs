@@ -6,7 +6,7 @@ mod storage_postgres;
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
-pub use models::{NewScript, Script, ScriptSettings, UpdateScript};
+pub use models::{NewScript, Script, ScriptSettings, ScriptsStats, UpdateScript};
 pub use service::DefaultScriptsService;
 pub use storage_postgres::PostgresScriptsStorage;
 
@@ -70,4 +70,7 @@ pub trait ScriptsService: Send + Sync {
     /// Lists every script marked public, regardless of who owns it or
     /// whether the caller has it enabled.
     async fn list_public(&self) -> Result<Vec<Script>>;
+
+    /// Counts every script, and how many of them are public.
+    async fn stats(&self) -> Result<ScriptsStats>;
 }

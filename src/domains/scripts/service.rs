@@ -9,7 +9,7 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    NewScript, Result, Script, ScriptsError, ScriptsService, UpdateScript,
+    NewScript, Result, Script, ScriptsError, ScriptsService, ScriptsStats, UpdateScript,
     storage_postgres::ScriptsStorage,
 };
 
@@ -223,6 +223,14 @@ impl ScriptsService for DefaultScriptsService {
                 Ok(script)
             })
             .await
+    }
+
+    async fn stats(&self) -> Result<ScriptsStats> {
+        let (script_count, public_script_count) = self.storage.stats().await?;
+        Ok(ScriptsStats {
+            script_count,
+            public_script_count,
+        })
     }
 }
 
@@ -944,5 +952,43 @@ mod tests {
 
         assert_eq!(checksum.len(), 64);
         assert!(checksum.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn service_with_storage(
+        storage: MockScriptsStorage,
+        transactor: Arc<FakeTransactor>,
+    ) -> DefaultScriptsService {
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            transactor,
+        )
+    }
+
+    #[tokio::test]
+    async fn stats_count_every_script_and_the_public_ones() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Mocks
+        storage.expect_stats().times(1).return_once(|| Ok((5, 3)));
+
+        // Run
+        let stats = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            .stats()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(
+            stats,
+            ScriptsStats {
+                script_count: 5,
+                public_script_count: 3
+            }
+        );
     }
 }
