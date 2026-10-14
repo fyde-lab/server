@@ -6,7 +6,7 @@ mod storage_postgres;
 pub(crate) use models::FakeAccount;
 pub use models::{
     Account, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan, ListAccountsByIds,
-    NewAccount, ReserveSize, SetAccountPlan,
+    NewAccount, ReleaseSize, ReserveSize, SetAccountPlan,
 };
 pub use service::DefaultAccountsService;
 pub use storage_postgres::PostgresAccountsStorage;
@@ -74,12 +74,9 @@ pub trait AccountsService: Send + Sync {
 
     /// Deletes an account. Fails with [`AccountsError::NotFound`] if it
     /// doesn't exist, or [`AccountsError::HasUsers`] if any user still
-    /// belongs to it (users must be removed first).
-    // No production caller yet: `users::UsersService::finish_registration`
-    // used to call this to clean up after a failed user insert, but now
-    // rolls the account back with its transaction instead. Kept as part of
-    // the accounts API ahead of its next consumer (e.g. account removal).
-    #[allow(dead_code)]
+    /// belongs to it (users must be removed first). Called by
+    /// `admin::AdminService::delete_user` once the account's last user is
+    /// gone.
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
 
     /// Fetches every account in `input.account_ids`, in no particular
@@ -92,6 +89,11 @@ pub trait AccountsService: Send + Sync {
     /// account already stores is kept even if it's over the new plan's
     /// quotas, which then only block further writes.
     async fn set_plan(&self, input: SetAccountPlan) -> Result<()>;
+
+    /// Subtracts `input.delta_bytes` from `input.account_id`'s total size,
+    /// never going below `0` — the reverse of [`Self::reserve_size`], for
+    /// when what was stored is deleted.
+    async fn release_size(&self, input: ReleaseSize) -> Result<()>;
 
     /// Counts every account, and sums what they store.
     async fn stats(&self) -> Result<AccountsStats>;

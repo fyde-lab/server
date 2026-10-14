@@ -91,6 +91,12 @@ pub trait ScriptsStorage: Send + Sync {
     /// atomic.
     async fn delete(&self, script_id: Uuid) -> Result<bool>;
 
+    /// Disables every script `user_id` has enabled, then deletes every
+    /// script `user_id` owns (after disabling it for every user that had it
+    /// enabled), returning how many scripts were deleted. Issues several
+    /// statements: run it inside a unit of work for them to be atomic.
+    async fn delete_all_for_user(&self, user_id: Uuid) -> Result<u64>;
+
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<(u64, u64)>;
 }
@@ -332,6 +338,34 @@ impl ScriptsStorage for PostgresScriptsStorage {
             })?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn delete_all_for_user(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        sqlx::query(
+            "DELETE FROM user_scripts \
+             WHERE user_id = $1 OR script_id IN (SELECT id FROM scripts WHERE user_id = $1)",
+        )
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            ScriptsError::Storage(format!(
+                "failed to disable the scripts of user {user_id}: {err}"
+            ))
+        })?;
+
+        let result = sqlx::query("DELETE FROM scripts WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!(
+                    "failed to delete the scripts of user {user_id}: {err}"
+                ))
+            })?;
+
+        Ok(result.rows_affected())
     }
 
     async fn stats(&self) -> Result<(u64, u64)> {
@@ -754,6 +788,31 @@ mod tests {
         assert_eq!(storage.fetch_by_id(script.id).await.unwrap(), None);
         assert!(!is_enabled(&pool, other_id, script.id).await);
         assert!(!storage.delete(script.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn deletes_every_script_of_a_user_and_disables_what_it_enabled() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_id).await;
+        let owned = script(Uuid::now_v7(), user_id);
+        let others = script(Uuid::now_v7(), other_id);
+        storage.insert(&owned).await.unwrap();
+        storage.insert(&others).await.unwrap();
+        let now = from_unix_secs(1_700_000_000);
+        storage.enable(other_id, owned.id, now).await.unwrap();
+        storage.enable(user_id, others.id, now).await.unwrap();
+        storage.enable(other_id, others.id, now).await.unwrap();
+
+        let deleted = storage.delete_all_for_user(user_id).await.unwrap();
+
+        assert_eq!(deleted, 1);
+        assert_eq!(storage.fetch_by_id(owned.id).await.unwrap(), None);
+        assert!(storage.fetch_by_id(others.id).await.unwrap().is_some());
+        assert!(!is_enabled(&pool, user_id, others.id).await);
+        assert!(is_enabled(&pool, other_id, others.id).await);
     }
 
     #[tokio::test]

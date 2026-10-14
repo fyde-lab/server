@@ -54,8 +54,6 @@ pub trait AccountsStorage: Send + Sync {
     /// Deletes the account matching `account_id`, returning whether an
     /// account was actually deleted. Fails with [`AccountsError::HasUsers`]
     /// if a user still references it.
-    // Only reached through `AccountsService::delete` — see there.
-    #[allow(dead_code)]
     async fn delete(&self, account_id: Uuid) -> Result<bool>;
 
     /// Fetches every account whose id is in `account_ids`, in no particular
@@ -66,6 +64,10 @@ pub trait AccountsStorage: Send + Sync {
     /// account was actually updated. `plan_id` must name an existing plan:
     /// checking it does is the service's job.
     async fn set_plan(&self, account_id: Uuid, plan_id: &str) -> Result<bool>;
+
+    /// Subtracts `delta_bytes` from `account_id`'s `total_size`, never
+    /// going below `0`.
+    async fn release_size(&self, account_id: Uuid, delta_bytes: u64) -> Result<()>;
 
     /// Counts every account, and sums their `total_size`.
     async fn stats(&self) -> Result<(u64, u64)>;
@@ -181,6 +183,18 @@ impl AccountsStorage for PostgresAccountsStorage {
             .map_err(|err| storage_err("failed to update account plan", err))?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn release_size(&self, account_id: Uuid, delta_bytes: u64) -> Result<()> {
+        let mut conn = self.connection().await?;
+        sqlx::query("UPDATE accounts SET total_size = GREATEST(total_size - $1, 0) WHERE id = $2")
+            .bind(delta_bytes as i64)
+            .bind(account_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| storage_err("failed to release account size", err))?;
+
+        Ok(())
     }
 
     async fn stats(&self) -> Result<(u64, u64)> {
@@ -380,6 +394,36 @@ mod tests {
         let (storage, _pool) = storage().await;
 
         assert!(!storage.set_plan(Uuid::now_v7(), "basic").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn releases_size_without_going_below_zero() {
+        let (storage, _pool) = storage().await;
+        let mut account = account();
+        account.total_size = 10;
+        storage.insert(&account).await.unwrap();
+
+        storage.release_size(account.id, 4).await.unwrap();
+        assert_eq!(
+            storage
+                .fetch_by_id(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .total_size,
+            6
+        );
+
+        storage.release_size(account.id, 100).await.unwrap();
+        assert_eq!(
+            storage
+                .fetch_by_id(account.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .total_size,
+            0
+        );
     }
 
     #[tokio::test]

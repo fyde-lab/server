@@ -4,8 +4,8 @@ mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    DeleteScript, GetUser, ListScripts, ListUsers, RevokeSession, RevokeUserSessions,
-    SetAccountPlan, SetScriptVisibility, Stats, UserDetails, UserSummary, UsersPage,
+    DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers, RevokeSession, RevokeUserSessions,
+    SetAccountPlan, SetScriptVisibility, SetUserRole, Stats, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -26,6 +26,10 @@ pub enum AdminError {
     NotFound(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The request is well-formed, but refused in the current state, e.g.
+    /// an admin deleting itself.
+    #[error("{0}")]
+    FailedPrecondition(String),
 }
 
 pub type Result<T> = std::result::Result<T, AdminError>;
@@ -57,6 +61,20 @@ pub trait AdminService: Send + Sync {
     /// Fetches `input.user_id` with its account, plan and open sessions.
     /// Fails with [`AdminError::NotFound`] if the user doesn't exist.
     async fn get_user(&self, input: GetUser) -> Result<UserDetails>;
+
+    /// Changes `input.user_id`'s role. Fails with
+    /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
+    /// so an admin can never lock itself (and possibly everyone) out, and
+    /// [`AdminError::NotFound`] if the user doesn't exist.
+    async fn set_user_role(&self, input: SetUserRole) -> Result<()>;
+
+    /// Deletes `input.user_id` and everything it owns on the server, in one
+    /// unit of work: its sessions, its scripts (disabled for every user that
+    /// had them enabled), its changelog entries, and its account once no
+    /// other user belongs to it. Fails with
+    /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
+    /// and [`AdminError::NotFound`] if the user doesn't exist.
+    async fn delete_user(&self, input: DeleteUser) -> Result<()>;
 
     /// Lists every plan an account can be on.
     async fn list_plans(&self) -> Result<Vec<Plan>>;

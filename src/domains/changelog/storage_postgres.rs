@@ -33,6 +33,12 @@ pub trait ChangelogStorage: Send + Sync {
     /// scoped per user so one user's entries never chain off another's.
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>>;
 
+    /// Deletes every entry recorded by `user_id`, returning how many were
+    /// deleted. A user's entries only ever chain off each other (see
+    /// `previous_id`), so deleting all of them at once never leaves another
+    /// user's entry pointing at a deleted one.
+    async fn delete_all_for_user(&self, user_id: Uuid) -> Result<u64>;
+
     /// Counts every entry.
     async fn count(&self) -> Result<u64>;
 }
@@ -115,6 +121,23 @@ impl ChangelogStorage for PostgresChangelogStorage {
 
         row.map(|row| row.try_get("id").map_err(storage_err))
             .transpose()
+    }
+
+    async fn delete_all_for_user(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        // One statement, so the `previous_id` foreign key is only checked
+        // once every one of the user's entries is gone.
+        let result = sqlx::query("DELETE FROM changelog WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                ChangelogError::Storage(format!(
+                    "failed to delete the changelog entries of user {user_id}: {err}"
+                ))
+            })?;
+
+        Ok(result.rows_affected())
     }
 
     async fn count(&self) -> Result<u64> {
@@ -270,5 +293,28 @@ mod tests {
         let page = storage.list_since(None, 2).await.unwrap();
 
         assert_eq!(page.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deletes_a_users_chained_entries_and_keeps_everyone_elses() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, b"one");
+        let mut second = entry(Uuid::now_v7(), user_id, b"two");
+        second.previous_id = Some(first.id);
+        let others = entry(Uuid::now_v7(), other_user_id, b"three");
+        for entry in [&first, &second, &others] {
+            storage.insert(entry).await.unwrap();
+        }
+        assert_eq!(storage.count().await.unwrap(), 3);
+
+        let deleted = storage.delete_all_for_user(user_id).await.unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!(storage.count().await.unwrap(), 1);
+        assert_eq!(storage.list_since(None, 10).await.unwrap(), vec![others]);
     }
 }

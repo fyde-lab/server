@@ -7,8 +7,8 @@ pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
 pub use models::{
-    DeleteScript, ListScripts, NewScript, Script, ScriptSettings, ScriptsPage, ScriptsStats,
-    SetScriptVisibility, UpdateScript,
+    DeleteScript, DeleteUserScripts, ListScripts, NewScript, Script, ScriptSettings, ScriptsPage,
+    ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 pub use service::DefaultScriptsService;
 pub use storage_postgres::PostgresScriptsStorage;
@@ -87,6 +87,11 @@ pub trait ScriptsService: Send + Sync {
     /// user that had it enabled. Fails with [`ScriptsError::NotFound`] if it
     /// doesn't exist.
     async fn delete(&self, input: DeleteScript) -> Result<()>;
+
+    /// Disables every script `input.user_id` has enabled, and deletes every
+    /// script it owns (disabling them for every user that had them enabled),
+    /// returning how many scripts were deleted.
+    async fn delete_all_for_user(&self, input: DeleteUserScripts) -> Result<u64>;
 
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<ScriptsStats>;

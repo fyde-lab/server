@@ -104,6 +104,14 @@ pub struct SetAccountPlan {
     pub plan_id: String,
 }
 
+/// Input to [`super::AccountsService::release_size`]. Not validated, for
+/// the same reason as [`ReserveSize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSize {
+    pub account_id: Uuid,
+    pub delta_bytes: u64,
+}
+
 /// Server-wide account counters, returned by
 /// [`super::AccountsService::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -82,6 +82,15 @@ pub trait UsersStorage: Send + Sync {
 
     /// Counts the users with `role`.
     async fn count_by_role(&self, role: Role) -> Result<u64>;
+
+    /// Replaces `user_id`'s role. Fails with [`UsersError::NotFound`] if
+    /// `user_id` doesn't match a known account.
+    async fn set_role(&self, user_id: Uuid, role: Role) -> Result<()>;
+
+    /// Deletes the user matching `user_id`, returning whether a user was
+    /// actually deleted. Every row referencing it (sessions, scripts,
+    /// changelog entries, ...) must already be gone.
+    async fn delete(&self, user_id: Uuid) -> Result<bool>;
 }
 
 /// A [`UsersStorage`] backed by a Postgres database.
@@ -264,6 +273,37 @@ impl UsersStorage for PostgresUsersStorage {
 
         let count: i64 = row.try_get("count").map_err(storage_err)?;
         Ok(count as u64)
+    }
+
+    async fn set_role(&self, user_id: Uuid, role: Role) -> Result<()> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("UPDATE users SET role = $1 WHERE id = $2")
+            .bind(role.to_string())
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!("failed to set the role of user {user_id}: {err}"))
+            })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    async fn delete(&self, user_id: Uuid) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!("failed to delete user {user_id}: {err}"))
+            })?;
+
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -493,5 +533,41 @@ mod tests {
 
         assert_eq!(storage.count_by_role(Role::Admin).await.unwrap(), 1);
         assert_eq!(storage.count_by_role(Role::User).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn sets_a_users_role() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+
+        storage.set_role(user.id, Role::Admin).await.unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched.role, Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn setting_the_role_of_an_unknown_user_fails_with_not_found() {
+        let (storage, _pool) = storage().await;
+
+        let err = storage
+            .set_role(Uuid::now_v7(), Role::Admin)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn deletes_a_user() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+
+        assert!(storage.delete(user.id).await.unwrap());
+
+        assert_eq!(storage.fetch_by_id(user.id).await.unwrap(), None);
+        assert!(!storage.delete(user.id).await.unwrap());
     }
 }

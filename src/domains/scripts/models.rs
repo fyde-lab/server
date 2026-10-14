@@ -244,6 +244,13 @@ pub struct DeleteScript {
     pub script_id: Uuid,
 }
 
+/// Input to [`super::ScriptsService::delete_all_for_user`]. Not validated
+/// here, for the same reason as [`SetScriptVisibility`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUserScripts {
+    pub user_id: Uuid,
+}
+
 /// Server-wide script counters, returned by
 /// [`super::ScriptsService::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

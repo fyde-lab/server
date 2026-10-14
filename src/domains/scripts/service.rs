@@ -9,8 +9,8 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    DeleteScript, ListScripts, NewScript, Result, Script, ScriptsError, ScriptsPage,
-    ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
+    DeleteScript, DeleteUserScripts, ListScripts, NewScript, Result, Script, ScriptsError,
+    ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
     storage_postgres::ScriptsStorage,
 };
 
@@ -255,6 +255,12 @@ impl ScriptsService for DefaultScriptsService {
                     Err(ScriptsError::NotFound)
                 }
             })
+            .await
+    }
+
+    async fn delete_all_for_user(&self, input: DeleteUserScripts) -> Result<u64> {
+        self.transactor
+            .transaction(async { self.storage.delete_all_for_user(input.user_id).await })
             .await
     }
 
@@ -1121,6 +1127,31 @@ mod tests {
         // Asserts
         assert!(matches!(err, ScriptsError::NotFound));
         assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn deletes_every_script_of_a_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete_all_for_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(2));
+
+        // Run
+        let deleted = service_with_storage(storage, transactor.clone())
+            .delete_all_for_user(DeleteUserScripts { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(deleted, 2);
+        assert_eq!(transactor.commits(), 1);
     }
 
     #[tokio::test]

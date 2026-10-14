@@ -10,7 +10,10 @@ use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
-use super::{ChangelogEntry, ChangelogError, Result, Service, storage_postgres::ChangelogStorage};
+use super::{
+    ChangelogEntry, ChangelogError, DeleteUserEntries, Result, Service,
+    storage_postgres::ChangelogStorage,
+};
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
 /// before the slowest one starts missing entries.
@@ -185,6 +188,10 @@ impl Service for DefaultService {
         });
 
         Ok(Box::pin(replay.chain(live)))
+    }
+
+    async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64> {
+        self.storage.delete_all_for_user(input.user_id).await
     }
 
     async fn count(&self) -> Result<u64> {
@@ -659,6 +666,29 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn deletes_every_entry_of_a_user() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete_all_for_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(4));
+
+        // Run
+        let deleted = service(storage)
+            .delete_all_for_user(DeleteUserEntries { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(deleted, 4);
     }
 
     #[tokio::test]

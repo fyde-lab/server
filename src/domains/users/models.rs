@@ -157,6 +157,22 @@ pub struct UsersStats {
     pub admin_count: u64,
 }
 
+/// Input to [`super::UsersService::set_role`]. Not validated here: only
+/// reachable through `admin::AdminService::set_user_role`, which checks the
+/// caller may change `user_id`'s role first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetRole {
+    pub user_id: Uuid,
+    pub role: Role,
+}
+
+/// Input to [`super::UsersService::delete`]. Not validated here, for the
+/// same reason as [`SetRole`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUser {
+    pub user_id: Uuid,
+}
+
 /// A user account's privilege level. The very first account ever
 /// registered is promoted to [`Role::Admin`] by
 /// [`super::UsersService::finish_registration`]; every account after that

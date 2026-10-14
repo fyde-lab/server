@@ -5,14 +5,16 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, DeleteScript, GetUser, ListScripts, ListUsers, RevokeSession,
-    RevokeUserSessions, SetAccountPlan, SetScriptVisibility, UserSummary,
+    AdminError, AdminService, DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers,
+    RevokeSession, RevokeUserSessions, SetAccountPlan, SetScriptVisibility, SetUserRole,
+    UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
 use crate::domains::scripts::Script;
 use crate::domains::sessions::Session;
 use crate::domains::users::Role;
+use crate::tools::auth;
 
 pub mod proto {
     tonic::include_proto!("admin.v1");
@@ -52,6 +54,7 @@ fn to_status(err: AdminError, action: &str) -> Status {
     match err {
         AdminError::NotFound(message) => Status::not_found(message),
         AdminError::InvalidInput(message) => Status::invalid_argument(message),
+        AdminError::FailedPrecondition(message) => Status::failed_precondition(message),
         AdminError::Storage(message) => {
             tracing::error!(error = %message, "failed to {action}");
             Status::internal(format!("failed to {action}"))
@@ -147,18 +150,44 @@ impl AdminServiceTrait for GrpcService {
 
     async fn set_user_role(
         &self,
-        _request: Request<SetUserRoleRequest>,
+        request: Request<SetUserRoleRequest>,
     ) -> Result<Response<SetUserRoleResponse>, Status> {
-        Err(Status::unimplemented(
-            "set_user_role is not implemented yet",
-        ))
+        let actor_id = auth::session(&request)?.user_id();
+        let request = request.into_inner();
+        let user_id = parse_uuid("user_id", &request.user_id)?;
+        let role = match UserRole::try_from(request.role) {
+            Ok(UserRole::User) => Role::User,
+            Ok(UserRole::Admin) => Role::Admin,
+            Ok(UserRole::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("invalid role"));
+            }
+        };
+
+        self.service
+            .set_user_role(SetUserRole {
+                actor_id,
+                user_id,
+                role,
+            })
+            .await
+            .map_err(|err| to_status(err, "set user role"))?;
+
+        Ok(Response::new(SetUserRoleResponse {}))
     }
 
     async fn delete_user(
         &self,
-        _request: Request<DeleteUserRequest>,
+        request: Request<DeleteUserRequest>,
     ) -> Result<Response<DeleteUserResponse>, Status> {
-        Err(Status::unimplemented("delete_user is not implemented yet"))
+        let actor_id = auth::session(&request)?.user_id();
+        let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
+
+        self.service
+            .delete_user(DeleteUser { actor_id, user_id })
+            .await
+            .map_err(|err| to_status(err, "delete user"))?;
+
+        Ok(Response::new(DeleteUserResponse {}))
     }
 
     async fn list_plans(
@@ -475,6 +504,139 @@ mod tests {
             .await
             .unwrap_err();
 
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn a_demoted_admin_loses_access_on_its_next_call() {
+        let (url, database) = start_server().await;
+        let (_, root_token) = insert_user(&database, "root", "admin").await;
+        let (other_id, other_token) = insert_user(&database, "other", "admin").await;
+        let mut client = client(&url).await;
+        client
+            .get_stats(authorized(GetStatsRequest {}, &other_token))
+            .await
+            .unwrap();
+
+        client
+            .set_user_role(authorized(
+                SetUserRoleRequest {
+                    user_id: other_id.to_string(),
+                    role: UserRole::User as i32,
+                },
+                &root_token,
+            ))
+            .await
+            .unwrap();
+
+        let err = client
+            .get_stats(authorized(GetStatsRequest {}, &other_token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn an_admin_cant_demote_itself() {
+        let (url, database) = start_server().await;
+        let (root_id, root_token) = insert_user(&database, "root", "admin").await;
+
+        let err = client(&url)
+            .await
+            .set_user_role(authorized(
+                SetUserRoleRequest {
+                    user_id: root_id.to_string(),
+                    role: UserRole::User as i32,
+                },
+                &root_token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_removes_everything_it_owns() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, user_token) = insert_user(&database, "alice", "user").await;
+        let (bystander_id, _) = insert_user(&database, "bob", "user").await;
+        let script_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated, is_public) VALUES ($1, $2, 1, 'return {}', 1700000000, TRUE)",
+        )
+        .bind(script_id)
+        .bind(user_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
+        )
+        .bind(bystander_id)
+        .bind(script_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        for (id, previous_id) in [(first, None), (second, Some(first))] {
+            sqlx::query(
+                "INSERT INTO changelog (id, user_id, encrypted_content, size_byte, previous_id) VALUES ($1, $2, 'x', 1, $3)",
+            )
+            .bind(id)
+            .bind(user_id)
+            .bind(previous_id)
+            .execute(&*database)
+            .await
+            .unwrap();
+        }
+        let mut client = client(&url).await;
+
+        client
+            .delete_user(authorized(
+                DeleteUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        let stats = client
+            .get_stats(authorized(GetStatsRequest {}, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            stats,
+            GetStatsResponse {
+                user_count: 2,
+                admin_count: 1,
+                account_count: 2,
+                open_session_count: 2,
+                script_count: 0,
+                public_script_count: 0,
+                changelog_entry_count: 0,
+                total_size: 6,
+            }
+        );
+        let err = client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        // The deleted user's session went with it.
+        let err = client
+            .get_stats(authorized(GetStatsRequest {}, &user_token))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 

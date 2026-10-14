@@ -56,6 +56,14 @@ impl ChangelogEntry {
     }
 }
 
+/// Input to [`super::Service::delete_all_for_user`]. Not validated here:
+/// only reachable through `admin::AdminService::delete_user`, which parses
+/// `user_id` from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUserEntries {
+    pub user_id: Uuid,
+}
+
 /// Builds a [`ChangelogEntry`] filled with random-but-plausible data,
 /// overridable field by field, for use in tests.
 #[cfg(test)]
