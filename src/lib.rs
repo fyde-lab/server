@@ -23,6 +23,7 @@ use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
 use domains::status;
+use domains::usage::{self, DefaultUsageService};
 use domains::users::{self, DefaultUsersService, PostgresUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
@@ -111,6 +112,13 @@ async fn serve(
         transactor.clone(),
     ));
 
+    let usage_service: Arc<dyn usage::UsageService> = Arc::new(DefaultUsageService::new(
+        users_service.clone(),
+        accounts_service.clone(),
+        sessions_service.clone(),
+        scripts_service.clone(),
+    ));
+
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),
         accounts_service,
@@ -141,6 +149,7 @@ async fn serve(
         ))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
+        .add_service(usage::server(usage_service))
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))

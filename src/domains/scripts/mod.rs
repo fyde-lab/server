@@ -7,8 +7,8 @@ pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeScript;
 pub use models::{
-    DeleteScript, DeleteUserScripts, ListScripts, NewScript, Script, ScriptSettings, ScriptsPage,
-    ScriptsStats, SetScriptVisibility, UpdateScript,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListScripts, NewScript, Script,
+    ScriptSettings, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 pub use service::DefaultScriptsService;
 pub use storage_postgres::PostgresScriptsStorage;
@@ -95,4 +95,8 @@ pub trait ScriptsService: Send + Sync {
 
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<ScriptsStats>;
+
+    /// Counts the scripts enabled across every user of `input.account_id`,
+    /// the figure its plan's `max_scripts` bounds.
+    async fn count_enabled_for_account(&self, input: CountAccountEnabledScripts) -> Result<u64>;
 }

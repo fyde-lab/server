@@ -9,9 +9,9 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    DeleteScript, DeleteUserScripts, ListScripts, NewScript, Result, Script, ScriptsError,
-    ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
-    storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListScripts, NewScript, Result,
+    Script, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility,
+    UpdateScript, storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -270,6 +270,12 @@ impl ScriptsService for DefaultScriptsService {
             script_count,
             public_script_count,
         })
+    }
+
+    async fn count_enabled_for_account(&self, input: CountAccountEnabledScripts) -> Result<u64> {
+        self.storage
+            .count_enabled_for_account(input.account_id)
+            .await
     }
 }
 
@@ -1176,5 +1182,30 @@ mod tests {
                 public_script_count: 3
             }
         );
+    }
+
+    #[tokio::test]
+    async fn counts_the_scripts_enabled_across_an_account() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let account_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_count_enabled_for_account()
+            .with(eq(account_id))
+            .times(1)
+            .return_once(|_| Ok(4));
+
+        // Run
+        let count = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            .count_enabled_for_account(CountAccountEnabledScripts { account_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(count, 4);
     }
 }

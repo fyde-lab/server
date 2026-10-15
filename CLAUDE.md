@@ -36,7 +36,7 @@ The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`,
 
 At build time, `build.rs` compiles the `.proto` files under `protos/` via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
-Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/changelog/`, `src/domains/clients/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
+Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/changelog/`, `src/domains/clients/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/usage/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
 - **`models.rs`** — the domain-specific structs (e.g. `ChangelogEntry`, `Session`/`NewSession`, `User`/`NewUser`/`LoggedInUser`) with no logic beyond field definitions and derives. The domain error enum and `Result` alias stay in `mod.rs`, not `models.rs`.
 - **`mod.rs`** — re-exports the domain types from `models.rs`, plus the domain error enum, `Result` alias, and a `Service` trait (`changelog::Service`, `SessionsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
@@ -68,6 +68,10 @@ Quotas are enforced in `service.rs`, before anything is written, inside the call
 - **Scripts** — `scripts::enable` counts the account's enabled scripts (`ScriptsStorage::count_enabled_for_account`) against `AccountsService::fetch_plan`'s `max_scripts`, failing with `ScriptsError::QuotaExceeded` (`RESOURCE_EXHAUSTED`). Re-enabling an already-enabled script short-circuits as a no-op before the check.
 - **Users** — `max_users` isn't enforced yet: registration always creates a fresh single-user account, so there's no flow adding a user to an existing one.
 - **Sessions** — `users::finish_login` lists the account's sessions (`SessionsService::list_my_account`, across all its users, from the just-authenticated user's id) against `AccountsService::fetch_plan`'s `max_sessions`, after the OPAQUE check. At the limit it writes nothing and returns `LoginOutcome::SessionLimitReached` with that list — a regular response (`FinishLoginResponse.session_limit_reached`), not an error, so the client can show it and let the user pick one to close. The client then runs the whole login again (`login_id` is single-use) with `FinishLogin.replace_session_id`: the service checks it's one of the account's own sessions (`UsersError::NotFound` → `NOT_FOUND` otherwise), and if that frees a slot, revokes it (`SessionsService::revoke_by_id`) and opens the new session in the same unit of work. Registration isn't checked: a brand-new account has no sessions yet.
+
+### Account usage (`src/domains/usage/`)
+
+`usage.v1.UsageService/GetUsage` (`protos/usage/v1/usage.proto`) reports the caller's own account's plan (id plus `max_scripts`/`max_sessions`/`max_size`) and its current usage of each: enabled scripts, open sessions, stored bytes — what the client shows in its settings. Like `admin`, `usage` has **no storage of its own**: `DefaultUsageService` reads each figure from the domain owning it (`UsersService::fetch_by_id` for the account id, `AccountsService::fetch_by_id`/`fetch_plan`, `SessionsService::list_my_account`, `ScriptsService::count_enabled_for_account`). It's its own domain rather than a `users` RPC because `scripts` already depends on `users`, so `users` can't depend on `scripts`. The user always comes from the authenticated session, never from the request. `max_users` isn't reported, since it isn't enforced (see above).
 
 ### Administration (`src/domains/admin/`)
 

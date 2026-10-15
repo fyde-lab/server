@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package usage.v1;
+
+// Reports the plan the authenticated user's account is on, and how much of
+// each of its quotas the account currently uses, so a client can show them.
+// Read-only: plans are changed by an admin, through `admin.v1.AdminService`.
+//
+// Every RPC requires an active session, identified by the bearer token
+// carried in the call's `authorization` metadata; the account reported is
+// always the one the session's user belongs to.
+service UsageService {
+  // Returns the account's plan with its limits, and the account's current
+  // usage of each of them.
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+}
+
+// A plan's limits, each shared by every user of an account on it.
+message PlanLimits {
+  // Scripts the account may have enabled at once.
+  uint32 max_scripts = 1;
+  // Sessions (logged-in devices) the account may have open at once.
+  uint32 max_sessions = 2;
+  // Bytes the account may store.
+  uint64 max_size = 3;
+}
+
+// What an account currently uses of each of its plan's limits. A value may
+// exceed its limit after the account moved to a smaller plan: what it
+// already stores is kept, and only further writes are blocked.
+message AccountUsage {
+  // Scripts enabled, across the account's users.
+  uint32 enabled_scripts = 1;
+  // Sessions open, across the account's users.
+  uint32 open_sessions = 2;
+  // Bytes stored, across the account's users.
+  uint64 total_size = 3;
+}
+
+message GetUsageRequest {}
+
+message GetUsageResponse {
+  // A stable, human-readable identifier of the plan, e.g. "free", "basic".
+  string plan_id = 1;
+  PlanLimits limits = 2;
+  AccountUsage usage = 3;
+}
