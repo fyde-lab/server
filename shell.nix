@@ -17,8 +17,11 @@ pkgs.mkShell {
     rustToolchain
     sccache
 
-    # required by build.rs to compile ../api-protos/*.proto via tonic-prost-build
+    # required by build.rs to compile protos/*.proto via tonic-prost-build
     protobuf
+    # lints protos/ (`buf lint`), and fetches ../sdk's protos from the BSR in
+    # its build.rs
+    buf
 
     # ../sdk is a dev-dependency (used by tests/), and its wreq dependency vendors a
     # patched BoringSSL (btls-sys) that needs these to build — see ../sdk/shell.nix.

@@ -6,15 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `fyde-server` is the Rust gRPC backend for the Fyde project. It's one component of a larger workspace of sibling directories (not a Cargo workspace, just adjacent checkouts under `../`):
 
-- `../api-protos` — protobuf definitions shared across components, also published to the BSR as `buf.build/fyde-lab/api` (this repo consumes the BSR module at build time, not the local checkout, unless `FYDE_PROTO_DIR` says otherwise)
 - `../sdk` — client SDK
 - `../cli` — terminal client
-- `../server` — this repository
+- `../server` — this repository, which also owns the protobuf definitions shared across components, under `protos/` (see Protos below)
 
 ## Commands
 
 ```sh
-cargo build              # build (also regenerates gRPC code by fetching buf.build/fyde-lab/api via buf)
+cargo build              # build (also regenerates gRPC code from protos/)
 cargo test                # run all tests
 cargo test <name>         # run a single test by name (substring match)
 cargo fmt                 # format
@@ -25,11 +24,17 @@ There is no separate integration test suite; unit tests live inline in each modu
 
 Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. It connects to the Postgres database at `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`), creating it if it doesn't exist. Log verbosity comes from `RUST_LOG` (`EnvFilter` directives, default `info`, e.g. `RUST_LOG=fyde_server=debug,info`) and the format from `LOG_FORMAT` (`text`, the default, or `json` for one object per line) — see the Logging section below.
 
-The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files, and `buf` (on `PATH`) is required for `build.rs` to fetch them from the BSR — `cargo build` needs network access to `buf.build` as a result. Set `FYDE_PROTO_DIR=../api-protos` to build against the local checkout instead (offline, or to try a proto change before it's published to the BSR).
+The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files under `protos/`, and `buf` lints them (`task lint-protos`) and is also needed by `../sdk`'s `build.rs` (a dev-dependency), which fetches its protos from the BSR — building the tests needs network access to `buf.build` as a result.
+
+## Protos
+
+`protos/` holds the protobuf/gRPC service definitions (a single buf module, `protos/buf.yaml`) for every service this server implements, and is the source of truth for every other client: it was the separate `fyde-lab/api-protos` repository until it was moved in here. CI (`.github/workflows/ci.yml`) runs `buf lint` on it, `buf breaking` against the PR's base branch, and on every push to `master` publishes it to the Buf Schema Registry as `buf.build/fyde-lab/api` (with the `BUF_TOKEN` secret), which is where `../sdk` (and through it `../scripts` and `../application`) fetches its protos from. This server, unlike them, compiles `protos/` directly, so a proto change and the server code implementing it land in the same commit.
+
+**Any change under `protos/` must pass `buf lint` (run from `protos/`, or `task lint-protos`) before it's considered done** — fix findings rather than working around them. Breaking changes (`buf breaking`) fail CI on pull requests.
 
 ## Architecture
 
-Protobuf schemas are published to the Buf Schema Registry as `buf.build/fyde-lab/api` (sourced from `../api-protos`; `build.rs` only reads that local checkout when `FYDE_PROTO_DIR` points at it). At build time, `build.rs` shells out to `buf export buf.build/fyde-lab/api` into `OUT_DIR`, then compiles the exported `.proto` files via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
+At build time, `build.rs` compiles the `.proto` files under `protos/` via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
 Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/changelog/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
@@ -66,7 +71,7 @@ Quotas are enforced in `service.rs`, before anything is written, inside the call
 
 ### Administration (`src/domains/admin/`)
 
-The admin API is its own gRPC service, `admin.v1.AdminService` (`buf.build/fyde-lab/api`'s `admin/v1/admin.proto`), deliberately kept apart from the public `users`/`scripts`/`changelog` services: stats, listing/inspecting users (with account, plan and sessions), changing a user's role, deleting a user, listing plans and moving an account to another plan, revoking one session or all of a user's, and listing/unpublishing/deleting any script.
+The admin API is its own gRPC service, `admin.v1.AdminService` (`protos/admin/v1/admin.proto`), deliberately kept apart from the public `users`/`scripts`/`changelog` services: stats, listing/inspecting users (with account, plan and sessions), changing a user's role, deleting a user, listing plans and moving an account to another plan, revoking one session or all of a user's, and listing/unpublishing/deleting any script.
 
 - **Access** is enforced once, in `tools::auth`: on top of the usual session check, every path under `ADMIN_PATH_PREFIXES` (`admin::PATH_PREFIX`) requires the session's user to have `Role::Admin`, re-read from `users` on every call (never cached on the session, so a demotion takes effect on the very next call), failing with `PERMISSION_DENIED` otherwise — before the handler runs. Any RPC added to the service is covered automatically; never add an admin RPC to a public service, and never re-check the role in a handler.
 - `admin` has **no storage of its own**: `DefaultAdminService` validates its input structs (`validator`, in `models.rs`) and orchestrates the other domains' services, each of which got the in-process methods it needs (`UsersService::list`/`stats`/`set_role`/`delete`, `AccountsService::list_by_ids`/`set_plan`/`release_size`/`stats`, `PlansService::list`, `SessionsService::list_by_user`/`revoke_all_for_user`/`count`, `ScriptsService::list_all`/`set_public`/`delete`/`delete_all_for_user`/`stats`, `changelog::Service::delete_all_for_user`/`count`). Those methods' input structs aren't validated in their own domain: `admin` is their only caller and validates first.

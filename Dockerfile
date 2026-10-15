@@ -1,7 +1,6 @@
-# Build context must be the parent directory (the one containing
-# `api-protos/`, `server/` and `sdk/`), since build.rs compiles
-# ../api-protos/*.proto at build time, server's Cargo.toml has a dev-dependency
-# on ../sdk, and this repo has no top-level lockfile tying the three together:
+# Build context must be the parent directory (the one containing `server/`
+# and `sdk/`), since server's Cargo.toml has a dev-dependency on ../sdk, and
+# this repo has no top-level lockfile tying the two together:
 #
 #   docker build -f server/Dockerfile -t fyde-server .
 #
@@ -12,7 +11,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY api-protos ./api-protos
 COPY sdk ./sdk
 COPY server ./server
 

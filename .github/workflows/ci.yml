@@ -9,6 +9,45 @@ permissions:
   contents: read
 
 jobs:
+  # protos/ (formerly the fyde-lab/api-protos repo) is linted, checked for
+  # breaking changes against the PR's base, and published to the BSR as
+  # buf.build/fyde-lab/api, which ../sdk's build.rs fetches its protos from.
+  protos-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # buf breaking reads the base branch from this clone rather than
+          # over https, which it can't authenticate against a private repo.
+          fetch-depth: 0
+
+      - uses: bufbuild/buf-setup-action@v1
+
+      - name: buf lint
+        working-directory: protos
+        run: buf lint
+
+      - name: buf breaking
+        if: github.event_name == 'pull_request'
+        working-directory: protos
+        run: buf breaking --against '../.git#ref=origin/${{ github.event.pull_request.base.ref }},subdir=protos'
+
+  protos-push:
+    needs: protos-lint
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: bufbuild/buf-setup-action@v1
+
+      - name: buf registry login
+        run: echo "${{ secrets.BUF_TOKEN }}" | buf registry login buf.build --token-stdin
+
+      - name: buf push
+        working-directory: protos
+        run: buf push
+
   fmt:
     runs-on: ubuntu-latest
     steps:
@@ -44,7 +83,8 @@ jobs:
 
       # fyde-sdk is a dev-dependency (used by tests/), checked out as a
       # sibling so `../sdk` resolves the same way it does locally (see
-      # ../CLAUDE.md).
+      # ../CLAUDE.md). Its build.rs fetches the protos from the BSR with
+      # `buf`, hence buf-setup-action below.
       - uses: actions/checkout@v4
         with:
           repository: fyde-lab/sdk

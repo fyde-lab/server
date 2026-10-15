@@ -2,7 +2,7 @@ version: '3'
 
 tasks:
   build:
-    desc: Build fyde-server (also regenerates gRPC code from ../api-protos)
+    desc: Build fyde-server (also regenerates gRPC code from protos/)
     cmd: cargo build
 
   run:
@@ -24,3 +24,8 @@ tasks:
   clippy:
     desc: Lint code
     cmd: cargo clippy
+
+  lint-protos:
+    desc: Lint protobuf definitions
+    dir: protos
+    cmd: buf lint

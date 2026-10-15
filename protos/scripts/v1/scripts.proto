@@ -1,0 +1,178 @@
+syntax = "proto3";
+
+package scripts.v1;
+
+// Manages user-authored scripts: creating them, fetching them by id, and
+// enabling/disabling them for the authenticated user. Unlike Documents,
+// script content is not treated as an opaque encrypted blob by the server —
+// scripts can be marked public and shared between users.
+service ScriptsService {
+  // Creates a new script owned by the authenticated user, at version 1.
+  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
+
+  // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
+  // exist.
+  rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
+
+  // Enables `script_id` for the authenticated user. Enabling an
+  // already-enabled script is a no-op.
+  rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
+
+  // Disables `script_id` for the authenticated user. Disabling a script
+  // that isn't enabled is a no-op.
+  rpc DisableScript(DisableScriptRequest) returns (DisableScriptResponse);
+
+  // Updates a script owned by the authenticated user, incrementing its
+  // version. Fails with NOT_FOUND if the script doesn't exist, and
+  // PERMISSION_DENIED if the authenticated user isn't its owner.
+  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
+
+  // Lists the scripts currently enabled for the authenticated user.
+  rpc ListUserScripts(ListUserScriptsRequest) returns (ListUserScriptsResponse);
+
+  // Lists every script marked public, regardless of who owns it or whether
+  // the authenticated user has it enabled.
+  rpc ListPublicScripts(ListPublicScriptsRequest) returns (ListPublicScriptsResponse);
+}
+
+// A single configurable parameter a script declares it needs from the
+// user (e.g. a login username, an API key) before it can run. A script's
+// full set of these is carried as a map on `Script`/`CreateScriptRequest`/
+// `UpdateScriptRequest`, keyed by the parameter's machine name (e.g.
+// "username", "password") as the script itself refers to it.
+message ScriptParameter {
+  // What kind of value this parameter expects, so a client can render the
+  // right form control (text field, number field, toggle) and coerce the
+  // entered value before sending it back to the script.
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_STRING = 1;
+    TYPE_NUMBER = 2;
+    TYPE_BOOLEAN = 3;
+  }
+
+  // Human-readable label for the form control, e.g. "Mot de passe".
+  string label = 1;
+  // Example value shown in the empty form control, e.g. "••••••••".
+  string placeholder = 2;
+  Type type = 3;
+  // Whether the script requires this parameter to be set before it can
+  // run.
+  bool required = 4;
+  // Whether the value is sensitive (e.g. a password) and should be
+  // masked/stored accordingly by the client. Opaque to the server beyond
+  // storage: it never sees the value either way.
+  bool secret = 5;
+}
+
+message Script {
+  // Canonical string form of a UUIDv7, assigned by the server.
+  string id = 1;
+  string name = 2;
+  bool is_public = 3;
+  // Optional icon image, opaque to the server.
+  bytes icon = 4;
+  uint64 version = 5;
+  string script = 6;
+  // Unix timestamp, in seconds, of the last time this script was updated.
+  int64 last_updated = 7;
+  // The script's own description, written by its author for display in a
+  // marketplace listing.
+  string description = 8;
+  // A one-line summary, shorter than `description`, for display where
+  // space is limited (e.g. a marketplace list row).
+  string short_description = 9;
+  // The only hosts (or subdomains of them) this script's HTTP/browser
+  // calls may reach. Empty means unrestricted.
+  repeated string allowed_domains = 11;
+  // What kind of script this is (e.g. "scraper" for every script under
+  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
+  // storage and filtering.
+  string type = 12;
+  // The parameters this script needs from the user before it can run,
+  // keyed by the parameter's machine name.
+  map<string, ScriptParameter> parameters = 13;
+}
+
+message CreateScriptRequest {
+  string name = 1;
+  bool is_public = 2;
+  bytes icon = 3;
+  string script = 4;
+  string description = 5;
+  string short_description = 6;
+  // The only hosts (or subdomains of them) this script's HTTP/browser
+  // calls may reach. Empty means unrestricted.
+  repeated string allowed_domains = 8;
+  // What kind of script this is (e.g. "scraper" for every script under
+  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
+  // storage and filtering.
+  string type = 9;
+  // The parameters this script needs from the user before it can run,
+  // keyed by the parameter's machine name.
+  map<string, ScriptParameter> parameters = 10;
+}
+
+message CreateScriptResponse {
+  Script script = 1;
+}
+
+message FetchScriptRequest {
+  // Canonical string form of a UUIDv7.
+  string id = 1;
+}
+
+message FetchScriptResponse {
+  Script script = 1;
+}
+
+message EnableScriptRequest {
+  // Canonical string form of a UUIDv7.
+  string script_id = 1;
+}
+
+message EnableScriptResponse {}
+
+message DisableScriptRequest {
+  // Canonical string form of a UUIDv7.
+  string script_id = 1;
+}
+
+message DisableScriptResponse {}
+
+message UpdateScriptRequest {
+  // Canonical string form of a UUIDv7.
+  string id = 1;
+  string name = 2;
+  bool is_public = 3;
+  bytes icon = 4;
+  string script = 5;
+  string description = 6;
+  string short_description = 7;
+  // The only hosts (or subdomains of them) this script's HTTP/browser
+  // calls may reach. Empty means unrestricted.
+  repeated string allowed_domains = 9;
+  // What kind of script this is (e.g. "scraper" for every script under
+  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
+  // storage and filtering.
+  string type = 10;
+  // The parameters this script needs from the user before it can run,
+  // keyed by the parameter's machine name.
+  map<string, ScriptParameter> parameters = 11;
+}
+
+message UpdateScriptResponse {
+  Script script = 1;
+}
+
+message ListUserScriptsRequest {}
+
+message ListUserScriptsResponse {
+  repeated Script scripts = 1;
+}
+
+message ListPublicScriptsRequest {}
+
+message ListPublicScriptsResponse {
+  repeated Script scripts = 1;
+}
