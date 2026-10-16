@@ -8,9 +8,9 @@ use tonic::Status;
 use tonic::body::Body;
 use tower::{Layer, Service};
 
-use crate::domains::admin;
 use crate::domains::sessions::{Session, SessionsService};
 use crate::domains::users::{FetchUserById, Role, UsersService};
+use crate::domains::{admin, clients};
 use crate::tools::logging;
 
 /// gRPC method paths exempt from authentication: the four OPAQUE
@@ -31,10 +31,10 @@ const UNAUTHENTICATED_PATHS: [&str; 6] = [
 
 /// gRPC method path prefixes reserved for admins: on top of an active
 /// session, every RPC under one requires the session's user to be a
-/// [`Role::Admin`]. The admin API lives in its own service, apart from the
-/// public ones, precisely so this can be a single prefix check that also
-/// covers any RPC added to it later.
-const ADMIN_PATH_PREFIXES: [&str; 1] = [admin::PATH_PREFIX];
+/// [`Role::Admin`]. Each admin-only API lives in its own service, apart
+/// from the public ones, precisely so this can be a single prefix check per
+/// service that also covers any RPC added to it later.
+const ADMIN_PATH_PREFIXES: [&str; 2] = [admin::PATH_PREFIX, clients::PATH_PREFIX];
 
 /// Authenticates every gRPC call against an active session before it
 /// reaches its handler, and checks calls to the admin API come from an

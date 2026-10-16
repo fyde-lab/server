@@ -1,6 +1,7 @@
 pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod changelog;
+pub(crate) mod clients;
 pub(crate) mod errors;
 pub(crate) mod plans;
 pub(crate) mod scripts;

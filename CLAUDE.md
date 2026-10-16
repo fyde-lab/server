@@ -36,7 +36,7 @@ The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`,
 
 At build time, `build.rs` compiles the `.proto` files under `protos/` via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
 
-Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/changelog/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
+Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/changelog/`, `src/domains/clients/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
 
 - **`models.rs`** — the domain-specific structs (e.g. `ChangelogEntry`, `Session`/`NewSession`, `User`/`NewUser`/`LoggedInUser`) with no logic beyond field definitions and derives. The domain error enum and `Result` alias stay in `mod.rs`, not `models.rs`.
 - **`mod.rs`** — re-exports the domain types from `models.rs`, plus the domain error enum, `Result` alias, and a `Service` trait (`changelog::Service`, `SessionsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
@@ -76,6 +76,12 @@ The admin API is its own gRPC service, `admin.v1.AdminService` (`protos/admin/v1
 - **Access** is enforced once, in `tools::auth`: on top of the usual session check, every path under `ADMIN_PATH_PREFIXES` (`admin::PATH_PREFIX`) requires the session's user to have `Role::Admin`, re-read from `users` on every call (never cached on the session, so a demotion takes effect on the very next call), failing with `PERMISSION_DENIED` otherwise — before the handler runs. Any RPC added to the service is covered automatically; never add an admin RPC to a public service, and never re-check the role in a handler.
 - `admin` has **no storage of its own**: `DefaultAdminService` validates its input structs (`validator`, in `models.rs`) and orchestrates the other domains' services, each of which got the in-process methods it needs (`UsersService::list`/`stats`/`set_role`/`delete`, `AccountsService::list_by_ids`/`set_plan`/`release_size`/`stats`, `PlansService::list`, `SessionsService::list_by_user`/`revoke_all_for_user`/`count`, `ScriptsService::list_all`/`set_public`/`delete`/`delete_all_for_user`/`stats`, `changelog::Service::delete_all_for_user`/`count`). Those methods' input structs aren't validated in their own domain: `admin` is their only caller and validates first.
 - Its own business rule: an admin can neither change its own role nor delete itself (`FAILED_PRECONDITION`), so there's always at least one admin left.
+
+### Clients registry (`src/domains/clients/`)
+
+`clients.v1.ClientsService` (`protos/clients/v1/clients.proto`) is the registry of client applications known to talk to this server: each `Client` has a stable `id` (lowercase ASCII letters, digits and `-`, e.g. `fyde-cli`), a `display_name`, a `source_url` (http(s) only) and a `contact_email`. `ListClients`, `GetClient` (`NOT_FOUND` if unknown) and `SetClient` (an upsert: creates the client or replaces every field of the existing one). The clients that exist today (`fyde-android`, `fyde-ios`, `fyde-desktop`, `fyde-cli`) are seeded by `migrations/0011_create_clients.sql`, like plans, with a placeholder contact address until an admin sets the real one.
+
+Every RPC is **admin-only**: the service is its own gRPC service, and `clients::PATH_PREFIX` is listed in `tools::auth::ADMIN_PATH_PREFIXES` next to `admin::PATH_PREFIX`, so `AuthLayer` refuses non-admins with `PERMISSION_DENIED` before the handler runs. Nothing in the domain re-checks the role.
 
 ### Users service and OPAQUE authentication (`src/domains/users/`, `src/tools/opaque/`)
 

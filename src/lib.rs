@@ -17,6 +17,7 @@ use domains::admin::{self, DefaultAdminService};
 use domains::changelog::{
     self, DefaultService as DefaultChangelogService, PostgresChangelogStorage,
 };
+use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
@@ -96,6 +97,10 @@ async fn serve(
         transactor.clone(),
     ));
 
+    let clients_storage = PostgresClientsStorage::new(pool.clone());
+    let clients_service: Arc<dyn clients::ClientsService> =
+        Arc::new(DefaultClientsService::new(Arc::new(clients_storage)));
+
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
@@ -139,6 +144,7 @@ async fn serve(
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))
+        .add_service(clients::server(clients_service))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await?;
 

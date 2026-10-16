@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package clients.v1;
+
+// The registry of client applications known to talk to this server (the
+// Android, iOS and desktop apps, the CLI, ...), each with who publishes it
+// and where its source lives.
+//
+// Admin-only, like `admin.v1.AdminService`: every RPC here requires an
+// active session, identified by the bearer token carried in the call's
+// `authorization` metadata, whose user has the ROLE_ADMIN role. A call from
+// any other session fails with PERMISSION_DENIED before reaching its
+// handler, and a call without a valid session with UNAUTHENTICATED.
+service ClientsService {
+  // Lists every client, ordered by id.
+  rpc ListClients(ListClientsRequest) returns (ListClientsResponse);
+
+  // Fetches one client. Fails with NOT_FOUND if it doesn't exist.
+  rpc GetClient(GetClientRequest) returns (GetClientResponse);
+
+  // Creates a client, or replaces every field of the existing one with the
+  // same id. Fails with INVALID_ARGUMENT if a field is malformed.
+  rpc SetClient(SetClientRequest) returns (SetClientResponse);
+}
+
+// A client application.
+message Client {
+  // A stable identifier, lowercase ASCII letters, digits and '-', e.g.
+  // "fyde-cli", "fyde-android".
+  string id = 1;
+  // A human-readable name, e.g. "Fyde for Android".
+  string display_name = 2;
+  // Where the client's source code lives, an http(s) URL.
+  string source_url = 3;
+  // The address to reach whoever maintains the client.
+  string contact_email = 4;
+}
+
+message ListClientsRequest {}
+
+message ListClientsResponse {
+  repeated Client clients = 1;
+}
+
+message GetClientRequest {
+  string id = 1;
+}
+
+message GetClientResponse {
+  Client client = 1;
+}
+
+message SetClientRequest {
+  Client client = 1;
+}
+
+message SetClientResponse {}
