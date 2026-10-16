@@ -33,7 +33,16 @@ validator = { version = "0.20.0", features = ["derive"] }
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
+anyhow = "1.0.104"
+# Only used by the `tests/` end-to-end suite (see `tests/common/mod.rs`),
+# which drives a real server started by `spawn_test_server` through the
+# real client SDK.
 fyde-sdk = { path = "../sdk" }
 lopdf = "0.39"
 mockall = "0.15.0"
+# Only used to force the `tests/` end-to-end suite to run serially (see
+# `tests/common/mod.rs` and CLAUDE.md's "must run serially" note) — its lock
+# is filesystem-based, so it serializes across the separate test binaries
+# `tests/` compiles into, not just threads within one binary.
+serial_test = "3.2.0"
 tempfile = "3.14.0"

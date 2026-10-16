@@ -221,10 +221,10 @@ impl Drop for TestServer {
 /// Starts a real server, backed by a private throwaway Postgres database
 /// (see [`tools::postgres::TestDatabase`], `fyde-test-<random>` on the
 /// server `TEST_DATABASE_URL` points at), on an OS-assigned localhost port.
-/// For `../sdk`'s end-to-end tests (`../sdk/tests/`), which drive a full
-/// server — auth middleware, real Postgres storage, real OPAQUE crypto —
-/// over the network through `fyde-sdk`, rather than in-process against a
-/// bare `Service` impl.
+/// For the end-to-end tests under `tests/`, which drive a full server —
+/// auth middleware, real Postgres storage, real OPAQUE crypto — over the
+/// network through `fyde-sdk`, rather than in-process against a bare
+/// `Service` impl.
 ///
 /// Runs on its own dedicated OS thread with its own `tokio` runtime rather
 /// than being spawned onto the caller's: `#[tokio::test]` tears down its
