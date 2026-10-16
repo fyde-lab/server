@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
 use crate::domains::accounts::{self, AccountsError, AccountsService};
+use crate::domains::attributes::{self, AttributesService};
 use crate::domains::changelog;
 use crate::domains::plans::{Plan, PlansService};
 use crate::domains::scripts::{self, ScriptsError, ScriptsPage, ScriptsService};
@@ -46,10 +47,12 @@ pub struct DefaultAdminService {
     sessions: Arc<dyn SessionsService>,
     scripts: Arc<dyn ScriptsService>,
     changelog: Arc<dyn changelog::Service>,
+    attributes: Arc<dyn AttributesService>,
     transactor: Arc<dyn Transactor>,
 }
 
 impl DefaultAdminService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         users: Arc<dyn UsersService>,
         accounts: Arc<dyn AccountsService>,
@@ -57,6 +60,7 @@ impl DefaultAdminService {
         sessions: Arc<dyn SessionsService>,
         scripts: Arc<dyn ScriptsService>,
         changelog: Arc<dyn changelog::Service>,
+        attributes: Arc<dyn AttributesService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -66,6 +70,7 @@ impl DefaultAdminService {
             sessions,
             scripts,
             changelog,
+            attributes,
             transactor,
         }
     }
@@ -278,6 +283,12 @@ impl AdminService for DefaultAdminService {
                     .map_err(storage_err(format!(
                         "failed to delete the changelog entries of user {user_id}"
                     )))?;
+                self.attributes
+                    .delete_all_for_user(attributes::DeleteUserAttributes { user_id })
+                    .await
+                    .map_err(storage_err(format!(
+                        "failed to delete the attributes of user {user_id}"
+                    )))?;
                 self.users
                     .delete(users::DeleteUser { user_id })
                     .await
@@ -429,6 +440,7 @@ impl AdminService for DefaultAdminService {
 mod tests {
     use super::*;
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
+    use crate::domains::attributes::MockAttributesService;
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::plans::{FakePlan, MockPlansService};
     use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
@@ -447,6 +459,7 @@ mod tests {
         sessions: MockSessionsService,
         scripts: MockScriptsService,
         changelog: MockChangelogService,
+        attributes: MockAttributesService,
     }
 
     impl Mocks {
@@ -458,6 +471,7 @@ mod tests {
                 sessions: MockSessionsService::new(),
                 scripts: MockScriptsService::new(),
                 changelog: MockChangelogService::new(),
+                attributes: MockAttributesService::new(),
             }
         }
 
@@ -469,6 +483,7 @@ mod tests {
                 Arc::new(self.sessions),
                 Arc::new(self.scripts),
                 Arc::new(self.changelog),
+                Arc::new(self.attributes),
                 transactor,
             )
         }
@@ -836,6 +851,12 @@ mod tests {
             .with(eq(changelog::DeleteUserEntries { user_id }))
             .times(1)
             .return_once(|_| Ok(12));
+        mocks
+            .attributes
+            .expect_delete_all_for_user()
+            .with(eq(attributes::DeleteUserAttributes { user_id }))
+            .times(1)
+            .return_once(|_| Ok(3));
         mocks
             .users
             .expect_delete()

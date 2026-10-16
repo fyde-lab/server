@@ -14,6 +14,7 @@ use tower_http::trace::TraceLayer;
 
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
+use domains::attributes::{self, DefaultAttributesService, PostgresAttributesStorage};
 use domains::changelog::{
     self, DefaultService as DefaultChangelogService, PostgresChangelogStorage,
 };
@@ -102,6 +103,14 @@ async fn serve(
     let clients_service: Arc<dyn clients::ClientsService> =
         Arc::new(DefaultClientsService::new(Arc::new(clients_storage)));
 
+    let attributes_storage = PostgresAttributesStorage::new(pool.clone());
+    let attributes_service: Arc<dyn attributes::AttributesService> =
+        Arc::new(DefaultAttributesService::new(
+            Arc::new(attributes_storage),
+            uuid_provider.clone(),
+            transactor.clone(),
+        ));
+
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
@@ -126,6 +135,7 @@ async fn serve(
         sessions_service.clone(),
         scripts_service.clone(),
         changelog_service.clone(),
+        attributes_service.clone(),
         transactor,
     ));
 
@@ -150,6 +160,7 @@ async fn serve(
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
         .add_service(usage::server(usage_service))
+        .add_service(attributes::server(attributes_service))
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))
