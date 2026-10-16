@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{Result, Script, ScriptSettings, ScriptsError};
+use super::{Result, Script, ScriptMetadata, ScriptSettings, ScriptsCursor, ScriptsError};
 
 fn storage_err(err: impl std::fmt::Display) -> ScriptsError {
     ScriptsError::Storage(err.to_string())
@@ -69,12 +69,26 @@ pub trait ScriptsStorage: Send + Sync {
     /// Persists a fully-formed script over the row matching its id.
     async fn update(&self, script: &Script) -> Result<()>;
 
-    /// Lists the scripts currently enabled for `user_id`, most recently
-    /// enabled first.
-    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
+    /// Lists the metadata of up to `limit` of the scripts currently enabled
+    /// for `user_id`, most recently enabled first, starting right after
+    /// `after` (from the first one if `None`). Each comes with the cursor
+    /// resuming right after it.
+    async fn list_enabled(
+        &self,
+        user_id: Uuid,
+        after: Option<ScriptsCursor>,
+        limit: u32,
+    ) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>>;
 
-    /// Lists every script marked public, most recently updated first.
-    async fn list_public(&self) -> Result<Vec<Script>>;
+    /// Lists the metadata of up to `limit` of the scripts marked public,
+    /// most recently updated first, starting right after `after` (from the
+    /// first one if `None`). Each comes with the cursor resuming right
+    /// after it.
+    async fn list_public(
+        &self,
+        after: Option<ScriptsCursor>,
+        limit: u32,
+    ) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>>;
 
     /// Lists up to `limit` scripts, public or not, after skipping `offset`,
     /// most recently updated first. Returns them alongside how many scripts
@@ -221,21 +235,38 @@ impl ScriptsStorage for PostgresScriptsStorage {
         Ok(())
     }
 
-    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
+    async fn list_enabled(
+        &self,
+        user_id: Uuid,
+        after: Option<ScriptsCursor>,
+        limit: u32,
+    ) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>> {
         let mut conn = self.connection().await?;
+        let (after_secs, after_id) = cursor_binds(after)?;
+        // `scripts.id` breaks ties between scripts enabled within the same
+        // second, so pages never overlap.
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.user_id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.script, scripts.settings, scripts.checksum, scripts.last_updated, scripts.type \
+            "SELECT scripts.id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.settings, scripts.last_updated, scripts.type, user_scripts.enabled_at AS sorted_at \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = $1 \
-             ORDER BY user_scripts.enabled_at DESC",
+             AND ($2::BIGINT IS NULL OR (user_scripts.enabled_at, scripts.id) < ($2::BIGINT, $3::UUID)) \
+             ORDER BY user_scripts.enabled_at DESC, scripts.id DESC \
+             LIMIT $4",
         )
         .bind(user_id)
+        .bind(after_secs)
+        .bind(after_id)
+        .bind(i64::from(limit))
         .fetch_all(&mut *conn)
         .await
-        .map_err(storage_err)?;
+        .map_err(|err| {
+            ScriptsError::Storage(format!(
+                "failed to list the scripts enabled for user {user_id}: {err}"
+            ))
+        })?;
 
-        rows.into_iter().map(row_to_script).collect()
+        rows.into_iter().map(row_to_listed_metadata).collect()
     }
 
     async fn update(&self, script: &Script) -> Result<()> {
@@ -262,19 +293,31 @@ impl ScriptsStorage for PostgresScriptsStorage {
         Ok(())
     }
 
-    async fn list_public(&self) -> Result<Vec<Script>> {
+    async fn list_public(
+        &self,
+        after: Option<ScriptsCursor>,
+        limit: u32,
+    ) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>> {
         let mut conn = self.connection().await?;
+        let (after_secs, after_id) = cursor_binds(after)?;
+        // `id` breaks ties between scripts updated within the same second,
+        // so pages never overlap.
         let rows = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon, version, script, settings, checksum, last_updated, type \
+            "SELECT id, name, description, short_description, is_public, icon, version, settings, last_updated, type, last_updated AS sorted_at \
              FROM scripts \
              WHERE is_public = TRUE \
-             ORDER BY last_updated DESC",
+             AND ($1::BIGINT IS NULL OR (last_updated, id) < ($1::BIGINT, $2::UUID)) \
+             ORDER BY last_updated DESC, id DESC \
+             LIMIT $3",
         )
+        .bind(after_secs)
+        .bind(after_id)
+        .bind(i64::from(limit))
         .fetch_all(&mut *conn)
         .await
-        .map_err(storage_err)?;
+        .map_err(|err| ScriptsError::Storage(format!("failed to list public scripts: {err}")))?;
 
-        rows.into_iter().map(row_to_script).collect()
+        rows.into_iter().map(row_to_listed_metadata).collect()
     }
 
     async fn list_all(&self, offset: u64, limit: u32) -> Result<(Vec<Script>, u64)> {
@@ -403,6 +446,40 @@ fn row_to_script(row: sqlx::postgres::PgRow) -> Result<Script> {
     })
 }
 
+/// Splits an optional [`ScriptsCursor`] into the two nullable binds a
+/// paginated listing's `WHERE` clause compares against.
+fn cursor_binds(cursor: Option<ScriptsCursor>) -> Result<(Option<i64>, Option<Uuid>)> {
+    Ok(match cursor {
+        Some(cursor) => (Some(to_unix_secs(cursor.sorted_at)?), Some(cursor.id)),
+        None => (None, None),
+    })
+}
+
+/// Maps a paginated listing's row — every [`ScriptMetadata`] column plus
+/// `sorted_at`, the column it's sorted by — to the metadata and the cursor
+/// resuming right after it.
+fn row_to_listed_metadata(row: sqlx::postgres::PgRow) -> Result<(ScriptMetadata, ScriptsCursor)> {
+    let version: i64 = row.try_get("version").map_err(storage_err)?;
+    let settings: String = row.try_get("settings").map_err(storage_err)?;
+    let metadata = ScriptMetadata {
+        id: row.try_get("id").map_err(storage_err)?,
+        name: row.try_get("name").map_err(storage_err)?,
+        description: row.try_get("description").map_err(storage_err)?,
+        short_description: row.try_get("short_description").map_err(storage_err)?,
+        is_public: row.try_get("is_public").map_err(storage_err)?,
+        icon: row.try_get("icon").map_err(storage_err)?,
+        version: version as u64,
+        settings: from_settings_json(&settings)?,
+        last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
+        r#type: row.try_get("type").map_err(storage_err)?,
+    };
+    let cursor = ScriptsCursor {
+        sorted_at: from_unix_secs(row.try_get("sorted_at").map_err(storage_err)?),
+        id: metadata.id,
+    };
+    Ok((metadata, cursor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +527,27 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// The metadata a listing returns for `script`.
+    fn metadata(script: &Script) -> ScriptMetadata {
+        ScriptMetadata {
+            id: script.id,
+            name: script.name.clone(),
+            description: script.description.clone(),
+            short_description: script.short_description.clone(),
+            is_public: script.is_public,
+            icon: script.icon.clone(),
+            version: script.version,
+            settings: script.settings.clone(),
+            last_updated: script.last_updated,
+            r#type: script.r#type.clone(),
+        }
+    }
+
+    /// Just the metadata of a listing's results, dropping their cursors.
+    fn metadatas(listed: Vec<(ScriptMetadata, ScriptsCursor)>) -> Vec<ScriptMetadata> {
+        listed.into_iter().map(|(metadata, _)| metadata).collect()
     }
 
     async fn is_enabled(pool: &PgPool, user_id: Uuid, script_id: Uuid) -> bool {
@@ -652,9 +750,48 @@ mod tests {
             .await
             .unwrap();
 
-        let listed = storage.list_enabled(user_id).await.unwrap();
+        let listed = storage.list_enabled(user_id, None, 10).await.unwrap();
 
-        assert_eq!(listed, vec![enabled_script]);
+        assert_eq!(
+            listed,
+            vec![(
+                metadata(&enabled_script),
+                ScriptsCursor {
+                    sorted_at: from_unix_secs(1_700_000_000),
+                    id: enabled_script.id,
+                }
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_through_the_scripts_enabled_for_a_user_most_recently_enabled_first() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let first = script(Uuid::now_v7(), user_id);
+        let second = script(Uuid::now_v7(), user_id);
+        let third = script(Uuid::now_v7(), user_id);
+        for (script, enabled_at) in [
+            (&first, 1_700_000_000),
+            (&second, 1_700_000_100),
+            (&third, 1_700_000_100),
+        ] {
+            storage.insert(script).await.unwrap();
+            storage
+                .enable(user_id, script.id, from_unix_secs(enabled_at))
+                .await
+                .unwrap();
+        }
+
+        let page = storage.list_enabled(user_id, None, 2).await.unwrap();
+        let after = page.last().unwrap().1;
+        let next_page = storage.list_enabled(user_id, Some(after), 2).await.unwrap();
+
+        // `second` and `third` were enabled within the same second: the
+        // larger (later UUIDv7) id comes first.
+        assert_eq!(metadatas(page), vec![metadata(&third), metadata(&second)]);
+        assert_eq!(metadatas(next_page), vec![metadata(&first)]);
     }
 
     #[tokio::test]
@@ -701,7 +838,7 @@ mod tests {
         let user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
 
-        let listed = storage.list_enabled(user_id).await.unwrap();
+        let listed = storage.list_enabled(user_id, None, 10).await.unwrap();
 
         assert_eq!(listed, vec![]);
     }
@@ -717,16 +854,49 @@ mod tests {
         storage.insert(&public_script).await.unwrap();
         storage.insert(&private_script).await.unwrap();
 
-        let listed = storage.list_public().await.unwrap();
+        let listed = storage.list_public(None, 10).await.unwrap();
 
-        assert_eq!(listed, vec![public_script]);
+        assert_eq!(metadatas(listed), vec![metadata(&public_script)]);
+    }
+
+    #[tokio::test]
+    async fn pages_through_the_public_scripts_most_recently_updated_first() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let public = |last_updated| {
+            let mut script = script(Uuid::now_v7(), user_id);
+            script.is_public = true;
+            script.last_updated = from_unix_secs(last_updated);
+            script
+        };
+        let oldest = public(1_700_000_000);
+        let newest = public(1_700_000_200);
+        let middle = public(1_700_000_100);
+        for script in [&oldest, &newest, &middle] {
+            storage.insert(script).await.unwrap();
+        }
+
+        let page = storage.list_public(None, 2).await.unwrap();
+        let after = page.last().unwrap().1;
+        let next_page = storage.list_public(Some(after), 2).await.unwrap();
+
+        assert_eq!(
+            after,
+            ScriptsCursor {
+                sorted_at: middle.last_updated,
+                id: middle.id,
+            }
+        );
+        assert_eq!(metadatas(page), vec![metadata(&newest), metadata(&middle)]);
+        assert_eq!(metadatas(next_page), vec![metadata(&oldest)]);
     }
 
     #[tokio::test]
     async fn listing_public_scripts_with_none_returns_empty() {
         let (storage, _pool) = storage().await;
 
-        let listed = storage.list_public().await.unwrap();
+        let listed = storage.list_public(None, 10).await.unwrap();
 
         assert_eq!(listed, vec![]);
     }

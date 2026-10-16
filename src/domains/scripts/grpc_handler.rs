@@ -5,7 +5,10 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
-use super::{NewScript, Script, ScriptSettings, ScriptsError, ScriptsService, UpdateScript};
+use super::{
+    ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptSettings,
+    ScriptsError, ScriptsService, UpdateScript,
+};
 use crate::tools::auth;
 
 pub mod proto {
@@ -189,38 +192,65 @@ impl ScriptsServiceTrait for GrpcService {
         }))
     }
 
-    /// Lists the scripts currently enabled for the authenticated user.
+    /// Lists the metadata of the scripts currently enabled for the
+    /// authenticated user, a page at a time.
     async fn list_user_scripts(
         &self,
         request: Request<ListUserScriptsRequest>,
     ) -> Result<Response<ListUserScriptsResponse>, Status> {
         let user_id = auth::session(&request)?.user_id();
+        let request = request.into_inner();
 
-        let scripts = self.service.list_enabled(user_id).await.map_err(|err| {
-            tracing::error!(error = %err, %user_id, "failed to list enabled scripts");
-            Status::internal("failed to list scripts")
-        })?;
+        let page = self
+            .service
+            .list_enabled(ListUserScripts {
+                user_id,
+                page_size: request.page_size,
+                page_token: request.page_token,
+            })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
+                err => {
+                    tracing::error!(error = %err, %user_id, "failed to list enabled scripts");
+                    Status::internal("failed to list scripts")
+                }
+            })?;
 
         Ok(Response::new(ListUserScriptsResponse {
-            scripts: scripts.into_iter().map(Into::into).collect(),
+            scripts: page.scripts.into_iter().map(Into::into).collect(),
+            next_page_token: page.next_page_token.unwrap_or_default(),
         }))
     }
 
-    /// Lists every script marked public, regardless of who owns it or
-    /// whether the authenticated user has it enabled.
+    /// Lists the metadata of every script marked public, regardless of who
+    /// owns it or whether the authenticated user has it enabled, a page at
+    /// a time.
     async fn list_public_scripts(
         &self,
         request: Request<ListPublicScriptsRequest>,
     ) -> Result<Response<ListPublicScriptsResponse>, Status> {
         auth::session(&request)?;
+        let request = request.into_inner();
 
-        let scripts = self.service.list_public().await.map_err(|err| {
-            tracing::error!(error = %err, "failed to list public scripts");
-            Status::internal("failed to list scripts")
-        })?;
+        let page = self
+            .service
+            .list_public(ListPublicScripts {
+                page_size: request.page_size,
+                page_token: request.page_token,
+            })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
+                err => {
+                    tracing::error!(error = %err, "failed to list public scripts");
+                    Status::internal("failed to list scripts")
+                }
+            })?;
 
         Ok(Response::new(ListPublicScriptsResponse {
-            scripts: scripts.into_iter().map(Into::into).collect(),
+            scripts: page.scripts.into_iter().map(Into::into).collect(),
+            next_page_token: page.next_page_token.unwrap_or_default(),
         }))
     }
 }
@@ -251,6 +281,33 @@ impl From<Script> for proto::Script {
             allowed_domains: script.allowed_domains().to_vec(),
             r#type: script.r#type().to_string(),
             parameters: parameters_into_proto(script.parameters()),
+        }
+    }
+}
+
+impl From<ScriptMetadata> for proto::ScriptMetadata {
+    fn from(metadata: ScriptMetadata) -> Self {
+        let last_updated = metadata
+            .last_updated()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        Self {
+            id: metadata.id().to_string(),
+            name: metadata.name().to_string(),
+            is_public: metadata.is_public(),
+            icon: metadata
+                .icon()
+                .map(|icon| icon.to_vec())
+                .unwrap_or_default(),
+            version: metadata.version(),
+            last_updated,
+            description: metadata.description().to_string(),
+            short_description: metadata.short_description().to_string(),
+            allowed_domains: metadata.allowed_domains().to_vec(),
+            r#type: metadata.r#type().to_string(),
+            parameters: parameters_into_proto(metadata.parameters()),
         }
     }
 }
@@ -665,7 +722,7 @@ mod tests {
         enable_request.extensions_mut().insert(session.clone());
         grpc.enable_script(enable_request).await.unwrap();
 
-        let mut list_request = Request::new(ListUserScriptsRequest {});
+        let mut list_request = Request::new(ListUserScriptsRequest::default());
         list_request.extensions_mut().insert(session);
         let listed = grpc
             .list_user_scripts(list_request)
@@ -718,7 +775,7 @@ mod tests {
         private_request.extensions_mut().insert(session.clone());
         grpc.create_script(private_request).await.unwrap();
 
-        let mut list_request = Request::new(ListPublicScriptsRequest {});
+        let mut list_request = Request::new(ListPublicScriptsRequest::default());
         list_request.extensions_mut().insert(session);
         let listed = grpc
             .list_public_scripts(list_request)
@@ -732,12 +789,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_through_the_public_scripts() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        for name in ["First", "Second", "Third"] {
+            let mut create_request = Request::new(CreateScriptRequest {
+                name: name.to_string(),
+                is_public: true,
+                icon: vec![],
+                script: "echo hello".to_string(),
+                description: String::new(),
+                short_description: String::new(),
+                allowed_domains: Vec::new(),
+                r#type: "parser".to_string(),
+                parameters: Default::default(),
+            });
+            create_request.extensions_mut().insert(session.clone());
+            grpc.create_script(create_request).await.unwrap();
+        }
+
+        let mut listed = Vec::new();
+        let mut page_token = String::new();
+        let mut pages = 0;
+        loop {
+            let mut list_request = Request::new(ListPublicScriptsRequest {
+                page_size: 2,
+                page_token,
+            });
+            list_request.extensions_mut().insert(session.clone());
+            let page = grpc
+                .list_public_scripts(list_request)
+                .await
+                .unwrap()
+                .into_inner();
+            pages += 1;
+            listed.extend(page.scripts.into_iter().map(|script| script.name));
+            if page.next_page_token.is_empty() {
+                break;
+            }
+            page_token = page.next_page_token;
+        }
+
+        listed.sort();
+        assert_eq!(listed, vec!["First", "Second", "Third"]);
+        assert_eq!(pages, 2);
+    }
+
+    #[tokio::test]
+    async fn listing_public_scripts_with_a_malformed_page_token_is_rejected() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut list_request = Request::new(ListPublicScriptsRequest {
+            page_size: 0,
+            page_token: "not-a-token".to_string(),
+        });
+        list_request.extensions_mut().insert(session);
+        let err = grpc.list_public_scripts(list_request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn listing_public_scripts_with_none_returns_empty() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
 
-        let mut list_request = Request::new(ListPublicScriptsRequest {});
+        let mut list_request = Request::new(ListPublicScriptsRequest::default());
         list_request.extensions_mut().insert(session);
         let listed = grpc
             .list_public_scripts(list_request)
@@ -886,7 +1008,7 @@ mod tests {
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
 
-        let mut list_request = Request::new(ListUserScriptsRequest {});
+        let mut list_request = Request::new(ListUserScriptsRequest::default());
         list_request.extensions_mut().insert(session);
         let listed = grpc
             .list_user_scripts(list_request)

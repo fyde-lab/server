@@ -4,12 +4,13 @@ mod service;
 mod storage_postgres;
 
 pub use grpc_handler::server;
-#[cfg(test)]
-pub(crate) use models::FakeScript;
 pub use models::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListScripts, NewScript, Script,
-    ScriptSettings, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
+    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptSettings,
+    ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
 };
+#[cfg(test)]
+pub(crate) use models::{FakeScript, FakeScriptMetadata};
 pub use service::DefaultScriptsService;
 pub use storage_postgres::PostgresScriptsStorage;
 
@@ -67,12 +68,17 @@ pub trait ScriptsService: Send + Sync {
     /// and [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner.
     async fn update(&self, update: UpdateScript) -> Result<Script>;
 
-    /// Lists the scripts currently enabled for `user_id`.
-    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>>;
+    /// Lists the metadata of the scripts currently enabled for
+    /// `input.user_id`, most recently enabled first, a page at a time.
+    /// Fails with [`ScriptsError::InvalidInput`] if `input.page_token`
+    /// isn't one a previous page returned.
+    async fn list_enabled(&self, input: ListUserScripts) -> Result<ScriptMetadataPage>;
 
-    /// Lists every script marked public, regardless of who owns it or
-    /// whether the caller has it enabled.
-    async fn list_public(&self) -> Result<Vec<Script>>;
+    /// Lists the metadata of every script marked public, regardless of who
+    /// owns it or whether the caller has it enabled, most recently updated
+    /// first, a page at a time. Fails with [`ScriptsError::InvalidInput`]
+    /// if `input.page_token` isn't one a previous page returned.
+    async fn list_public(&self, input: ListPublicScripts) -> Result<ScriptMetadataPage>;
 
     /// Lists every script, public or not, most recently updated first, a
     /// page at a time — see [`ListScripts`].

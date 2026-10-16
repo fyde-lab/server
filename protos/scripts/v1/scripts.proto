@@ -27,11 +27,15 @@ service ScriptsService {
   // PERMISSION_DENIED if the authenticated user isn't its owner.
   rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
 
-  // Lists the scripts currently enabled for the authenticated user.
+  // Lists the scripts currently enabled for the authenticated user, most
+  // recently enabled first, a page at a time. Only their metadata is
+  // returned: fetch a script with FetchScript for its content.
   rpc ListUserScripts(ListUserScriptsRequest) returns (ListUserScriptsResponse);
 
   // Lists every script marked public, regardless of who owns it or whether
-  // the authenticated user has it enabled.
+  // the authenticated user has it enabled, most recently updated first, a
+  // page at a time. Only their metadata is returned: fetch a script with
+  // FetchScript for its content.
   rpc ListPublicScripts(ListPublicScriptsRequest) returns (ListPublicScriptsResponse);
 }
 
@@ -74,6 +78,39 @@ message Script {
   bytes icon = 4;
   uint64 version = 5;
   string script = 6;
+  // Unix timestamp, in seconds, of the last time this script was updated.
+  int64 last_updated = 7;
+  // The script's own description, written by its author for display in a
+  // marketplace listing.
+  string description = 8;
+  // A one-line summary, shorter than `description`, for display where
+  // space is limited (e.g. a marketplace list row).
+  string short_description = 9;
+  // The only hosts (or subdomains of them) this script's HTTP/browser
+  // calls may reach. Empty means unrestricted.
+  repeated string allowed_domains = 11;
+  // What kind of script this is (e.g. "scraper" for every script under
+  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
+  // storage and filtering.
+  string type = 12;
+  // The parameters this script needs from the user before it can run,
+  // keyed by the parameter's machine name.
+  map<string, ScriptParameter> parameters = 13;
+}
+
+// Everything about a script but its content (`Script.script`), as returned
+// by the listings. Its fields keep `Script`'s numbers.
+message ScriptMetadata {
+  reserved 6;
+  reserved "script";
+
+  // Canonical string form of a UUIDv7, assigned by the server.
+  string id = 1;
+  string name = 2;
+  bool is_public = 3;
+  // Optional icon image, opaque to the server.
+  bytes icon = 4;
+  uint64 version = 5;
   // Unix timestamp, in seconds, of the last time this script was updated.
   int64 last_updated = 7;
   // The script's own description, written by its author for display in a
@@ -165,14 +202,34 @@ message UpdateScriptResponse {
   Script script = 1;
 }
 
-message ListUserScriptsRequest {}
-
-message ListUserScriptsResponse {
-  repeated Script scripts = 1;
+message ListUserScriptsRequest {
+  // How many scripts to return at most, from 1 to 50. 0 means the default,
+  // 20; anything above 50 is treated as 50.
+  uint32 page_size = 1;
+  // Optional. The `next_page_token` of the previous page, to list the page
+  // after it. Empty for the first page.
+  string page_token = 2;
 }
 
-message ListPublicScriptsRequest {}
+message ListUserScriptsResponse {
+  repeated ScriptMetadata scripts = 1;
+  // The token to pass as `page_token` for the next page. Empty when this is
+  // the last page.
+  string next_page_token = 2;
+}
+
+message ListPublicScriptsRequest {
+  // How many scripts to return at most, from 1 to 50. 0 means the default,
+  // 20; anything above 50 is treated as 50.
+  uint32 page_size = 1;
+  // Optional. The `next_page_token` of the previous page, to list the page
+  // after it. Empty for the first page.
+  string page_token = 2;
+}
 
 message ListPublicScriptsResponse {
-  repeated Script scripts = 1;
+  repeated ScriptMetadata scripts = 1;
+  // The token to pass as `page_token` for the next page. Empty when this is
+  // the last page.
+  string next_page_token = 2;
 }

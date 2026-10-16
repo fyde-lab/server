@@ -182,6 +182,115 @@ impl Script {
     }
 }
 
+/// Everything about a [`Script`] but its content (and checksum), as
+/// returned by the paginated listings
+/// ([`super::ScriptsService::list_enabled`]/[`super::ScriptsService::list_public`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptMetadata {
+    pub(super) id: Uuid,
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) short_description: String,
+    pub(super) is_public: bool,
+    pub(super) icon: Option<Vec<u8>>,
+    pub(super) version: u64,
+    pub(super) settings: ScriptSettings,
+    pub(super) last_updated: SystemTime,
+    /// See [`Script::type`].
+    pub(super) r#type: String,
+}
+
+impl ScriptMetadata {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// See [`Script::short_description`].
+    pub fn short_description(&self) -> &str {
+        &self.short_description
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.is_public
+    }
+
+    pub fn icon(&self) -> Option<&[u8]> {
+        self.icon.as_deref()
+    }
+
+    /// See [`Script::allowed_domains`].
+    pub fn allowed_domains(&self) -> &[String] {
+        &self.settings.allowed_domains
+    }
+
+    /// See [`Script::parameters`].
+    pub fn parameters(&self) -> &HashMap<String, ScriptParameter> {
+        &self.settings.parameters
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn last_updated(&self) -> SystemTime {
+        self.last_updated
+    }
+
+    pub fn r#type(&self) -> &str {
+        &self.r#type
+    }
+}
+
+/// Where a page of a paginated listing resumes: right after the script
+/// `id`, which sorted at `sorted_at` (when it was enabled, for
+/// [`super::ScriptsService::list_enabled`], or last updated, for
+/// [`super::ScriptsService::list_public`]). `id` breaks ties between
+/// scripts sorted at the same second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptsCursor {
+    pub sorted_at: SystemTime,
+    pub id: Uuid,
+}
+
+/// Input to [`super::ScriptsService::list_enabled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListUserScripts {
+    pub user_id: Uuid,
+    /// How many scripts to return at most. 0 means the default.
+    pub page_size: u32,
+    /// The [`ScriptMetadataPage::next_page_token`] of the previous page, or
+    /// empty for the first page.
+    pub page_token: String,
+}
+
+/// Input to [`super::ScriptsService::list_public`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPublicScripts {
+    /// How many scripts to return at most. 0 means the default.
+    pub page_size: u32,
+    /// The [`ScriptMetadataPage::next_page_token`] of the previous page, or
+    /// empty for the first page.
+    pub page_token: String,
+}
+
+/// A page of scripts returned by [`super::ScriptsService::list_enabled`]/
+/// [`super::ScriptsService::list_public`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptMetadataPage {
+    pub scripts: Vec<ScriptMetadata>,
+    /// The token listing the page after this one, or `None` when this is
+    /// the last page.
+    pub next_page_token: Option<String>,
+}
+
 /// A new script to be created by the scripts service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScript {
@@ -378,6 +487,53 @@ impl FakeScript {
     }
 }
 
+/// Builds a [`ScriptMetadata`] filled with random-but-plausible data,
+/// overridable field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeScriptMetadata {
+    metadata: ScriptMetadata,
+}
+
+#[cfg(test)]
+impl FakeScriptMetadata {
+    pub(crate) fn new() -> Self {
+        let script = FakeScript::new().build();
+        Self {
+            metadata: ScriptMetadata {
+                id: script.id,
+                name: script.name,
+                description: script.description,
+                short_description: script.short_description,
+                is_public: script.is_public,
+                icon: script.icon,
+                version: script.version,
+                settings: script.settings,
+                last_updated: script.last_updated,
+                r#type: script.r#type,
+            },
+        }
+    }
+
+    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+        self.metadata.id = id;
+        self
+    }
+
+    pub(crate) fn with_is_public(mut self, is_public: bool) -> Self {
+        self.metadata.is_public = is_public;
+        self
+    }
+
+    pub(crate) fn with_last_updated(mut self, last_updated: SystemTime) -> Self {
+        self.metadata.last_updated = last_updated;
+        self
+    }
+
+    pub(crate) fn build(self) -> ScriptMetadata {
+        self.metadata
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +566,23 @@ mod tests {
         assert!(!script.name.is_empty());
         assert!(!script.script.is_empty());
         assert_eq!(script.version, 1);
+    }
+
+    #[test]
+    fn fake_script_metadata_overrides_defaults() {
+        let id = Uuid::now_v7();
+        let last_updated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        let metadata = FakeScriptMetadata::new()
+            .with_id(id)
+            .with_is_public(true)
+            .with_last_updated(last_updated)
+            .build();
+
+        assert_eq!(metadata.id, id);
+        assert!(metadata.is_public);
+        assert_eq!(metadata.last_updated, last_updated);
+        assert!(!metadata.name.is_empty());
     }
 
     #[test]

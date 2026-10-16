@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -9,9 +10,10 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListScripts, NewScript, Result,
-    Script, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility,
-    UpdateScript, storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
+    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
+    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
+    storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -47,6 +49,71 @@ fn validate_script_type(script_type: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// How many scripts a listing page holds when the caller doesn't say.
+const DEFAULT_PAGE_SIZE: u32 = 20;
+
+/// The most scripts a listing page holds, whatever the caller asks for:
+/// a listing carries every script's icon, so a page has to stay small
+/// enough for the client to decode (tonic's default limit is 4 MiB).
+const MAX_PAGE_SIZE: u32 = 50;
+
+/// The page size a listing asking for `page_size` gets: [`DEFAULT_PAGE_SIZE`]
+/// for 0, at most [`MAX_PAGE_SIZE`].
+fn page_limit(page_size: u32) -> u32 {
+    match page_size {
+        0 => DEFAULT_PAGE_SIZE,
+        page_size => page_size.min(MAX_PAGE_SIZE),
+    }
+}
+
+/// Encodes `cursor` as the opaque `next_page_token` handed to the client:
+/// `<sorted_at, in Unix seconds>_<id>`.
+fn encode_page_token(cursor: &ScriptsCursor) -> String {
+    let secs = cursor
+        .sorted_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{secs}_{}", cursor.id)
+}
+
+/// Decodes a `page_token` [`encode_page_token`] produced, or `None` for an
+/// empty one (the first page). Fails with [`ScriptsError::InvalidInput`]
+/// for anything else.
+fn parse_page_token(page_token: &str) -> Result<Option<ScriptsCursor>> {
+    if page_token.is_empty() {
+        return Ok(None);
+    }
+
+    let invalid = || ScriptsError::InvalidInput(format!("invalid page token '{page_token}'"));
+    let (secs, id) = page_token.split_once('_').ok_or_else(invalid)?;
+    let secs: i64 = secs.parse().map_err(|_| invalid())?;
+    let secs = u64::try_from(secs).map_err(|_| invalid())?;
+    let id = Uuid::parse_str(id).map_err(|_| invalid())?;
+
+    Ok(Some(ScriptsCursor {
+        sorted_at: UNIX_EPOCH + Duration::from_secs(secs),
+        id,
+    }))
+}
+
+/// Turns the up to `limit + 1` scripts a storage listing returned into a
+/// page of at most `limit`: the extra one, if there, only tells that
+/// another page follows, resuming right after this page's last script.
+fn into_page(mut listed: Vec<(ScriptMetadata, ScriptsCursor)>, limit: u32) -> ScriptMetadataPage {
+    let next_page_token = if listed.len() > limit as usize {
+        listed.truncate(limit as usize);
+        listed.last().map(|(_, cursor)| encode_page_token(cursor))
+    } else {
+        None
+    };
+
+    ScriptMetadataPage {
+        scripts: listed.into_iter().map(|(metadata, _)| metadata).collect(),
+        next_page_token,
+    }
 }
 
 /// The default [`ScriptsService`] implementation: generates a script's id,
@@ -177,12 +244,27 @@ impl ScriptsService for DefaultScriptsService {
         self.storage.disable(user_id, script_id).await
     }
 
-    async fn list_enabled(&self, user_id: Uuid) -> Result<Vec<Script>> {
-        self.storage.list_enabled(user_id).await
+    async fn list_enabled(&self, input: ListUserScripts) -> Result<ScriptMetadataPage> {
+        let limit = page_limit(input.page_size);
+        let after = parse_page_token(&input.page_token)?;
+
+        // One more than the page holds, to tell whether another follows.
+        let listed = self
+            .storage
+            .list_enabled(input.user_id, after, limit + 1)
+            .await?;
+
+        Ok(into_page(listed, limit))
     }
 
-    async fn list_public(&self) -> Result<Vec<Script>> {
-        self.storage.list_public().await
+    async fn list_public(&self, input: ListPublicScripts) -> Result<ScriptMetadataPage> {
+        let limit = page_limit(input.page_size);
+        let after = parse_page_token(&input.page_token)?;
+
+        // One more than the page holds, to tell whether another follows.
+        let listed = self.storage.list_public(after, limit + 1).await?;
+
+        Ok(into_page(listed, limit))
     }
 
     async fn update(&self, update: UpdateScript) -> Result<Script> {
@@ -285,7 +367,7 @@ mod tests {
     use crate::domains::accounts::MockAccountsService;
     use crate::domains::plans::FakePlan;
     use crate::domains::scripts::storage_postgres::MockScriptsStorage;
-    use crate::domains::scripts::{FakeScript, ScriptSettings};
+    use crate::domains::scripts::{FakeScript, FakeScriptMetadata, ScriptSettings};
     use crate::domains::users::{FakeUser, MockUsersService, User};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::transactor::FakeTransactor;
@@ -644,77 +726,233 @@ mod tests {
         .unwrap();
     }
 
+    /// `metadata` as a storage listing returns it, with the cursor
+    /// resuming right after it — at a whole second, as stored.
+    fn listed(metadata: &ScriptMetadata) -> (ScriptMetadata, ScriptsCursor) {
+        let secs = metadata
+            .last_updated()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cursor = ScriptsCursor {
+            sorted_at: UNIX_EPOCH + Duration::from_secs(secs),
+            id: metadata.id(),
+        };
+        (metadata.clone(), cursor)
+    }
+
     #[tokio::test]
     async fn lists_the_scripts_enabled_for_a_user() {
         // Init
         let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
 
         // Variables
         let user = FakeUser::new().build();
-        let scripts = vec![FakeScript::new().build(), FakeScript::new().build()];
-
-        // Mocks
-        let returned_scripts = scripts.clone();
-        storage
-            .expect_list_enabled()
-            .with(eq(user.id()))
-            .times(1)
-            .return_once(move |_| Ok(returned_scripts));
-
-        // Run
-        let listed = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .list_enabled(user.id())
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(listed, scripts);
-    }
-
-    #[tokio::test]
-    async fn lists_the_public_scripts() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
         let scripts = vec![
-            FakeScript::new().with_is_public(true).build(),
-            FakeScript::new().with_is_public(true).build(),
+            FakeScriptMetadata::new().build(),
+            FakeScriptMetadata::new().build(),
         ];
 
         // Mocks
-        let returned_scripts = scripts.clone();
+        let returned = scripts.iter().map(listed).collect();
         storage
-            .expect_list_public()
+            .expect_list_enabled()
+            .with(eq(user.id()), eq(None), eq(DEFAULT_PAGE_SIZE + 1))
             .times(1)
-            .return_once(move || Ok(returned_scripts));
+            .return_once(move |_, _, _| Ok(returned));
 
         // Run
-        let listed = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .list_public()
-        .await
-        .unwrap();
+        let page = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            .list_enabled(ListUserScripts {
+                user_id: user.id(),
+                page_size: 0,
+                page_token: String::new(),
+            })
+            .await
+            .unwrap();
 
         // Asserts
-        assert_eq!(listed, scripts);
+        assert_eq!(
+            page,
+            ScriptMetadataPage {
+                scripts,
+                next_page_token: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_page_of_enabled_scripts_hands_out_a_token_resuming_after_it() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let scripts: Vec<_> = (0..3).map(|_| FakeScriptMetadata::new().build()).collect();
+        let last_of_page = listed(&scripts[1]).1;
+
+        // Mocks
+        let returned = scripts.iter().map(listed).collect();
+        storage
+            .expect_list_enabled()
+            .with(eq(user.id()), eq(None), eq(3))
+            .times(1)
+            .return_once(move |_, _, _| Ok(returned));
+        storage
+            .expect_list_enabled()
+            .with(eq(user.id()), eq(Some(last_of_page)), eq(3))
+            .times(1)
+            .return_once(|_, _, _| Ok(Vec::new()));
+        let service = service_with_storage(storage, Arc::new(FakeTransactor::new()));
+
+        // Run
+        let page = service
+            .list_enabled(ListUserScripts {
+                user_id: user.id(),
+                page_size: 2,
+                page_token: String::new(),
+            })
+            .await
+            .unwrap();
+        let next_page = service
+            .list_enabled(ListUserScripts {
+                user_id: user.id(),
+                page_size: 2,
+                page_token: page.next_page_token.clone().unwrap(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page.scripts, scripts[..2]);
+        assert_eq!(
+            next_page,
+            ScriptMetadataPage {
+                scripts: Vec::new(),
+                next_page_token: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_enabled_scripts_caps_the_page_size() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+
+        // Mocks
+        storage
+            .expect_list_enabled()
+            .with(eq(user.id()), eq(None), eq(MAX_PAGE_SIZE + 1))
+            .times(1)
+            .return_once(|_, _, _| Ok(Vec::new()));
+
+        // Run
+        service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            .list_enabled(ListUserScripts {
+                user_id: user.id(),
+                page_size: u32::MAX,
+                page_token: String::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_enabled_scripts_with_a_malformed_page_token_fails_with_invalid_input() {
+        for page_token in [
+            "nope",
+            "12_not-a-uuid",
+            "-1_0190c3f0-0000-7000-8000-000000000000",
+        ] {
+            // Init
+            let mut storage = MockScriptsStorage::new();
+            storage.expect_list_enabled().never();
+
+            // Run
+            let err = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+                .list_enabled(ListUserScripts {
+                    user_id: Uuid::now_v7(),
+                    page_size: 0,
+                    page_token: page_token.to_string(),
+                })
+                .await
+                .unwrap_err();
+
+            // Asserts
+            assert!(
+                matches!(err, ScriptsError::InvalidInput(_)),
+                "{page_token}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_the_public_scripts_a_page_at_a_time() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let scripts: Vec<_> = (0..3)
+            .map(|_| FakeScriptMetadata::new().with_is_public(true).build())
+            .collect();
+        let last_of_page = listed(&scripts[1]).1;
+
+        // Mocks
+        let first_page = scripts.iter().map(listed).collect();
+        storage
+            .expect_list_public()
+            .with(eq(None), eq(3))
+            .times(1)
+            .return_once(move |_, _| Ok(first_page));
+        let second_page = vec![listed(&scripts[2])];
+        storage
+            .expect_list_public()
+            .with(eq(Some(last_of_page)), eq(3))
+            .times(1)
+            .return_once(move |_, _| Ok(second_page));
+        let service = service_with_storage(storage, Arc::new(FakeTransactor::new()));
+
+        // Run
+        let page = service
+            .list_public(ListPublicScripts {
+                page_size: 2,
+                page_token: String::new(),
+            })
+            .await
+            .unwrap();
+        let next_page = service
+            .list_public(ListPublicScripts {
+                page_size: 2,
+                page_token: page.next_page_token.clone().unwrap(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page.scripts, scripts[..2]);
+        assert_eq!(
+            next_page,
+            ScriptMetadataPage {
+                scripts: scripts[2..].to_vec(),
+                next_page_token: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_page_token_round_trips_its_cursor() {
+        let cursor = ScriptsCursor {
+            sorted_at: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            id: Uuid::now_v7(),
+        };
+
+        assert_eq!(
+            parse_page_token(&encode_page_token(&cursor)).unwrap(),
+            Some(cursor)
+        );
     }
 
     #[tokio::test]
