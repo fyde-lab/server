@@ -1,157 +1,141 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-## What this is
-
-`fyde-server` is the Rust gRPC backend for the Fyde project. It's one component of a larger workspace of sibling directories (not a Cargo workspace, just adjacent checkouts under `../`):
-
-- `../sdk` — client SDK
-- `../cli` — terminal client
-- `../server` — this repository, which also owns the protobuf definitions shared across components, under `protos/` (see Protos below)
+`fyde-server` is the Rust gRPC backend (tonic + Postgres) for fyde, and the source of truth
+for the protobuf definitions every client uses (`protos/`). Sibling checkouts: `../sdk`
+(client library; a path dev-dependency here, used by `tests/`), `../scripts`, `../application`.
 
 ## Commands
 
 ```sh
-cargo build              # build (also regenerates gRPC code from protos/)
-cargo test                # run all tests
-cargo test <name>         # run a single test by name (substring match)
-cargo fmt                 # format
-cargo clippy              # lint
+cargo build                 # also compiles protos/ (tonic-prost-build in build.rs)
+cargo test [name]           # needs a reachable Postgres (see below)
+cargo fmt
+cargo clippy --all-targets -- -D warnings   # what CI runs
+cargo run                   # gRPC on 0.0.0.0:40051
+task lint-protos            # = cd protos && buf lint
 ```
 
-Unit tests live inline in each module under `#[cfg(test)] mod tests`; the end-to-end suite lives under `tests/` (see "Testing: `tests/` end-to-end suites" below). Storage and `grpc_handler.rs` tests run against a real Postgres: each one creates its own throwaway database, `fyde-test-<random>`, via `tools::postgres::TestDatabase` (fully migrated, dropped again when the guard is dropped — keep it alive for as long as the pool is used). **Tests need a reachable Postgres server**: `TEST_DATABASE_URL` (a role allowed to `CREATE DATABASE`) defaults to `postgres://postgres@127.0.0.1:5432/postgres` — `127.0.0.1`, not `localhost`, which often resolves to `::1` and a different `pg_hba.conf` line. Test databases are copied from `template0`, not `template1`.
+- Dev shell: `shell.nix` via direnv (`rustc`, `protoc`, `buf`, and the sdk's native build deps:
+  webkitgtk, BoringSSL's toolchain...). Building the tests needs `../sdk` checked out and network
+  access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
+- Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
+  missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
+  `LOG_FORMAT` (`text`|`json`). An invalid `RUST_LOG`/`LOG_FORMAT` fails startup.
+- Tests: unit tests are inline (`#[cfg(test)] mod tests`); the end-to-end suite is `tests/`
+  (see Testing below).
+  Storage and `grpc_handler.rs` tests create a throwaway, migrated database per test via
+  `tools::postgres::TestDatabase` (keep the guard alive while the pool is used).
+  `TEST_DATABASE_URL` defaults to `postgres://postgres@127.0.0.1:5432/postgres` — use
+  `127.0.0.1`, not `localhost` (may resolve to `::1` and hit another `pg_hba.conf` rule). The
+  role must be able to `CREATE DATABASE`. CI uses `postgres:16`.
 
-Running the server: `cargo run`. It listens for gRPC on `0.0.0.0:40051`. It connects to the Postgres database at `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`), creating it if it doesn't exist. Log verbosity comes from `RUST_LOG` (`EnvFilter` directives, default `info`, e.g. `RUST_LOG=fyde_server=debug,info`) and the format from `LOG_FORMAT` (`text`, the default, or `json` for one object per line) — see the Logging section below.
+## Protos (`protos/`)
 
-The dev shell (`../shell.nix`, via `direnv`/`.envrc`) provides `rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, `protoc`, and `buf`. `protoc` is required for `build.rs` to compile the `.proto` files under `protos/`, and `buf` lints them (`task lint-protos`) and is also needed by `../sdk`'s `build.rs` (a dev-dependency, used by `tests/`), which fetches its protos from the BSR — building the tests needs network access to `buf.build` as a result. Building the tests also needs `../sdk` checked out, plus the sdk's native build dependencies (webkitgtk, BoringSSL's toolchain...), which this crate's `shell.nix` provides.
-
-## Protos
-
-`protos/` holds the protobuf/gRPC service definitions (a single buf module, `protos/buf.yaml`) for every service this server implements, and is the source of truth for every other client: it was the separate `fyde-lab/api-protos` repository until it was moved in here. CI (`.github/workflows/ci.yml`) runs `buf lint` on it, `buf breaking` against the PR's base branch, and on every push to `master` publishes it to the Buf Schema Registry as `buf.build/fyde-lab/api` (with the `BUF_TOKEN` secret), which is where `../sdk` (and through it `../scripts` and `../application`) fetches its protos from. This server, unlike them, compiles `protos/` directly, so a proto change and the server code implementing it land in the same commit.
-
-**Any change under `protos/` must pass `buf lint` (run from `protos/`, or `task lint-protos`) before it's considered done** — fix findings rather than working around them. Breaking changes (`buf breaking`) fail CI on pull requests.
+One buf module, published by CI on every push to `master` to `buf.build/fyde-lab/api`, which
+is where `../sdk` fetches it from. This server compiles `protos/` directly, so a proto change
+and its implementation land in the same commit. A proto change is done only when `buf lint`
+passes; CI also runs `buf breaking` against the PR base, so breaking changes fail.
 
 ## Architecture
 
-At build time, `build.rs` compiles the `.proto` files under `protos/` via `tonic-prost-build`, so generated gRPC code is not checked in — each feature module includes it with `tonic::include_proto!` inside a `proto` submodule (e.g. `domains::changelog::grpc_handler::proto`).
+`src/lib.rs`'s `serve` builds the shared `PgPool` (`tools::postgres`) and services, and
+registers them with tonic. Domains live in `src/domains/<name>/`:
 
-Each domain (`src/domains/accounts/`, `src/domains/admin/`, `src/domains/attributes/`, `src/domains/changelog/`, `src/domains/clients/`, `src/domains/plans/`, `src/domains/scripts/`, `src/domains/sessions/`, `src/domains/usage/`, `src/domains/users/`) is a self-contained module following the same four-layer split.
+- `models.rs` — plain structs (no logic). Error enum + `Result` alias live in `mod.rs`.
+- `mod.rs` — re-exports, error enum, and the `Service` trait other code depends on.
+- `service.rs` — `Default*Service`: **all business logic** (validation, ids, rules,
+  orchestration). Depends only on injected `Arc<dyn Trait>`s.
+- `storage_postgres.rs` — `*Storage` trait + Postgres impl: SQL and row mapping only.
+- `grpc_handler.rs` — proto ↔ domain translation and `server(Arc<dyn Service>)`, nothing else.
 
-- **`models.rs`** — the domain-specific structs (e.g. `ChangelogEntry`, `Session`/`NewSession`, `User`/`NewUser`/`LoggedInUser`) with no logic beyond field definitions and derives. The domain error enum and `Result` alias stay in `mod.rs`, not `models.rs`.
-- **`mod.rs`** — re-exports the domain types from `models.rs`, plus the domain error enum, `Result` alias, and a `Service` trait (`changelog::Service`, `SessionsService`, `UsersService`) describing business-level operations. This is the layer other code depends on.
-- **`service.rs`** — the concrete `Default*Service` implementing the trait: business logic (id generation, validation) that is storage-agnostic and depends only on a `Storage` trait object (and, for `users`, a `tools::opaque::OpaqueServer`; see below).
-- **`storage_postgres.rs`** — a `*Storage` trait (persistence-only operations, no business logic) plus a Postgres implementation. Schema is not created here; it comes from the `migrations/` directory (see below).
-- **`grpc_handler.rs`** — the tonic service impl translating between proto messages and domain types/errors, and a `server(Arc<dyn Service>)` constructor that wires a service into a tonic gRPC server. Includes the generated proto module. `sessions` has no `grpc_handler.rs`: it's not exposed as its own gRPC service (see the doc comment on `SessionsService`), only depended on in-process by `changelog` and `users`. Likewise `accounts` (see `AccountsService`), depended on in-process by `users`: every user belongs to an account (`users.account_id`, a NOT NULL foreign key), and `UsersService::finish_registration` creates a fresh account with the new user as its principal (`accounts.principal_user_id`) before inserting the user, both inside one transaction (see the transactor section below), so a failed user insert rolls the account back with it. `principal_user_id` is deliberately not a foreign key — the two NOT NULL references are circular, and the two inserts are separate statements from separate storages.
+Not every domain has every layer: `sessions`, `accounts`, `plans` have no gRPC handler
+(in-process only); `admin` and `usage` have no storage (they orchestrate other domains'
+services); `status` is the gRPC health service; `errors` turns `validator` errors and
+domain errors into localized, sanitized gRPC statuses. If you find a business decision in a
+handler or storage file, move it to `service.rs`.
 
-Dependency direction: `grpc_handler` → `Service` trait → `Storage` trait. Concrete types are injected as `Arc<dyn Trait>` (see `main.rs`).
+Schema: only via new files in `migrations/` (never in storage code). Native Postgres types:
+`UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; Postgres won't decode
+`INTEGER` into `i64`), `BOOLEAN`, timestamps as Unix seconds in `BIGINT`. `$1` placeholders.
 
-This is a simplified hexagonal (ports-and-adapters) architecture, and the boundary is strict: **all business logic — validation, id generation, orchestrating the OPAQUE exchange, business rules — lives in `service.rs` and nowhere else.** `grpc_handler.rs` is a transport adapter: it only translates between proto messages and domain types/errors and wires the service into tonic, no business rules. `storage_postgres.rs` is a persistence adapter: it only issues SQL and maps rows to/from domain types, no business rules. If you find yourself validating input or making a business decision inside `grpc_handler.rs` or `storage_postgres.rs`, move it into `service.rs`.
+### Transactions (`src/tools/transactor/`)
 
-`src/tools/postgres.rs` provides a single shared `PgPool` (up to 10 connections) used by every storage — see `lib.rs`'s `serve` for how the pool and services are assembled and registered with the tonic server. `postgres::connect` also applies pending migrations from `migrations/` (via `sqlx::migrate!`) before returning the pool, so every table exists — including in the `TestDatabase`s tests use — before any storage touches it. Columns use native Postgres types: ids are `UUID` (bound and decoded as `uuid::Uuid` directly), blobs `BYTEA`, integers `BIGINT` (decoded as `i64`; Postgres won't decode an `INTEGER` column into an `i64`), flags `BOOLEAN`; timestamps stay Unix seconds in `BIGINT`. Queries use `$1`-style placeholders.
+- Several storage calls that must succeed or fail together go inside
+  `self.transactor.transaction(async { ... }).await` (commit on `Ok`, rollback on `Err`/drop;
+  nesting = savepoints). Domain errors used there need `From<TransactorError>`.
+- **Every `Postgres*Storage` method runs queries on `self.connection().await?`, never on
+  `&self.pool`** — that's how it joins the caller's transaction.
+- Every unit of work takes one global `pg_advisory_xact_lock`, so units are serialized. Never
+  await, inside a unit of work, something that may wait on another unit (take such locks
+  first — see `changelog::record`'s `record_locks`).
+- A failed statement aborts the Postgres transaction: don't catch a storage error inside a
+  unit of work and keep querying — wrap the fallible part in a nested `transaction`.
+- Tests use `FakeTransactor` (counts `commits()`/`rollbacks()`), not a mock.
 
-### Transactions: the transactor pattern (`src/tools/transactor/`)
+### Domain notes
 
-When a `service.rs` method issues more than one storage call that must succeed or fail together — possibly across domains, e.g. `UsersService::finish_registration` creating an account, a user, and a session — it wraps them in a unit of work on an injected `Arc<dyn Transactor>`: `self.transactor.transaction(async { ... }).await`. The work commits if it returns `Ok` and rolls back if it returns `Err` (or is dropped); nested `transaction` calls become Postgres savepoints. Current users: `users::finish_registration`, `changelog::record` (size reservation + entry insert), `users::add_to_total_size` (account reservation + user total bump), `accounts::reserve_size` (quota check + account total bump), `scripts::enable` (enabled-scripts count check + insert), `scripts::update` (read-modify-write of `version`), `users::finish_login` (session-limit check + optional replaced-session revocation + session creation), `admin::delete_user` (every row a user owns across sessions/scripts/changelog/attributes/users/accounts, with the account deletion nested in a savepoint), `scripts::delete`/`delete_all_for_user` (enablements + scripts). Each domain error that's used with it needs a `From<TransactorError>` impl.
+- **users / OPAQUE** (`tools/opaque/`) — the server never sees a password. Registration and
+  login are each two RPCs (`Start*`/`Finish*`). `FydeCipherSuite` (ristretto255 + 3DH/SHA-512 +
+  Argon2id) must match `../sdk`'s; key stretching is client-only. The `ServerSetup` in
+  `opaque_server_setup` must stay stable across restarts. Unknown usernames still get an
+  indistinguishable `ServerLogin::start(None)` response. `pending_logins` is an in-memory,
+  single-use map with **no TTL yet** (known leak; don't build on it).
+- **accounts / plans** — every user belongs to an account; registration creates account +
+  user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded reference
+  data. Quotas are enforced in `service.rs` inside the caller's unit of work: size
+  (`changelog::record` → `users::add_to_total_size` → `accounts::reserve_size`), enabled
+  scripts (`scripts::enable`), open sessions (`users::finish_login` returns
+  `SessionLimitReached` as a normal response; the client retries with `replace_session_id`).
+  `max_users` is not enforced.
+- **admin** (`admin.v1.AdminService`) and **clients** (`clients.v1.ClientsService`) are
+  admin-only. Access is enforced once in `tools::auth` for every path under
+  `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
+  service; never re-check the role in a handler. An admin can't change its own role or delete
+  itself.
+- **attributes** — definitions only (values stay in client-encrypted metadata). Defaults
+  have `user_id NULL`; a user can't redefine a default's name; max 100 per user.
+- **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
+- **usage** — reads each figure from its owning domain; the user always comes from the
+  session, never the request.
 
-- `mod.rs` — the storage-agnostic `Transactor` trait (so services never see `sqlx` types), the generic `transaction` helper on `dyn Transactor`, and `FakeTransactor`, the test double `service.rs` tests use in place of a `mockall` mock (a mock's synchronous `returning` closure can't drive the async work it's handed). `FakeTransactor` runs the work directly and counts `commits()`/`rollbacks()` for assertions.
-- `storage_postgres.rs` — `PostgresTransactor`, which parks the open `sqlx::Transaction` in a tokio task-local for the duration of the work, and `acquire(&pool)`, which returns that transaction if one is active on the current task or a pooled connection otherwise. **Every `Postgres*Storage` method must run its queries on `self.connection().await?` (a thin wrapper around `transactor::acquire`), never on `&self.pool` directly** — that's how storage calls join the caller's transaction without any change to their signatures; a storage using the pool directly would silently run outside the transaction.
-- Every transaction first takes one global transaction-scoped advisory lock (`pg_advisory_xact_lock`), so **units of work are serialized against each other** (what SQLite's single connection used to guarantee): a read-then-write inside one (quota check then bump, count users then insert) can't interleave with another's, and under `READ COMMITTED` each statement after the lock sees the previous unit's committed writes. Storage calls outside any unit of work don't take it and run concurrently. Consequently, never await anything that may itself be waiting on another unit of work (e.g. a lock another request holds across its own transaction) from inside a unit of work — acquire such locks before starting the transaction (see `changelog::record`'s `record_locks`). Remember too that in Postgres a failed statement aborts the whole transaction until rolled back: don't catch a storage error inside a unit of work and keep issuing queries — wrap the fallible part in a nested `transaction` (a savepoint) instead.
+## Rules
 
-### Plans and account quotas (`src/domains/plans/`)
+**Input validation.** Every public `Service` method validates all input first, in
+`service.rs` — treat every field as untrusted, including opaque ciphertext: bound sizes
+(min/max), numeric ranges, encodings/charsets, and presence. New or changed methods take a
+single input struct deriving **`validator::Validate`** (`#[validate(length(..))]`,
+`custom(function = "..")` for charset checks colocated in `models.rs`); call validation at the
+top of the method and map failures to the domain's error (see `users/service.rs`'s `validate`
+via `ErrorsService`, or `admin`/`attributes`'s `invalid_input`). Fields sourced from the
+authenticated session or computed server-side need no rule. Return an error naming the field
+and constraint.
 
-Every account is on a plan (`accounts.plan_id`, a NOT NULL foreign key to `plans`), chosen at registration by `users::finish_registration` from the principal user's role: `plans::ADMIN_PLAN_ID` for the admin, `plans::FREE_PLAN_ID` otherwise. Plans are reference data seeded in `migrations/0001_create_users.sql` (`free`, `basic`, `admin`), not created at runtime. Each bounds `max_users`, `max_scripts` (enabled at once, across the account's users), `max_sessions` (open at once, across the account's users; `free` 1, `basic`/`admin` 3) and `max_size` (bytes, against `accounts.total_size`). `plans` has no `grpc_handler.rs`; it's only read in-process by `accounts`.
+**Errors.** Each domain has its own `thiserror` enum with a `Storage(String)` variant. Wrap
+with context: `UsersError::Storage(format!("failed to insert user: {err}"))`, not
+`err.to_string()`. Some `storage_err` helpers still take no context — don't copy that.
 
-Quotas are enforced in `service.rs`, before anything is written, inside the caller's unit of work:
+**Logging** (`tools/logging.rs`). Every RPC gets one span (`rpc{id, method, user_id,
+latency_ms}`) and one `rpc finished` line from the `TraceLayer` in `serve`; health checks are
+not logged. **Never add request headers to the span** (`authorization` carries the session
+token). Handlers log server-fault details themselves before returning a generic
+`Status::internal`. Use structured fields: `tracing::error!(error = %err, %script_id, "...")`,
+never string interpolation.
 
-- **Size** — `changelog::record` calls `users::add_to_total_size` first, which calls `accounts::reserve_size`; that fails with `AccountsError::SizeQuotaExceeded` (surfaced as `UsersError::QuotaExceeded` → `ChangelogError::QuotaExceeded` → gRPC `RESOURCE_EXHAUSTED`) if the account would go over its plan's `max_size`.
-- **Scripts** — `scripts::enable` counts the account's enabled scripts (`ScriptsStorage::count_enabled_for_account`) against `AccountsService::fetch_plan`'s `max_scripts`, failing with `ScriptsError::QuotaExceeded` (`RESOURCE_EXHAUSTED`). Re-enabling an already-enabled script short-circuits as a no-op before the check.
-- **Users** — `max_users` isn't enforced yet: registration always creates a fresh single-user account, so there's no flow adding a user to an existing one.
-- **Sessions** — `users::finish_login` lists the account's sessions (`SessionsService::list_my_account`, across all its users, from the just-authenticated user's id) against `AccountsService::fetch_plan`'s `max_sessions`, after the OPAQUE check. At the limit it writes nothing and returns `LoginOutcome::SessionLimitReached` with that list — a regular response (`FinishLoginResponse.session_limit_reached`), not an error, so the client can show it and let the user pick one to close. The client then runs the whole login again (`login_id` is single-use) with `FinishLogin.replace_session_id`: the service checks it's one of the account's own sessions (`UsersError::NotFound` → `NOT_FOUND` otherwise), and if that frees a slot, revokes it (`SessionsService::revoke_by_id`) and opens the new session in the same unit of work. Registration isn't checked: a brand-new account has no sessions yet. Outside login, a signed-in user manages the same list through `UsersService/ListSessions` (the account's sessions plus `current_session_id`, the caller's own) and `UsersService/RevokeSession`: `users::revoke_session` applies the same ownership check — the id must be one of `list_my_account`'s, `NOT_FOUND` otherwise — before `revoke_by_id`. Naming the caller's own session is allowed and simply closes it, like `Logout`.
-
-### Account usage (`src/domains/usage/`)
-
-`usage.v1.UsageService/GetUsage` (`protos/usage/v1/usage.proto`) reports the caller's own account's plan (id plus `max_scripts`/`max_sessions`/`max_size`) and its current usage of each: enabled scripts, open sessions, stored bytes — what the client shows in its settings. Like `admin`, `usage` has **no storage of its own**: `DefaultUsageService` reads each figure from the domain owning it (`UsersService::fetch_by_id` for the account id, `AccountsService::fetch_by_id`/`fetch_plan`, `SessionsService::list_my_account`, `ScriptsService::count_enabled_for_account`). It's its own domain rather than a `users` RPC because `scripts` already depends on `users`, so `users` can't depend on `scripts`. The user always comes from the authenticated session, never from the request. `max_users` isn't reported, since it isn't enforced (see above).
-
-### Administration (`src/domains/admin/`)
-
-The admin API is its own gRPC service, `admin.v1.AdminService` (`protos/admin/v1/admin.proto`), deliberately kept apart from the public `users`/`scripts`/`changelog` services: stats, listing/inspecting users (with account, plan and sessions), changing a user's role, deleting a user, listing plans and moving an account to another plan, revoking one session or all of a user's, and listing/unpublishing/deleting any script.
-
-- **Access** is enforced once, in `tools::auth`: on top of the usual session check, every path under `ADMIN_PATH_PREFIXES` (`admin::PATH_PREFIX`) requires the session's user to have `Role::Admin`, re-read from `users` on every call (never cached on the session, so a demotion takes effect on the very next call), failing with `PERMISSION_DENIED` otherwise — before the handler runs. Any RPC added to the service is covered automatically; never add an admin RPC to a public service, and never re-check the role in a handler.
-- `admin` has **no storage of its own**: `DefaultAdminService` validates its input structs (`validator`, in `models.rs`) and orchestrates the other domains' services, each of which got the in-process methods it needs (`UsersService::list`/`stats`/`set_role`/`delete`, `AccountsService::list_by_ids`/`set_plan`/`release_size`/`stats`, `PlansService::list`, `SessionsService::list_by_user`/`revoke_all_for_user`/`count`, `ScriptsService::list_all`/`set_public`/`delete`/`delete_all_for_user`/`stats`, `changelog::Service::delete_all_for_user`/`count`). Those methods' input structs aren't validated in their own domain: `admin` is their only caller and validates first.
-- Its own business rule: an admin can neither change its own role nor delete itself (`FAILED_PRECONDITION`), so there's always at least one admin left.
-
-### Clients registry (`src/domains/clients/`)
-
-`clients.v1.ClientsService` (`protos/clients/v1/clients.proto`) is the registry of client applications known to talk to this server: each `Client` has a stable `id` (lowercase ASCII letters, digits and `-`, e.g. `fyde-cli`), a `display_name`, a `source_url` (http(s) only) and a `contact_email`. `ListClients`, `GetClient` (`NOT_FOUND` if unknown) and `SetClient` (an upsert: creates the client or replaces every field of the existing one). The clients that exist today (`fyde-android`, `fyde-ios`, `fyde-desktop`, `fyde-cli`) are seeded by `migrations/0011_create_clients.sql`, like plans, with a placeholder contact address until an admin sets the real one.
-
-Every RPC is **admin-only**: the service is its own gRPC service, and `clients::PATH_PREFIX` is listed in `tools::auth::ADMIN_PATH_PREFIXES` next to `admin::PATH_PREFIX`, so `AuthLayer` refuses non-admins with `PERMISSION_DENIED` before the handler runs. Nothing in the domain re-checks the role.
-
-### Attributes (`src/domains/attributes/`)
-
-`attributes.v1.AttributesService` (`protos/attributes/v1/attributes.proto`) manages the *definitions* of the attributes documents can carry — a snake_case name, the type its values must have (`string`/`integer`/`float`/`boolean`/`date`/`amount`/`select`) and a description — never their values, which stay inside documents' client-encrypted metadata (see `../sdk/CLAUDE.md`). Definitions are stored in clear, like scripts, in the `attributes` table (`migrations/0012_create_attributes.sql`): `user_id` is a nullable foreign key to `users`, `NULL` for the default definitions seeded by that migration (`issued_on`, `reference`, `total_amount`, `net_pay`, `tax_year`...) and shared by every user. Partial unique indexes allow one default per name and one definition per name per user.
-
-- `ListAttributes` returns the defaults, then the caller's own, each group by name.
-- `SetAttribute` defines an attribute for the caller, or redefines (type and description) the one it already has under that name, in one unit of work: a default's name is refused (`ALREADY_EXISTS`, so a name means the same thing in every document), and a new definition past `MAX_USER_ATTRIBUTES` (100) is refused (`RESOURCE_EXHAUSTED`). A missing type (`TYPE_UNSPECIFIED`) reaches the service as `None` and is rejected there (`INVALID_ARGUMENT`).
-- `delete_all_for_user` is in-process only, for `admin::delete_user`.
-
-### Users service and OPAQUE authentication (`src/domains/users/`, `src/tools/opaque/`)
-
-Account authentication uses the OPAQUE asymmetric password-authenticated key exchange protocol (RFC 9807) instead of a traditional password hash: this server never receives a plaintext password or anything equivalent to one. Registration and login are each a two-step exchange, split across two RPCs (`StartRegistration`/`FinishRegistration`, `StartLogin`/`FinishLogin` in `buf.build/fyde-lab/api`'s `users/v1/users.proto`) because OPAQUE requires a response from the other party before the final message of either exchange can be computed. `UsersService::start_registration`/`finish_registration`/`start_login`/`finish_login` mirror this directly — there's no plain `create`/`login`.
-
-`src/tools/opaque/` is a `PasswordHasher`-shaped adapter (same pattern as the `tools::clock`/`tools::uuid` providers) wrapping the actual protocol engine:
-
-- `mod.rs` — the `OpaqueServer` trait (`registration_start`/`registration_finish`/`login_start`/`login_finish`), taking and returning serialized protocol messages (`Vec<u8>`) rather than typed `opaque-ke` values, so it stays free of that crate's generic ciphersuite machinery and mockable via `automock`. Synchronous, not `#[async_trait]`: none of these operations are CPU-heavy enough here to be worth a blocking thread — see below for why.
-- `service.rs` — `DefaultOpaqueServer` and `FydeCipherSuite` (ristretto255 + 3DH/SHA-512 + Argon2id), the concrete ciphersuite both this server and `../sdk` must agree on. The `Ksf` (key-stretching function) type must match the client's, but the server-side code never actually calls it: key stretching in OPAQUE is a client-only operation (see `../sdk/CLAUDE.md`'s users crypto section for where it's actually configured and why).
-- `storage_postgres.rs` — `load_or_create_server_setup`, loading the server's persistent OPAQUE key material (`ServerSetup`, an AKE keypair plus an OPRF seed) from the single-row `opaque_server_setup` table, generating and persisting a fresh one on first boot. This must stay stable across restarts — every account's registration record and login exchange is computed relative to it — so `main.rs` loads it once at startup and threads it through as `Arc<dyn OpaqueServer>`, the same way `password_hasher` used to be.
-
-`users::service.rs`'s `DefaultUsersService` holds the per-account "password file" a login needs (`User.opaque_record`, a serialized `opaque-ke` registration record, persisted by `PostgresUsersStorage` in the `opaque_record` column in place of `password_hash`), plus an in-memory, single-use `pending_logins` map correlating a `start_login` call with the `finish_login` call that completes it via a random `login_id` — necessary because gRPC calls are stateless and OPAQUE's login exchange needs three messages. This map isn't persisted (meaningless across a restart) and isn't bounded by a TTL yet — a login a client starts but never finishes leaks one entry; a known gap, not a pattern to build on. `ServerLogin::start` is called with `None` for an unknown username (an `opaque-ke` behavior, not something this server implements itself) so the response is indistinguishable from a real account's, closing the same username-enumeration side channel `DUMMY_LOGIN_PASSWORD` used to close for the old Argon2-based login.
-
-The server has no documents domain of its own: it only relays opaque, client-encrypted changelog entries (`encrypted_content`) via `changelog`. Document content and metadata are assembled, encrypted, and decrypted entirely client-side, in `../sdk`'s `documents` module.
-
-### Testing: `service.rs` tests use `mockall`, not real storage
-
-**`service.rs` business logic must be tested only against `mockall`-generated mocks of its dependency traits, never against a real storage/service implementation.** Every domain's `*Storage` trait (`ChangelogStorage`, `UsersStorage`, `SessionsStorage`) is `#[async_trait]` plus `#[cfg_attr(test, mockall::automock)]`, and `service.rs` tests build the service under test from the generated `Mock*Storage` type instead of a real `Postgres*Storage` — see `sessions/storage_postgres.rs` + `sessions/service.rs` for the reference pattern (a `Mutex`-backed map/list captured by the mock's `.returning()` closures fakes the real storage's persistence semantics). `SessionsService` itself is also `automock`-able, since `users/service.rs` depends on it as a cross-domain dependency and going through a real `DefaultSessionsService` would transitively hit real `PostgresSessionsStorage`. Likewise `tools::opaque::OpaqueServer`: `users/service.rs` tests drive `MockOpaqueServer` rather than `DefaultOpaqueServer`, both because real OPAQUE crypto has no place in a storage-level test and because `DefaultOpaqueServer` requires a `ServerSetup` `users/service.rs` has no business constructing. `storage_postgres.rs` files are the exception: their own tests exercise the real Postgres adapter, which is correct there — never in `service.rs`. `tools::opaque::service.rs`'s own tests are a second, analogous exception (real `opaque-ke` calls, not a `PasswordHasher`-style mock) — see `grpc_handler.rs`'s tests for the closest thing to end-to-end coverage of the full exchange, driving real client-side `opaque-ke` calls against the real handler.
-
-### Testing: `Fake*` builders for fixture data
-
-Every domain struct in a `models.rs` that isn't itself a request/input type passed into a `Service` trait method (i.e. every entity a domain returns rather than takes as a parameter — `ChangelogEntry`, `Session`, `User`, `LoggedInUser`; not `NewSession`/`NewUser`) has a matching `Fake*` builder in the same file, behind `#[cfg(test)]`: `FakeChangelogEntry`, `FakeSession`, `FakeUser`, `FakeLoggedInUser`. `FakeX::new()` fills every field with random-but-plausible data (via `src/testing.rs`'s primitives — `random_bytes`, `random_hex`, `random_username`, `random_device_name`, `random_past_timestamp`, all backed by `Uuid::new_v4()` rather than a dedicated `rand` dependency), `.with_<field>(value)` overrides one field at a time, and `.build()` consumes the builder into the real struct. Use these instead of hand-writing struct literals in new tests. Where one entity embeds another's id (`LoggedInUser.session.user_id` must equal `LoggedInUser.user.id`), the builder keeps them in sync by default (see `FakeLoggedInUser::new`/`with_user` in `users/models.rs`) — don't bypass that by constructing the embedded struct separately unless the test specifically wants an incoherent pair. `Fake*` types and their builder methods are `pub(crate)`, re-exported from `mod.rs` only when another domain's tests need them (e.g. `sessions::FakeSession` used by `users/models.rs`); don't export one pre-emptively before something outside its own file needs it, since an unused `pub(crate) use` fails the crate's clean-clippy bar.
-
-### Testing: `tests/` end-to-end suites must run serially, never in parallel
-
-`tests/` holds the end-to-end suite (`document_lifecycle_test.rs`, `session_lifecycle_test.rs`, `sessions_test.rs`, `session_limit_test.rs`, `attributes_lifecycle_test.rs`, `usage_test.rs`, `reconnect_lifecycle_test.rs`): each test starts its own real server with `spawn_test_server` (on a dedicated OS thread, backed by its own throwaway Postgres database, so it needs the same reachable Postgres as the unit tests) and drives it through real gRPC with a real `fyde-sdk` `Client` (a path dev-dependency on `../sdk`, with in-memory SQLite, or on-disk plus `fyde_sdk::use_in_process_keystore_for_tests` for `reconnect_lifecycle_test.rs`), through a sequence of named, stateful steps (`tests/common/mod.rs`'s `Scenario::step`) mirroring a real client's lifetime. They exercise real OPAQUE crypto, whose client-side Argon2id key-stretching function is deliberately expensive (see `../sdk/CLAUDE.md`'s users crypto section) and runs on every `create`/`login` step. Running these suites concurrently piles up that CPU/memory cost across processes and makes `tests/common/mod.rs`'s `wait_for` polling loops (fixed timeouts) flaky under contention, especially on shared/CI runners. **Tests in `tests/` must therefore never be allowed to run in parallel with each other**, and this can't be left to chance: `cargo test` happens to run separate test binaries sequentially by default, but `cargo nextest` (and any future test added as a second `#[tokio::test]` in the same file) does not.
-
-The enforced solution: every `tests/*_test.rs` top-level test function is annotated `#[serial(e2e)]` from the `serial_test` crate (dev-dependency in `Cargo.toml`). Unlike `--test-threads=1`, `serial_test`'s lock is filesystem-based, so it serializes across separate test binaries too, not just threads within one — meaning the constraint holds regardless of which runner or flags invoke the suite. Any new end-to-end test file added under `tests/` must tag its test function(s) with the same `#[serial(e2e)]` group.
-
-### Logging (`src/tools/logging.rs`)
-
-`main.rs` calls `fyde_server::init_logging` (`tools::logging::init`) once at startup, before anything else: a `tracing_subscriber::fmt` subscriber on stdout, filtered by `RUST_LOG` and formatted per `LOG_FORMAT` (ANSI colors only on a terminal, never with `NO_COLOR`). An invalid `RUST_LOG` or `LOG_FORMAT` fails startup instead of silently logging less. `spawn_test_server` never installs a subscriber — its caller owns the process's logging.
-
-Every RPC is logged by a `tower_http` `TraceLayer` wired in `lib.rs`'s `serve`, outermost (before `AuthLayer`, so rejected calls are logged too), with the callbacks in `tools::logging`:
-
-- `make_span` opens an `rpc{id, method, user_id, latency_ms}` span around the whole call, response body included, so every line logged while serving it — handlers' own error logs too — carries the same random `id`. `user_id` is recorded by `tools::auth` once the session resolves; `latency_ms` (time to response headers) by `on_response`. **Never add request headers to the span**: `authorization` carries the session token.
-- Exactly one `rpc finished` line per call, with `grpc.code`/`grpc.message`/`stream_ms`: from `on_response` for a Trailers-Only response (every error tonic returns from a unary call), otherwise from `on_eos` once the trailers are sent. Its level follows the code, mirroring go-grpc-middleware's defaults: caller mistakes (`InvalidArgument`, `NotFound`, `Unauthenticated`, ...) are `INFO`, refusals (`PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, ...) `WARN`, server faults (`Internal`, `Unknown`, `Unavailable`, `DataLoss`, `Unimplemented`) `ERROR`. A stream the client drops mid-way (e.g. a `ConsumeSince` live tail) gets no finishing line. `on_failure` only logs transport/body errors, since non-`Ok` codes are already covered.
-- Health checks (`/grpc.health.v1.Health/*`, see `domains::status`) aren't logged at all: `make_span` returns `Span::none()` for them, and every other callback returns early on a `none` span (`is_none()`, not `is_disabled()` — a span `RUST_LOG` filtered out is disabled but must still get its finishing line).
-
-Handlers still log the detail of a server fault themselves, before mapping it to a generic `Status::internal`, since that detail never reaches the client. Use structured fields, not interpolation: `tracing::error!(error = %err, %script_id, "failed to fetch script")`, never `tracing::error!("failed to fetch script {id}: {err}")` — `LOG_FORMAT=json` turns each field into its own JSON key.
-
-### Errors
-
-Each domain's `mod.rs` defines its own `thiserror` enum (`ChangelogError`, `SessionsError`, `UsersError`, plus `UuidError` in `src/tools/uuid/`), each with a `Storage(String)` variant covering persistence failures.
-
-**Every error must be wrapped with a context message before it's returned** — not a bare `err.to_string()`. The `storage_err` helpers in `storage_postgres.rs` currently do just that (e.g. `sessions/storage_postgres.rs:12`, `changelog/storage_postgres.rs:12`); that's a known gap, not a pattern to copy. Prefer `UsersError::Storage(format!("failed to insert user: {err}"))` over `UsersError::Storage(err.to_string())`. See `../sdk/CLAUDE.md`'s Errors section for an `ErrorContext`/`.context()` helper worth mirroring here.
-
-### Input validation
-
-**Every public `Service` trait method must validate all of its input before doing anything else with it**, since `service.rs` is the only layer allowed to hold business rules (see the layering section above) and `grpc_handler.rs` must stay a pure translation adapter. Validation is not optional or best-effort — treat every field on every request type as untrusted, including fields that are already opaque ciphertext from this server's perspective (e.g. `content`, `dek`, `metadatas`, `encrypted_content`): the server can't validate their plaintext meaning, but it must still bound their size and shape.
-
-At minimum, check for each field:
-
-- **Size** — every byte vector, string, and collection has an explicit upper bound (and a lower bound where empty is invalid, e.g. a username or an id); reject before the value reaches storage or is echoed back to another client.
-- **Bounds** — every numeric or ordinal field (ids, offsets, counts, timestamps) is checked against its valid range; don't rely on the database or downstream deserialization to reject an out-of-range value.
-- **Encoding** — every string field that must be UTF-8, ASCII, hex, base64, or a specific charset (usernames, device names, ids) is validated as such rather than accepted as arbitrary bytes.
-- **Emptiness/presence** — required fields are checked for presence/non-empty explicitly rather than assumed from the proto message's defaults.
-
-Return the domain's own error enum (e.g. `UsersError::InvalidInput(String)` — add a variant if the domain doesn't have one yet) with a message naming the field and the constraint violated, never a generic/opaque failure. Validation belongs in `service.rs`, tested via the `mockall`-based unit tests described above (no real storage needed to exercise a rejection path) — don't scatter validation into `grpc_handler.rs` or `storage_postgres.rs`, and don't skip it because "the client already validates this": the client is untrusted.
-
-**Every `Service` trait method takes a single struct parameter bundling all of its inputs** (e.g. `NewUser`, `StartLogin`, `FinishChangePassword` in `domains/users/models.rs`), rather than a list of loose arguments — this is what lets the struct carry its own validation. Use the [`garde`](https://docs.rs/garde) crate for that validation: derive `garde::Validate` on the struct and annotate each field with `#[garde(...)]` rules (`length`, `range`, `custom(fn_name)` for anything garde doesn't cover natively, `skip` for fields that are trusted/internal rather than client-supplied — e.g. a `user_id` sourced from the caller's authenticated session, or a byte count computed server-side). At the top of the method body, call `input.validate()` and map a `garde::Report` into the domain error (see `domains/users/service.rs`'s `invalid_input` helper) before destructuring the struct. Domain-specific charset/format checks that garde has no built-in rule for (e.g. `username`'s ASCII-plus-`_-.` charset) go in a small `fn(&T, &()) -> garde::Result` passed to `custom(...)`, colocated with the struct in `models.rs`.
+**Testing.**
+- `service.rs` tests use only `mockall` mocks (`#[cfg_attr(test, mockall::automock)]` on
+  `#[async_trait]` traits), never real storage — including cross-domain services
+  (`MockSessionsService`) and `MockOpaqueServer`. Reference pattern:
+  `sessions/storage_postgres.rs` + `sessions/service.rs`.
+- Real adapters are tested only in `storage_postgres.rs`, `tools/opaque/service.rs`, and
+  `grpc_handler.rs` (closest to end-to-end, with real client-side `opaque-ke`).
+- `tests/*_test.rs` (end-to-end): each test starts a real server with `spawn_test_server` (its
+  own throwaway Postgres database) and drives it with a real `fyde-sdk` `Client` through named
+  steps (`tests/common/mod.rs`'s `Scenario::step`). Real OPAQUE/Argon2id makes them heavy and
+  `tests/common`'s `wait_for` timeouts flaky under contention, so **every top-level test is
+  `#[serial(e2e)]`** (`serial_test`'s file lock serializes across test binaries, unlike
+  `--test-threads=1`). Suites using on-disk sdk storage call
+  `fyde_sdk::use_in_process_keystore_for_tests`.
+- Fixtures: returned entities have a `#[cfg(test)]` `Fake*` builder in their `models.rs`
+  (`FakeUser::new().with_x(..).build()`, helpers in `src/testing.rs`); input structs don't.
+  Builders keep embedded ids consistent (e.g. `FakeLoggedInUser`). Keep them `pub(crate)` unless
+  needed outside the crate; re-export only when another file needs one (unused re-exports fail clippy).
