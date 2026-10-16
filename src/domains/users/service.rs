@@ -12,7 +12,7 @@ use crate::domains::accounts::{
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
 use crate::domains::sessions::{
-    ListMyAccountSessions, NewSession, RevokeSessionById, SessionsService,
+    ListMyAccountSessions, NewSession, RevokeSessionById, Session, SessionsError, SessionsService,
 };
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -21,9 +21,9 @@ use crate::tools::uuid::UuidProvider;
 
 use super::{
     AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    ListUsers, LoggedInUser, LoginOutcome, NewUser, Result, Role, SessionLimitReached, SetRole,
-    StartChangePassword, StartLogin, StartRegistration, User, UsersError, UsersPage, UsersService,
-    UsersStats, storage_postgres::UsersStorage,
+    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, Result, RevokeSession, Role,
+    SessionLimitReached, SetRole, StartChangePassword, StartLogin, StartRegistration, User,
+    UsersError, UsersPage, UsersService, UsersStats, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -416,6 +416,42 @@ impl UsersService for DefaultUsersService {
         self.storage
             .update_password(user_id, opaque_record, encrypted_master_key)
             .await
+    }
+
+    async fn list_sessions(&self, input: ListSessions) -> Result<Vec<Session>> {
+        let ListSessions { user_id } = input;
+
+        self.sessions
+            .list_my_account(ListMyAccountSessions { user_id })
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!(
+                    "failed to list the sessions of user {user_id}'s account: {err}"
+                ))
+            })
+    }
+
+    async fn revoke_session(&self, input: RevokeSession) -> Result<()> {
+        let RevokeSession {
+            user_id,
+            session_id,
+        } = input;
+
+        // Checked against the account's own sessions rather than trusting
+        // the id, so a caller can't close another account's session.
+        let sessions = self.list_sessions(ListSessions { user_id }).await?;
+        if !sessions.iter().any(|session| session.id() == session_id) {
+            return Err(UsersError::NotFound);
+        }
+
+        self.sessions
+            .revoke_by_id(RevokeSessionById { session_id })
+            .await
+            .map_err(|err| match err {
+                // Closed in between the two calls, e.g. by another device.
+                SessionsError::NotFound => UsersError::NotFound,
+                err => UsersError::Storage(format!("failed to close session {session_id}: {err}")),
+            })
     }
 
     async fn list(&self, input: ListUsers) -> Result<UsersPage> {
@@ -1530,6 +1566,141 @@ mod tests {
         assert!(matches!(err, UsersError::Storage(_)));
         assert_eq!(transactor.commits(), 0);
         assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_lists_the_users_account_sessions() {
+        let user_id = uuid::Uuid::now_v7();
+        let open = vec![
+            FakeSession::new().with_user_id(user_id).build(),
+            FakeSession::new().build(),
+        ];
+        let mut sessions = MockSessionsService::new();
+        let returned = open.clone();
+        sessions
+            .expect_list_my_account()
+            .with(eq(ListMyAccountSessions { user_id }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        let service = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        );
+        let listed = service
+            .list_sessions(ListSessions { user_id })
+            .await
+            .unwrap();
+
+        assert_eq!(listed, open);
+    }
+
+    #[tokio::test]
+    async fn revoke_session_closes_one_of_the_accounts_sessions() {
+        let user_id = uuid::Uuid::now_v7();
+        let target = FakeSession::new().build();
+        let mut sessions = MockSessionsService::new();
+        let open = vec![
+            FakeSession::new().with_user_id(user_id).build(),
+            target.clone(),
+        ];
+        sessions
+            .expect_list_my_account()
+            .with(eq(ListMyAccountSessions { user_id }))
+            .times(1)
+            .return_once(move |_| Ok(open));
+        sessions
+            .expect_revoke_by_id()
+            .with(eq(RevokeSessionById {
+                session_id: target.id(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        let service = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        );
+
+        service
+            .revoke_session(RevokeSession {
+                user_id,
+                session_id: target.id(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_session_rejects_a_session_outside_the_account() {
+        let user_id = uuid::Uuid::now_v7();
+        let mut sessions = MockSessionsService::new();
+        let open = vec![FakeSession::new().with_user_id(user_id).build()];
+        sessions
+            .expect_list_my_account()
+            .times(1)
+            .return_once(move |_| Ok(open));
+        // No `expect_revoke_by_id()`: the mock panics if anything is closed.
+
+        let service = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        );
+        let err = service
+            .revoke_session(RevokeSession {
+                user_id,
+                session_id: uuid::Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn revoke_session_reports_a_session_closed_in_the_meantime_as_not_found() {
+        let user_id = uuid::Uuid::now_v7();
+        let target = FakeSession::new().with_user_id(user_id).build();
+        let mut sessions = MockSessionsService::new();
+        let open = vec![target.clone()];
+        sessions
+            .expect_list_my_account()
+            .times(1)
+            .return_once(move |_| Ok(open));
+        sessions
+            .expect_revoke_by_id()
+            .times(1)
+            .return_once(|_| Err(SessionsError::NotFound));
+
+        let service = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        );
+        let err = service
+            .revoke_session(RevokeSession {
+                user_id,
+                session_id: target.id(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
     }
 
     #[tokio::test]

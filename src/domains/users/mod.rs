@@ -6,8 +6,9 @@ mod storage_postgres;
 pub use grpc_handler::server;
 pub use models::{
     AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    ListUsers, LoggedInUser, LoginOutcome, NewUser, Role, SessionLimitReached, SetRole,
-    StartChangePassword, StartLogin, StartRegistration, User, UsersPage, UsersStats,
+    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RevokeSession, Role,
+    SessionLimitReached, SetRole, StartChangePassword, StartLogin, StartRegistration, User,
+    UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -20,6 +21,7 @@ use async_trait::async_trait;
 use mockall::automock;
 
 use crate::domains::errors;
+use crate::domains::sessions::Session;
 use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error, Clone)]
@@ -156,6 +158,17 @@ pub trait UsersService: Send + Sync {
     /// in place of the old value. Fails if `user_id` doesn't match a known
     /// account.
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()>;
+
+    /// Lists every session open on the account `input.user_id` belongs to,
+    /// across all of its users, oldest first — the sessions its plan's
+    /// `max_sessions` counts.
+    async fn list_sessions(&self, input: ListSessions) -> Result<Vec<Session>>;
+
+    /// Closes `input.session_id`, which must be one of the sessions
+    /// [`UsersService::list_sessions`] lists for `input.user_id`: fails with
+    /// [`UsersError::NotFound`] otherwise, so a caller can't close another
+    /// account's session.
+    async fn revoke_session(&self, input: RevokeSession) -> Result<()>;
 
     /// Lists users, oldest first, a page at a time — see [`ListUsers`].
     async fn list(&self, input: ListUsers) -> Result<UsersPage>;

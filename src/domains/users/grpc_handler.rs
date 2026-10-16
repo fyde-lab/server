@@ -4,9 +4,9 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    FinishChangePassword, FinishLogin, LoggedInUser, LoginOutcome, NewUser, Role,
-    SessionLimitReached, StartChangePassword, StartLogin, StartRegistration, User, UsersError,
-    UsersService,
+    FinishChangePassword, FinishLogin, ListSessions, LoggedInUser, LoginOutcome, NewUser,
+    RevokeSession, Role, SessionLimitReached, StartChangePassword, StartLogin, StartRegistration,
+    User, UsersError, UsersService,
 };
 use crate::domains::errors::ErrorsService;
 use crate::domains::sessions::{Session, SessionsError, SessionsService};
@@ -18,8 +18,9 @@ pub mod proto {
 
 use proto::{
     FinishChangePasswordRequest, FinishChangePasswordResponse, FinishLoginRequest,
-    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse, LoginSucceeded,
-    LogoutRequest, LogoutResponse, Role as ProtoRole, SessionInfo,
+    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse,
+    ListSessionsRequest, ListSessionsResponse, LoginSucceeded, LogoutRequest, LogoutResponse,
+    RevokeSessionRequest, RevokeSessionResponse, Role as ProtoRole, SessionInfo,
     SessionLimitReached as ProtoSessionLimitReached, StartChangePasswordRequest,
     StartChangePasswordResponse, StartLoginRequest, StartLoginResponse, StartRegistrationRequest,
     StartRegistrationResponse, finish_login_response,
@@ -264,6 +265,60 @@ impl UsersServiceTrait for UsersGrpcService {
             Err(err) => {
                 tracing::error!(error = %err, "failed to close session");
                 Err(Status::internal("failed to close session"))
+            }
+        }
+    }
+
+    /// Lists the sessions open on the account behind the session
+    /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
+    /// authenticated this call against, flagging which one that is.
+    async fn list_sessions(
+        &self,
+        request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        let session = auth::session(&request)?;
+        let (user_id, current_session_id) = (session.user_id(), session.id());
+
+        match self.service.list_sessions(ListSessions { user_id }).await {
+            Ok(sessions) => Ok(Response::new(ListSessionsResponse {
+                sessions: sessions.into_iter().map(Into::into).collect(),
+                current_session_id: current_session_id.to_string(),
+            })),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to list sessions");
+                }
+                Err(self.to_status(err))
+            }
+        }
+    }
+
+    /// Closes one of the sessions of the account behind the session
+    /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
+    /// authenticated this call against, failing with `NOT_FOUND` if
+    /// `request.session_id` isn't one of them.
+    async fn revoke_session(
+        &self,
+        request: Request<RevokeSessionRequest>,
+    ) -> Result<Response<RevokeSessionResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let session_id = Uuid::parse_str(&request.into_inner().session_id)
+            .map_err(|err| Status::invalid_argument(format!("invalid session_id: {err}")))?;
+
+        match self
+            .service
+            .revoke_session(RevokeSession {
+                user_id,
+                session_id,
+            })
+            .await
+        {
+            Ok(()) => Ok(Response::new(RevokeSessionResponse {})),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to revoke session");
+                }
+                Err(self.to_status(err))
             }
         }
     }
@@ -829,6 +884,153 @@ mod tests {
 
         let err = grpc
             .logout(Request::new(LogoutRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// Builds a request authenticated as the session behind `token`, as
+    /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] would.
+    async fn authenticated<T>(grpc: &UsersGrpcService, token: &str, message: T) -> Request<T> {
+        let session = grpc.sessions.fetch_by_token(token).await.unwrap().unwrap();
+        let mut request = Request::new(message);
+        request.extensions_mut().insert(session);
+        request
+    }
+
+    #[tokio::test]
+    async fn list_sessions_lists_the_accounts_sessions_and_flags_the_current_one() {
+        let (grpc, _pool) = grpc_service().await;
+        // The first user is the admin, whose plan allows several sessions.
+        let registration = create_user(&grpc, "alice", "alice password", "Alice's laptop").await;
+        let login = opaque_login(&grpc, "alice", "alice password", "Alice's phone").await;
+        create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+
+        let request = authenticated(&grpc, &login.session_token, ListSessionsRequest {}).await;
+        let response = grpc.list_sessions(request).await.unwrap().into_inner();
+
+        let names: Vec<_> = response
+            .sessions
+            .iter()
+            .map(|session| session.device_name.as_str())
+            .collect();
+        assert_eq!(names, ["Alice's laptop", "Alice's phone"]);
+        let current = grpc
+            .sessions
+            .fetch_by_token(&login.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.current_session_id, current.id().to_string());
+        assert_ne!(registration.session_token, login.session_token);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_rejects_a_request_without_a_token() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let err = grpc
+            .list_sessions(Request::new(ListSessionsRequest {}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn revoke_session_closes_one_of_the_accounts_sessions() {
+        let (grpc, _pool) = grpc_service().await;
+        let registration = create_user(&grpc, "alice", "alice password", "Alice's laptop").await;
+        let login = opaque_login(&grpc, "alice", "alice password", "Alice's phone").await;
+        let laptop = grpc
+            .sessions
+            .fetch_by_token(&registration.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request = authenticated(
+            &grpc,
+            &login.session_token,
+            RevokeSessionRequest {
+                session_id: laptop.id().to_string(),
+            },
+        )
+        .await;
+        grpc.revoke_session(request).await.unwrap();
+
+        let closed = grpc
+            .sessions
+            .fetch_by_token(&registration.session_token)
+            .await
+            .unwrap();
+        assert_eq!(closed, None);
+        let still_open = grpc
+            .sessions
+            .fetch_by_token(&login.session_token)
+            .await
+            .unwrap();
+        assert!(still_open.is_some());
+    }
+
+    #[tokio::test]
+    async fn revoke_session_cannot_close_another_accounts_session() {
+        let (grpc, _pool) = grpc_service().await;
+        let admin = create_user(&grpc, "admin", "admin password", "device").await;
+        let bob = create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+        let admin_session = grpc
+            .sessions
+            .fetch_by_token(&admin.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request = authenticated(
+            &grpc,
+            &bob.session_token,
+            RevokeSessionRequest {
+                session_id: admin_session.id().to_string(),
+            },
+        )
+        .await;
+        let err = grpc.revoke_session(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let still_open = grpc
+            .sessions
+            .fetch_by_token(&admin.session_token)
+            .await
+            .unwrap();
+        assert_eq!(still_open, Some(admin_session));
+    }
+
+    #[tokio::test]
+    async fn revoke_session_rejects_a_malformed_session_id() {
+        let (grpc, _pool) = grpc_service().await;
+        let registration = create_user(&grpc, "alice", "alice password", "device").await;
+
+        let request = authenticated(
+            &grpc,
+            &registration.session_token,
+            RevokeSessionRequest {
+                session_id: "not-a-uuid".to_string(),
+            },
+        )
+        .await;
+        let err = grpc.revoke_session(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn revoke_session_rejects_a_request_without_a_token() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let err = grpc
+            .revoke_session(Request::new(RevokeSessionRequest {
+                session_id: uuid::Uuid::now_v7().to_string(),
+            }))
             .await
             .unwrap_err();
 

@@ -131,6 +131,23 @@ pub struct FinishChangePassword {
     pub encrypted_master_key: Vec<u8>,
 }
 
+/// Input to [`super::UsersService::list_sessions`]. `user_id` comes from the
+/// caller's already-authenticated session (see `tools::auth`), not a request
+/// field, so it isn't validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSessions {
+    pub user_id: Uuid,
+}
+
+/// Input to [`super::UsersService::revoke_session`]. `user_id` comes from the
+/// caller's already-authenticated session, like [`ListSessions`];
+/// `session_id` is checked against the caller's account by the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeSession {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+}
+
 /// Input to [`super::UsersService::list`]. Not validated here: only
 /// reachable through `admin::AdminService::list_users`, which validates its
 /// own input first.
