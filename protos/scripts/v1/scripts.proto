@@ -213,8 +213,8 @@ message UpdateScriptResponse {
 }
 
 message ListUserScriptsRequest {
-  // How many scripts to return at most, from 1 to 50. 0 means the default,
-  // 20; anything above 50 is treated as 50.
+  // How many scripts to return at most, from 1 to 200. 0 means the default,
+  // 20; anything above 200 is treated as 200.
   uint32 page_size = 1;
   // Optional. The `next_page_token` of the previous page, to list the page
   // after it. Empty for the first page.
@@ -229,8 +229,8 @@ message ListUserScriptsResponse {
 }
 
 message ListPublicScriptsRequest {
-  // How many scripts to return at most, from 1 to 50. 0 means the default,
-  // 20; anything above 50 is treated as 50.
+  // How many scripts to return at most, from 1 to 200. 0 means the default,
+  // 20; anything above 200 is treated as 200.
   uint32 page_size = 1;
   // Optional. The `next_page_token` of the previous page, to list the page
   // after it. Empty for the first page.
