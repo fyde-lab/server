@@ -56,9 +56,12 @@ fn validate_script_type(script_type: &str) -> Result<()> {
 const DEFAULT_PAGE_SIZE: u32 = 20;
 
 /// The most scripts a listing page holds, whatever the caller asks for:
-/// a listing carries every script's settings, so a page has to stay small
-/// enough for the client to decode (tonic's default limit is 4 MiB).
-const MAX_PAGE_SIZE: u32 = 50;
+/// a listing carries every script's settings (but neither its content nor
+/// its icon), so a page has to stay small enough for the client to decode
+/// (tonic's default limit is 4 MiB) — a few KiB per script at most, so a
+/// few hundred KiB a page. Large enough for a client to fetch the whole
+/// catalog in one call, rather than one round trip per 20 scripts.
+const MAX_PAGE_SIZE: u32 = 200;
 
 /// The page size a listing asking for `page_size` gets: [`DEFAULT_PAGE_SIZE`]
 /// for 0, at most [`MAX_PAGE_SIZE`].
