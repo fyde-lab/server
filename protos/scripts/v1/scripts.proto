@@ -72,9 +72,6 @@ message ScriptParameter {
 }
 
 message Script {
-  reserved 4;
-  reserved "icon";
-
   // Canonical string form of a UUIDv7, assigned by the server.
   string id = 1;
   string name = 2;
@@ -139,9 +136,6 @@ message ScriptMetadata {
 }
 
 message CreateScriptRequest {
-  reserved 3;
-  reserved "icon";
-
   string name = 1;
   bool is_public = 2;
   string script = 4;
@@ -191,9 +185,6 @@ message DisableScriptRequest {
 message DisableScriptResponse {}
 
 message UpdateScriptRequest {
-  reserved 4;
-  reserved "icon";
-
   // Canonical string form of a UUIDv7.
   string id = 1;
   string name = 2;
