@@ -6,14 +6,15 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::domains::accounts::{AccountsService, FetchAccountPlan};
+use crate::domains::icons::{CheckIconExists, IconsService};
 use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, FetchScriptIcon,
-    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
-    ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
-    SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
+    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
+    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
+    storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -120,12 +121,14 @@ fn into_page(mut listed: Vec<(ScriptMetadata, ScriptsCursor)>, limit: u32) -> Sc
 /// assigns its initial version, and enforces each account's plan limit on
 /// enabled scripts, delegating persistence to an injected
 /// [`ScriptsStorage`] (through an injected [`Transactor`] where several
-/// storage calls must be atomic), and user/account lookups to the injected
-/// [`UsersService`]/[`AccountsService`].
+/// storage calls must be atomic), user/account lookups to the injected
+/// [`UsersService`]/[`AccountsService`], and checking a script's icon
+/// exists to the injected [`IconsService`].
 pub struct DefaultScriptsService {
     storage: Arc<dyn ScriptsStorage>,
     users: Arc<dyn UsersService>,
     accounts: Arc<dyn AccountsService>,
+    icons: Arc<dyn IconsService>,
     uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
     transactor: Arc<dyn Transactor>,
@@ -136,6 +139,7 @@ impl DefaultScriptsService {
         storage: Arc<dyn ScriptsStorage>,
         users: Arc<dyn UsersService>,
         accounts: Arc<dyn AccountsService>,
+        icons: Arc<dyn IconsService>,
         uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
         transactor: Arc<dyn Transactor>,
@@ -144,10 +148,34 @@ impl DefaultScriptsService {
             storage,
             users,
             accounts,
+            icons,
             uuid_provider,
             clock_provider,
             transactor,
         }
+    }
+
+    /// Fails with [`ScriptsError::InvalidInput`] if `icon_id` is set but
+    /// names no icon the `icons` domain stores.
+    async fn validate_icon_id(&self, icon_id: Option<Uuid>) -> Result<()> {
+        let Some(icon_id) = icon_id else {
+            return Ok(());
+        };
+
+        let exists = self
+            .icons
+            .exists(CheckIconExists { icon_id })
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to look up icon {icon_id}: {err}"))
+            })?;
+        if !exists {
+            return Err(ScriptsError::InvalidInput(format!(
+                "icon_id {icon_id} names no existing icon"
+            )));
+        }
+
+        Ok(())
     }
 }
 
@@ -160,13 +188,14 @@ impl ScriptsService for DefaultScriptsService {
             description,
             short_description,
             is_public,
-            icon,
+            icon_id,
             script,
             settings,
             r#type,
         } = new_script;
 
         validate_script_type(&r#type)?;
+        self.validate_icon_id(icon_id).await?;
 
         let checksum = compute_checksum(&script);
         let script = Script {
@@ -176,7 +205,7 @@ impl ScriptsService for DefaultScriptsService {
             description,
             short_description,
             is_public,
-            icon,
+            icon_id,
             version: 1,
             script,
             settings,
@@ -192,13 +221,6 @@ impl ScriptsService for DefaultScriptsService {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         self.storage.fetch_by_id(id).await
-    }
-
-    async fn fetch_icon(&self, input: FetchScriptIcon) -> Result<Option<Vec<u8>>> {
-        self.storage
-            .fetch_icon(input.script_id)
-            .await?
-            .ok_or(ScriptsError::NotFound)
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
@@ -290,6 +312,7 @@ impl ScriptsService for DefaultScriptsService {
                 }
 
                 validate_script_type(&update.r#type)?;
+                self.validate_icon_id(update.icon_id).await?;
 
                 let checksum = compute_checksum(&update.script);
                 let script = Script {
@@ -299,7 +322,7 @@ impl ScriptsService for DefaultScriptsService {
                     description: update.description,
                     short_description: update.short_description,
                     is_public: update.is_public,
-                    icon: update.icon,
+                    icon_id: update.icon_id,
                     version: existing.version + 1,
                     script: update.script,
                     settings: update.settings,
@@ -372,6 +395,7 @@ impl ScriptsService for DefaultScriptsService {
 mod tests {
     use super::*;
     use crate::domains::accounts::MockAccountsService;
+    use crate::domains::icons::{IconsError, MockIconsService};
     use crate::domains::plans::FakePlan;
     use crate::domains::scripts::storage_postgres::MockScriptsStorage;
     use crate::domains::scripts::{FakeScript, FakeScriptMetadata, ScriptSettings};
@@ -387,6 +411,7 @@ mod tests {
         let mut storage = MockScriptsStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
         let mut clock_provider = MockClockProvider::new();
+        let mut icons = MockIconsService::new();
 
         // Variables — checksum is overwritten to the value the service
         // itself will compute from `script.script`, since create() derives
@@ -395,6 +420,12 @@ mod tests {
         script.checksum = compute_checksum(&script.script);
 
         // Mocks
+        let icon_id = script.icon_id().unwrap();
+        icons
+            .expect_exists()
+            .withf(move |input| input.icon_id == icon_id)
+            .times(1)
+            .return_once(|_| Ok(true));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -414,6 +445,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(icons),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -424,7 +456,7 @@ mod tests {
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
-            icon: script.icon().map(|icon| icon.to_vec()),
+            icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: script.r#type().to_string(),
@@ -445,7 +477,10 @@ mod tests {
         let mut clock_provider = MockClockProvider::new();
 
         // Variables
-        let mut script = FakeScript::new().with_type("scraper").build();
+        let mut script = FakeScript::new()
+            .with_type("scraper")
+            .with_icon_id(None)
+            .build();
         script.checksum = compute_checksum(&script.script);
 
         // Mocks
@@ -468,6 +503,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -478,7 +514,7 @@ mod tests {
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
-            icon: script.icon().map(|icon| icon.to_vec()),
+            icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: "scraper".to_string(),
@@ -488,6 +524,88 @@ mod tests {
 
         // Asserts
         assert_eq!(created, script);
+    }
+
+    #[tokio::test]
+    async fn creating_a_script_with_an_unknown_icon_fails_with_invalid_input() {
+        // Init
+        let mut icons = MockIconsService::new();
+
+        // Variables
+        let icon_id = Uuid::now_v7();
+
+        // Mocks
+        icons
+            .expect_exists()
+            .withf(move |input| input.icon_id == icon_id)
+            .times(1)
+            .return_once(|_| Ok(false));
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(MockScriptsStorage::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(icons),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+        .create(NewScript {
+            user_id: Uuid::now_v7(),
+            name: "My Script".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            is_public: false,
+            icon_id: Some(icon_id),
+            script: "echo hello".to_string(),
+            settings: ScriptSettings::default(),
+            r#type: "parser".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn creating_a_script_fails_when_its_icon_cant_be_looked_up() {
+        // Init
+        let mut icons = MockIconsService::new();
+
+        // Mocks
+        icons
+            .expect_exists()
+            .times(1)
+            .return_once(|_| Err(IconsError::Storage("boom".to_string())));
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(MockScriptsStorage::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(icons),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+        .create(NewScript {
+            user_id: Uuid::now_v7(),
+            name: "My Script".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            is_public: false,
+            icon_id: Some(Uuid::now_v7()),
+            script: "echo hello".to_string(),
+            settings: ScriptSettings::default(),
+            r#type: "parser".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::Storage(_)), "{err:?}");
     }
 
     #[tokio::test]
@@ -513,6 +631,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -545,6 +664,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -555,85 +675,6 @@ mod tests {
 
         // Asserts
         assert_eq!(fetched, None);
-    }
-
-    fn service_with(storage: MockScriptsStorage) -> DefaultScriptsService {
-        DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(MockUuidProvider::new()),
-            Arc::new(MockClockProvider::new()),
-            Arc::new(FakeTransactor::new()),
-        )
-    }
-
-    #[tokio::test]
-    async fn fetches_the_icon_of_a_script() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_fetch_icon()
-            .with(eq(script_id))
-            .times(1)
-            .return_once(|_| Ok(Some(Some(vec![1, 2, 3]))));
-
-        // Run
-        let icon = service_with(storage)
-            .fetch_icon(FetchScriptIcon { script_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(icon, Some(vec![1, 2, 3]));
-    }
-
-    #[tokio::test]
-    async fn fetching_the_icon_of_a_script_without_one_returns_none() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_fetch_icon()
-            .with(eq(script_id))
-            .times(1)
-            .return_once(|_| Ok(Some(None)));
-
-        // Run
-        let icon = service_with(storage)
-            .fetch_icon(FetchScriptIcon { script_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(icon, None);
-    }
-
-    #[tokio::test]
-    async fn fetching_the_icon_of_an_unknown_script_fails_with_not_found() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_fetch_icon()
-            .with(eq(script_id))
-            .times(1)
-            .return_once(|_| Ok(None));
-
-        // Run
-        let result = service_with(storage)
-            .fetch_icon(FetchScriptIcon { script_id })
-            .await;
-
-        // Asserts
-        assert!(matches!(result, Err(ScriptsError::NotFound)));
     }
 
     /// Mocks resolving `user` to its account and the account to a plan
@@ -696,6 +737,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(users),
             Arc::new(accounts),
+            Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(clock_provider),
             transactor.clone(),
@@ -735,6 +777,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(users),
             Arc::new(accounts),
+            Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
             transactor.clone(),
@@ -771,6 +814,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
             Arc::new(FakeTransactor::new()),
@@ -803,6 +847,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -1047,10 +1092,12 @@ mod tests {
         let mut storage = MockScriptsStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let mut clock_provider = MockClockProvider::new();
+        let mut icons = MockIconsService::new();
 
         // Variables
         let existing = FakeScript::new().with_version(1).build();
         let now = crate::testing::random_past_time();
+        let icon_id = Uuid::now_v7();
 
         // Mocks
         let returned_existing = existing.clone();
@@ -1059,6 +1106,11 @@ mod tests {
             .with(eq(existing.id()))
             .times(1)
             .return_once(move |_| Ok(Some(returned_existing)));
+        icons
+            .expect_exists()
+            .withf(move |input| input.icon_id == icon_id)
+            .times(1)
+            .return_once(|_| Ok(true));
         clock_provider.expect_now().times(1).return_const(now);
         storage
             .expect_update()
@@ -1072,6 +1124,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(icons),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             transactor.clone(),
@@ -1083,7 +1136,7 @@ mod tests {
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
             is_public: true,
-            icon: Some(vec![9, 9, 9]),
+            icon_id: Some(icon_id),
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
@@ -1095,6 +1148,7 @@ mod tests {
         assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
         assert_eq!(updated.version(), 2);
         assert_eq!(updated.name(), "New Name");
+        assert_eq!(updated.icon_id(), Some(icon_id));
         assert_eq!(updated.last_updated(), now);
         assert_eq!(updated.checksum(), compute_checksum("echo updated"));
     }
@@ -1119,6 +1173,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -1130,7 +1185,7 @@ mod tests {
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
             is_public: false,
-            icon: None,
+            icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
@@ -1167,6 +1222,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             transactor.clone(),
@@ -1178,7 +1234,7 @@ mod tests {
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
             is_public: false,
-            icon: None,
+            icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
@@ -1204,6 +1260,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -1214,7 +1271,7 @@ mod tests {
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
-            icon: script.icon().map(|icon| icon.to_vec()),
+            icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: String::new(),
@@ -1239,6 +1296,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -1249,7 +1307,7 @@ mod tests {
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
-            icon: script.icon().map(|icon| icon.to_vec()),
+            icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: "spreadsheet".to_string(),
@@ -1282,6 +1340,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
@@ -1293,7 +1352,7 @@ mod tests {
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
             is_public: true,
-            icon: None,
+            icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: String::new(),
@@ -1331,6 +1390,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
             transactor,

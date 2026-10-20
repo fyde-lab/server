@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
 use super::{
-    FetchScriptIcon, ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
-    ScriptSettings, ScriptsError, ScriptsService, UpdateScript,
+    ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptSettings,
+    ScriptsError, ScriptsService, UpdateScript,
 };
 use crate::tools::auth;
 
@@ -17,9 +17,9 @@ pub mod proto {
 
 use proto::{
     CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
-    EnableScriptRequest, EnableScriptResponse, FetchScriptIconRequest, FetchScriptIconResponse,
-    FetchScriptRequest, FetchScriptResponse, ListPublicScriptsRequest, ListPublicScriptsResponse,
-    ListUserScriptsRequest, ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
+    EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
+    ListPublicScriptsRequest, ListPublicScriptsResponse, ListUserScriptsRequest,
+    ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -44,6 +44,7 @@ impl ScriptsServiceTrait for GrpcService {
     ) -> Result<Response<CreateScriptResponse>, Status> {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
+        let icon_id = parse_optional_uuid("icon_id", &request.icon_id)?;
 
         let script = self
             .service
@@ -53,7 +54,7 @@ impl ScriptsServiceTrait for GrpcService {
                 description: request.description,
                 short_description: request.short_description,
                 is_public: request.is_public,
-                icon: (!request.icon.is_empty()).then_some(request.icon),
+                icon_id,
                 script: request.script,
                 settings: ScriptSettings {
                     parameters: parameters_into_domain(request.parameters),
@@ -93,32 +94,6 @@ impl ScriptsServiceTrait for GrpcService {
 
         Ok(Response::new(FetchScriptResponse {
             script: Some(script.into()),
-        }))
-    }
-
-    /// Fetches the icon of the script matching `id`, empty if it has none.
-    /// Fails with NOT_FOUND if the script doesn't exist.
-    async fn fetch_script_icon(
-        &self,
-        request: Request<FetchScriptIconRequest>,
-    ) -> Result<Response<FetchScriptIconResponse>, Status> {
-        auth::session(&request)?;
-        let script_id = parse_uuid("id", &request.into_inner().id)?;
-
-        let icon = self
-            .service
-            .fetch_icon(FetchScriptIcon { script_id })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::NotFound => Status::not_found("script not found"),
-                err => {
-                    tracing::error!(error = %err, %script_id, "failed to fetch script icon");
-                    Status::internal("failed to fetch script icon")
-                }
-            })?;
-
-        Ok(Response::new(FetchScriptIconResponse {
-            icon: icon.unwrap_or_default(),
         }))
     }
 
@@ -182,6 +157,7 @@ impl ScriptsServiceTrait for GrpcService {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
         let id = parse_uuid("id", &request.id)?;
+        let icon_id = parse_optional_uuid("icon_id", &request.icon_id)?;
 
         let script = self
             .service
@@ -192,7 +168,7 @@ impl ScriptsServiceTrait for GrpcService {
                 description: request.description,
                 short_description: request.short_description,
                 is_public: request.is_public,
-                icon: (!request.icon.is_empty()).then_some(request.icon),
+                icon_id,
                 script: request.script,
                 settings: ScriptSettings {
                     parameters: parameters_into_domain(request.parameters),
@@ -286,6 +262,16 @@ fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
         .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
 }
 
+/// Like [`parse_uuid`], but an empty `value` (an unset optional field)
+/// reads as `None`.
+fn parse_optional_uuid(field: &str, value: &str) -> Result<Option<Uuid>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+
+    parse_uuid(field, value).map(Some)
+}
+
 impl From<Script> for proto::Script {
     fn from(script: Script) -> Self {
         let last_updated = script
@@ -298,7 +284,6 @@ impl From<Script> for proto::Script {
             id: script.id().to_string(),
             name: script.name().to_string(),
             is_public: script.is_public(),
-            icon: script.icon().map(|icon| icon.to_vec()).unwrap_or_default(),
             version: script.version(),
             script: script.script().to_string(),
             last_updated,
@@ -307,6 +292,10 @@ impl From<Script> for proto::Script {
             allowed_domains: script.allowed_domains().to_vec(),
             r#type: script.r#type().to_string(),
             parameters: parameters_into_proto(script.parameters()),
+            icon_id: script
+                .icon_id()
+                .map(|icon_id| icon_id.to_string())
+                .unwrap_or_default(),
         }
     }
 }
@@ -330,6 +319,10 @@ impl From<ScriptMetadata> for proto::ScriptMetadata {
             allowed_domains: metadata.allowed_domains().to_vec(),
             r#type: metadata.r#type().to_string(),
             parameters: parameters_into_proto(metadata.parameters()),
+            icon_id: metadata
+                .icon_id()
+                .map(|icon_id| icon_id.to_string())
+                .unwrap_or_default(),
         }
     }
 }
@@ -391,6 +384,7 @@ fn parameters_into_proto(
 mod tests {
     use super::*;
     use crate::domains::accounts::{DefaultAccountsService, PostgresAccountsStorage};
+    use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
     use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
     use crate::domains::sessions::FakeSession;
@@ -427,11 +421,19 @@ mod tests {
             transactor.clone(),
         );
 
+        let icons = DefaultIconsService::new(
+            Arc::new(PostgresIconsStorage::new(pool.clone())),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(DefaultClockProvider),
+            transactor.clone(),
+        );
+
         let storage = PostgresScriptsStorage::new(pool.clone());
         let service: Arc<dyn ScriptsService> = Arc::new(DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(users),
             Arc::new(accounts),
+            Arc::new(icons),
             Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
             transactor,
@@ -444,16 +446,32 @@ mod tests {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 
+    /// Inserts a fixture icon, returning its id as a request carries it.
+    async fn insert_icon(pool: &sqlx::PgPool) -> String {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO icons (id, content, checksum, created_at) VALUES ($1, $2, $3, 1700000000)",
+        )
+        .bind(id)
+        .bind(vec![1u8, 2, 3])
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+        id.to_string()
+    }
+
     #[tokio::test]
     async fn creates_a_script_for_the_authenticated_user() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
+        let icon_id = insert_icon(&pool).await;
 
         let mut request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: true,
-            icon: vec![1, 2, 3],
+            icon_id: icon_id.clone(),
             script: "echo hello".to_string(),
             description: "Does something useful".to_string(),
             short_description: "Does something".to_string(),
@@ -468,7 +486,7 @@ mod tests {
 
         assert_eq!(script.name, "My Script");
         assert!(script.is_public);
-        assert_eq!(script.icon, vec![1, 2, 3]);
+        assert_eq!(script.icon_id, icon_id);
         assert_eq!(script.version, 1);
         assert!(Uuid::parse_str(&script.id).is_ok());
         assert_eq!(script.description, "Does something useful");
@@ -517,7 +535,7 @@ mod tests {
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Scraper".to_string(),
             is_public: true,
-            icon: vec![],
+            icon_id: String::new(),
             script: "return { run = function(parameters) end }".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -559,7 +577,7 @@ mod tests {
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -606,15 +624,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetches_the_icon_left_out_of_the_listings() {
+    async fn lists_scripts_with_their_icon_id() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
+        let icon_id = insert_icon(&pool).await;
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: true,
-            icon: vec![1, 2, 3],
+            icon_id: icon_id.clone(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -623,51 +642,45 @@ mod tests {
             parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
-        let script_id = grpc
-            .create_script(create_request)
+        grpc.create_script(create_request).await.unwrap();
+
+        let mut list_request = Request::new(ListPublicScriptsRequest::default());
+        list_request.extensions_mut().insert(session);
+        let scripts = grpc
+            .list_public_scripts(list_request)
             .await
             .unwrap()
             .into_inner()
-            .script
-            .unwrap()
-            .id;
+            .scripts;
 
-        let mut icon_request = Request::new(FetchScriptIconRequest { id: script_id });
-        icon_request.extensions_mut().insert(session);
-        let icon = grpc
-            .fetch_script_icon(icon_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .icon;
-
-        assert_eq!(icon, vec![1, 2, 3]);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].icon_id, icon_id);
     }
 
     #[tokio::test]
-    async fn fetching_the_icon_of_an_unknown_script_returns_not_found() {
-        let (grpc, _pool) = grpc_service().await;
-        let mut request = Request::new(FetchScriptIconRequest {
-            id: Uuid::now_v7().to_string(),
-        });
-        request.extensions_mut().insert(FakeSession::new().build());
+    async fn creating_a_script_with_an_unknown_or_malformed_icon_id_is_rejected() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
 
-        let err = grpc.fetch_script_icon(request).await.unwrap_err();
+        for icon_id in [Uuid::now_v7().to_string(), "not-a-uuid".to_string()] {
+            let mut request = Request::new(CreateScriptRequest {
+                name: "My Script".to_string(),
+                is_public: true,
+                icon_id,
+                script: "echo hello".to_string(),
+                description: String::new(),
+                short_description: String::new(),
+                allowed_domains: Vec::new(),
+                r#type: "parser".to_string(),
+                parameters: Default::default(),
+            });
+            request.extensions_mut().insert(session.clone());
 
-        assert_eq!(err.code(), tonic::Code::NotFound);
-    }
+            let err = grpc.create_script(request).await.unwrap_err();
 
-    #[tokio::test]
-    async fn fetching_an_icon_with_a_malformed_id_is_rejected() {
-        let (grpc, _pool) = grpc_service().await;
-        let mut request = Request::new(FetchScriptIconRequest {
-            id: "not-a-uuid".to_string(),
-        });
-        request.extensions_mut().insert(FakeSession::new().build());
-
-        let err = grpc.fetch_script_icon(request).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[tokio::test]
@@ -692,7 +705,7 @@ mod tests {
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -734,7 +747,7 @@ mod tests {
             let mut create_request = Request::new(CreateScriptRequest {
                 name: "My Script".to_string(),
                 is_public: false,
-                icon: vec![],
+                icon_id: String::new(),
                 script: "echo hello".to_string(),
                 description: String::new(),
                 short_description: String::new(),
@@ -785,7 +798,7 @@ mod tests {
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -831,7 +844,7 @@ mod tests {
         let mut public_request = Request::new(CreateScriptRequest {
             name: "Public Script".to_string(),
             is_public: true,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -851,7 +864,7 @@ mod tests {
         let mut private_request = Request::new(CreateScriptRequest {
             name: "Private Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -885,7 +898,7 @@ mod tests {
             let mut create_request = Request::new(CreateScriptRequest {
                 name: name.to_string(),
                 is_public: true,
-                icon: vec![],
+                icon_id: String::new(),
                 script: "echo hello".to_string(),
                 description: String::new(),
                 short_description: String::new(),
@@ -963,11 +976,12 @@ mod tests {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
+        let icon_id = insert_icon(&pool).await;
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -988,7 +1002,7 @@ mod tests {
             id: created.id.clone(),
             name: "New Name".to_string(),
             is_public: true,
-            icon: vec![9, 9, 9],
+            icon_id: icon_id.clone(),
             script: "echo updated".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
@@ -1009,7 +1023,7 @@ mod tests {
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "New Name");
         assert!(updated.is_public);
-        assert_eq!(updated.icon, vec![9, 9, 9]);
+        assert_eq!(updated.icon_id, icon_id);
         assert_eq!(updated.script, "echo updated");
         assert_eq!(updated.description, "New description");
         assert_eq!(updated.short_description, "New short description");
@@ -1027,7 +1041,7 @@ mod tests {
             id: Uuid::now_v7().to_string(),
             name: "New Name".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo updated".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -1053,7 +1067,7 @@ mod tests {
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
             short_description: String::new(),
@@ -1074,7 +1088,7 @@ mod tests {
             id: created.id.clone(),
             name: "New Name".to_string(),
             is_public: false,
-            icon: vec![],
+            icon_id: String::new(),
             script: "echo updated".to_string(),
             description: String::new(),
             short_description: String::new(),
