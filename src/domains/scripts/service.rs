@@ -10,10 +10,10 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
-    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
-    storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, FetchScriptIcon,
+    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
+    ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
+    SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -55,7 +55,7 @@ fn validate_script_type(script_type: &str) -> Result<()> {
 const DEFAULT_PAGE_SIZE: u32 = 20;
 
 /// The most scripts a listing page holds, whatever the caller asks for:
-/// a listing carries every script's icon, so a page has to stay small
+/// a listing carries every script's settings, so a page has to stay small
 /// enough for the client to decode (tonic's default limit is 4 MiB).
 const MAX_PAGE_SIZE: u32 = 50;
 
@@ -192,6 +192,13 @@ impl ScriptsService for DefaultScriptsService {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         self.storage.fetch_by_id(id).await
+    }
+
+    async fn fetch_icon(&self, input: FetchScriptIcon) -> Result<Option<Vec<u8>>> {
+        self.storage
+            .fetch_icon(input.script_id)
+            .await?
+            .ok_or(ScriptsError::NotFound)
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
@@ -548,6 +555,85 @@ mod tests {
 
         // Asserts
         assert_eq!(fetched, None);
+    }
+
+    fn service_with(storage: MockScriptsStorage) -> DefaultScriptsService {
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn fetches_the_icon_of_a_script() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_fetch_icon()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(Some(Some(vec![1, 2, 3]))));
+
+        // Run
+        let icon = service_with(storage)
+            .fetch_icon(FetchScriptIcon { script_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(icon, Some(vec![1, 2, 3]));
+    }
+
+    #[tokio::test]
+    async fn fetching_the_icon_of_a_script_without_one_returns_none() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_fetch_icon()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(Some(None)));
+
+        // Run
+        let icon = service_with(storage)
+            .fetch_icon(FetchScriptIcon { script_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(icon, None);
+    }
+
+    #[tokio::test]
+    async fn fetching_the_icon_of_an_unknown_script_fails_with_not_found() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_fetch_icon()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let result = service_with(storage)
+            .fetch_icon(FetchScriptIcon { script_id })
+            .await;
+
+        // Asserts
+        assert!(matches!(result, Err(ScriptsError::NotFound)));
     }
 
     /// Mocks resolving `user` to its account and the account to a plan

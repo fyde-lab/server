@@ -14,6 +14,10 @@ service ScriptsService {
   // exist.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
+  // Fetches the icon of the script matching `id`, which the listings leave
+  // out. Fails with NOT_FOUND if the script doesn't exist.
+  rpc FetchScriptIcon(FetchScriptIconRequest) returns (FetchScriptIconResponse);
+
   // Enables `script_id` for the authenticated user. Enabling an
   // already-enabled script is a no-op.
   rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
@@ -29,13 +33,14 @@ service ScriptsService {
 
   // Lists the scripts currently enabled for the authenticated user, most
   // recently enabled first, a page at a time. Only their metadata is
-  // returned: fetch a script with FetchScript for its content.
+  // returned: fetch a script with FetchScript for its content, and
+  // FetchScriptIcon for its icon.
   rpc ListUserScripts(ListUserScriptsRequest) returns (ListUserScriptsResponse);
 
   // Lists every script marked public, regardless of who owns it or whether
   // the authenticated user has it enabled, most recently updated first, a
   // page at a time. Only their metadata is returned: fetch a script with
-  // FetchScript for its content.
+  // FetchScript for its content, and FetchScriptIcon for its icon.
   rpc ListPublicScripts(ListPublicScriptsRequest) returns (ListPublicScriptsResponse);
 }
 
@@ -98,18 +103,17 @@ message Script {
   map<string, ScriptParameter> parameters = 13;
 }
 
-// Everything about a script but its content (`Script.script`), as returned
-// by the listings. Its fields keep `Script`'s numbers.
+// Everything about a script but its content (`Script.script`) and icon
+// (`Script.icon`, fetched with FetchScriptIcon), as returned by the
+// listings. Its fields keep `Script`'s numbers.
 message ScriptMetadata {
-  reserved 6;
-  reserved "script";
+  reserved 4, 6;
+  reserved "icon", "script";
 
   // Canonical string form of a UUIDv7, assigned by the server.
   string id = 1;
   string name = 2;
   bool is_public = 3;
-  // Optional icon image, opaque to the server.
-  bytes icon = 4;
   uint64 version = 5;
   // Unix timestamp, in seconds, of the last time this script was updated.
   int64 last_updated = 7;
@@ -161,6 +165,16 @@ message FetchScriptRequest {
 
 message FetchScriptResponse {
   Script script = 1;
+}
+
+message FetchScriptIconRequest {
+  // Canonical string form of a UUIDv7.
+  string id = 1;
+}
+
+message FetchScriptIconResponse {
+  // The script's icon image, opaque to the server. Empty if it has none.
+  bytes icon = 1;
 }
 
 message EnableScriptRequest {
