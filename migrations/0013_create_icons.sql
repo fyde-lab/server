@@ -10,25 +10,7 @@ CREATE TABLE IF NOT EXISTS icons (
     created_at BIGINT NOT NULL
 );
 
--- A script now points at its icon rather than embedding it.
-ALTER TABLE scripts ADD COLUMN icon_id UUID NULL REFERENCES icons (id);
-
--- Move every embedded icon into `icons`, once per distinct image, and point
--- each script at it.
-INSERT INTO icons (id, content, checksum, created_at)
-SELECT gen_random_uuid(), icon, checksum, created_at
-FROM (
-    SELECT DISTINCT ON (encode(sha256(icon), 'hex'))
-        icon,
-        encode(sha256(icon), 'hex') AS checksum,
-        last_updated AS created_at
-    FROM scripts
-    WHERE icon IS NOT NULL AND length(icon) > 0
-    ORDER BY encode(sha256(icon), 'hex'), last_updated
-) AS distinct_icons;
-
-UPDATE scripts SET icon_id = icons.id
-FROM icons
-WHERE scripts.icon IS NOT NULL AND icons.checksum = encode(sha256(scripts.icon), 'hex');
-
+-- A script now points at its icon rather than embedding it. Embedded icons
+-- are dropped, not migrated: publishing a script again sets its icon.
 ALTER TABLE scripts DROP COLUMN icon;
+ALTER TABLE scripts ADD COLUMN icon_id UUID NULL REFERENCES icons (id);
