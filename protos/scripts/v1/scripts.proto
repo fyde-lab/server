@@ -14,10 +14,6 @@ service ScriptsService {
   // exist.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
-  // Fetches the icon of the script matching `id`, which the listings leave
-  // out. Fails with NOT_FOUND if the script doesn't exist.
-  rpc FetchScriptIcon(FetchScriptIconRequest) returns (FetchScriptIconResponse);
-
   // Enables `script_id` for the authenticated user. Enabling an
   // already-enabled script is a no-op.
   rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
@@ -33,14 +29,15 @@ service ScriptsService {
 
   // Lists the scripts currently enabled for the authenticated user, most
   // recently enabled first, a page at a time. Only their metadata is
-  // returned: fetch a script with FetchScript for its content, and
-  // FetchScriptIcon for its icon.
+  // returned: fetch a script with FetchScript for its content, and its icon
+  // with icons.v1.IconsService's FetchIcon.
   rpc ListUserScripts(ListUserScriptsRequest) returns (ListUserScriptsResponse);
 
   // Lists every script marked public, regardless of who owns it or whether
   // the authenticated user has it enabled, most recently updated first, a
   // page at a time. Only their metadata is returned: fetch a script with
-  // FetchScript for its content, and FetchScriptIcon for its icon.
+  // FetchScript for its content, and its icon with icons.v1.IconsService's
+  // FetchIcon.
   rpc ListPublicScripts(ListPublicScriptsRequest) returns (ListPublicScriptsResponse);
 }
 
@@ -75,12 +72,13 @@ message ScriptParameter {
 }
 
 message Script {
+  reserved 4;
+  reserved "icon";
+
   // Canonical string form of a UUIDv7, assigned by the server.
   string id = 1;
   string name = 2;
   bool is_public = 3;
-  // Optional icon image, opaque to the server.
-  bytes icon = 4;
   uint64 version = 5;
   string script = 6;
   // Unix timestamp, in seconds, of the last time this script was updated.
@@ -101,11 +99,13 @@ message Script {
   // The parameters this script needs from the user before it can run,
   // keyed by the parameter's machine name.
   map<string, ScriptParameter> parameters = 13;
+  // The id of the script's icon (see icons.v1.IconsService), canonical
+  // string form of a UUID. Empty if it has none.
+  string icon_id = 14;
 }
 
-// Everything about a script but its content (`Script.script`) and icon
-// (`Script.icon`, fetched with FetchScriptIcon), as returned by the
-// listings. Its fields keep `Script`'s numbers.
+// Everything about a script but its content (`Script.script`), as returned
+// by the listings. Its fields keep `Script`'s numbers.
 message ScriptMetadata {
   reserved 4, 6;
   reserved "icon", "script";
@@ -133,12 +133,17 @@ message ScriptMetadata {
   // The parameters this script needs from the user before it can run,
   // keyed by the parameter's machine name.
   map<string, ScriptParameter> parameters = 13;
+  // The id of the script's icon (see icons.v1.IconsService), canonical
+  // string form of a UUID. Empty if it has none.
+  string icon_id = 14;
 }
 
 message CreateScriptRequest {
+  reserved 3;
+  reserved "icon";
+
   string name = 1;
   bool is_public = 2;
-  bytes icon = 3;
   string script = 4;
   string description = 5;
   string short_description = 6;
@@ -152,6 +157,10 @@ message CreateScriptRequest {
   // The parameters this script needs from the user before it can run,
   // keyed by the parameter's machine name.
   map<string, ScriptParameter> parameters = 10;
+  // Optional. The id of an icon created beforehand with
+  // icons.v1.IconsService's CreateIcon. Fails with INVALID_ARGUMENT if no
+  // such icon exists.
+  string icon_id = 11;
 }
 
 message CreateScriptResponse {
@@ -165,16 +174,6 @@ message FetchScriptRequest {
 
 message FetchScriptResponse {
   Script script = 1;
-}
-
-message FetchScriptIconRequest {
-  // Canonical string form of a UUIDv7.
-  string id = 1;
-}
-
-message FetchScriptIconResponse {
-  // The script's icon image, opaque to the server. Empty if it has none.
-  bytes icon = 1;
 }
 
 message EnableScriptRequest {
@@ -192,11 +191,13 @@ message DisableScriptRequest {
 message DisableScriptResponse {}
 
 message UpdateScriptRequest {
+  reserved 4;
+  reserved "icon";
+
   // Canonical string form of a UUIDv7.
   string id = 1;
   string name = 2;
   bool is_public = 3;
-  bytes icon = 4;
   string script = 5;
   string description = 6;
   string short_description = 7;
@@ -210,6 +211,10 @@ message UpdateScriptRequest {
   // The parameters this script needs from the user before it can run,
   // keyed by the parameter's machine name.
   map<string, ScriptParameter> parameters = 11;
+  // Optional. The id of an icon created beforehand with
+  // icons.v1.IconsService's CreateIcon. Fails with INVALID_ARGUMENT if no
+  // such icon exists.
+  string icon_id = 12;
 }
 
 message UpdateScriptResponse {

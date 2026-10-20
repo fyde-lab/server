@@ -20,6 +20,7 @@ use domains::changelog::{
 };
 use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
+use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
 use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
@@ -111,11 +112,20 @@ async fn serve(
             transactor.clone(),
         ));
 
+    let icons_storage = PostgresIconsStorage::new(pool.clone());
+    let icons_service: Arc<dyn icons::IconsService> = Arc::new(DefaultIconsService::new(
+        Arc::new(icons_storage),
+        uuid_provider.clone(),
+        clock_provider.clone(),
+        transactor.clone(),
+    ));
+
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
         users_service.clone(),
         accounts_service.clone(),
+        icons_service.clone(),
         uuid_provider,
         clock_provider,
         transactor.clone(),
@@ -159,6 +169,7 @@ async fn serve(
         ))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
+        .add_service(icons::server(icons_service))
         .add_service(usage::server(usage_service))
         .add_service(attributes::server(attributes_service))
         .add_service(status::server())

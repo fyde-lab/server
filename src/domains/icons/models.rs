@@ -1,0 +1,155 @@
+use std::time::SystemTime;
+
+use uuid::Uuid;
+use validator::Validate;
+
+/// The largest an icon's content can be, in bytes (1 MiB).
+pub const MAX_ICON_SIZE: u64 = 1024 * 1024;
+
+/// An image shown for another entity (e.g. a script's icon), opaque to the
+/// server. Never updated once created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Icon {
+    pub(super) id: Uuid,
+    pub(super) content: Vec<u8>,
+    /// Hex-encoded SHA-256 digest of `content`, computed by
+    /// `IconsService::create` to find an existing icon with the same
+    /// content — never caller-supplied.
+    pub(super) checksum: String,
+    pub(super) created_at: SystemTime,
+}
+
+impl Icon {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// The encoded image (e.g. a PNG).
+    pub fn content(&self) -> &[u8] {
+        &self.content
+    }
+
+    /// Only read by test fixtures today: production code never needs it
+    /// back.
+    #[cfg(test)]
+    pub fn checksum(&self) -> &str {
+        &self.checksum
+    }
+}
+
+/// Input to [`super::IconsService::create`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct CreateIcon {
+    #[validate(length(min = 1, max = MAX_ICON_SIZE))]
+    pub content: Vec<u8>,
+}
+
+/// Input to [`super::IconsService::fetch`]. Nothing to validate: `icon_id`
+/// is already parsed as a UUID by the gRPC handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchIcon {
+    pub icon_id: Uuid,
+}
+
+/// Input to [`super::IconsService::exists`]. Nothing to validate, for the
+/// same reason as [`FetchIcon`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckIconExists {
+    pub icon_id: Uuid,
+}
+
+/// Builds an [`Icon`] filled with random-but-plausible data, overridable
+/// field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeIcon {
+    icon: Icon,
+}
+
+#[cfg(test)]
+impl FakeIcon {
+    pub(crate) fn new() -> Self {
+        Self {
+            icon: Icon {
+                id: Uuid::now_v7(),
+                content: crate::testing::random_bytes(32),
+                checksum: crate::testing::random_hex(32),
+                created_at: crate::testing::random_past_time(),
+            },
+        }
+    }
+
+    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+        self.icon.id = id;
+        self
+    }
+
+    pub(crate) fn with_content(mut self, content: Vec<u8>) -> Self {
+        self.icon.content = content;
+        self
+    }
+
+    pub(crate) fn with_checksum(mut self, checksum: impl Into<String>) -> Self {
+        self.icon.checksum = checksum.into();
+        self
+    }
+
+    pub(crate) fn with_created_at(mut self, created_at: SystemTime) -> Self {
+        self.icon.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn build(self) -> Icon {
+        self.icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_icon_accepts_content_up_to_the_limit() {
+        let input = CreateIcon {
+            content: vec![0; MAX_ICON_SIZE as usize],
+        };
+
+        assert!(input.validate().is_ok());
+    }
+
+    #[test]
+    fn create_icon_rejects_empty_content() {
+        assert!(CreateIcon { content: vec![] }.validate().is_err());
+    }
+
+    #[test]
+    fn create_icon_rejects_content_larger_than_the_limit() {
+        let input = CreateIcon {
+            content: vec![0; MAX_ICON_SIZE as usize + 1],
+        };
+
+        assert!(input.validate().is_err());
+    }
+
+    #[test]
+    fn with_methods_override_defaults() {
+        let id = Uuid::now_v7();
+        let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        let icon = FakeIcon::new()
+            .with_id(id)
+            .with_content(vec![1, 2, 3])
+            .with_checksum("abc")
+            .with_created_at(created_at)
+            .build();
+
+        assert_eq!(
+            icon,
+            Icon {
+                id,
+                content: vec![1, 2, 3],
+                checksum: "abc".to_string(),
+                created_at,
+            }
+        );
+    }
+}

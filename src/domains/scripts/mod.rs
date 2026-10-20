@@ -5,10 +5,9 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, FetchScriptIcon,
-    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
-    ScriptMetadataPage, ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats,
-    SetScriptVisibility, UpdateScript,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
+    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptSettings,
+    ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};
@@ -48,16 +47,13 @@ impl From<TransactorError> for ScriptsError {
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ScriptsService: Send + Sync {
-    /// Creates a new script at version 1.
+    /// Creates a new script at version 1. Fails with
+    /// [`ScriptsError::InvalidInput`] if `script.icon_id` names no existing
+    /// icon.
     async fn create(&self, script: NewScript) -> Result<Script>;
 
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
-
-    /// Fetches the icon of `input.script_id`, `None` if it has none — the
-    /// listings leave it out of [`ScriptMetadata`]. Fails with
-    /// [`ScriptsError::NotFound`] if the script doesn't exist.
-    async fn fetch_icon(&self, input: FetchScriptIcon) -> Result<Option<Vec<u8>>>;
 
     /// Enables `script_id` for `user_id`. Enabling an already-enabled
     /// script is a no-op. Otherwise, fails with
@@ -71,7 +67,9 @@ pub trait ScriptsService: Send + Sync {
 
     /// Updates the script identified by `update`'s id, incrementing its
     /// version. Fails with [`ScriptsError::NotFound`] if it doesn't exist,
-    /// and [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner.
+    /// [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner, and
+    /// [`ScriptsError::InvalidInput`] if `update.icon_id` names no existing
+    /// icon.
     async fn update(&self, update: UpdateScript) -> Result<Script>;
 
     /// Lists the metadata of the scripts currently enabled for

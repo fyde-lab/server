@@ -4,6 +4,7 @@ pub(crate) mod attributes;
 pub(crate) mod changelog;
 pub(crate) mod clients;
 pub(crate) mod errors;
+pub(crate) mod icons;
 pub(crate) mod plans;
 pub(crate) mod scripts;
 pub(crate) mod sessions;

@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package icons.v1;
+
+// Stores the images the application shows for other entities (e.g. a
+// script's icon in a listing), each under its own id, so the entity only
+// carries the id and a client fetches the image once and caches it. An
+// icon never changes once created: an entity switching to another image
+// points at another icon.
+//
+// Icons are stored in clear and readable by every signed-in user, like the
+// public scripts that show them.
+service IconsService {
+  // Stores `content` as an icon and returns its id. Storing an image that
+  // already exists, byte for byte, returns the existing icon's id rather
+  // than a copy. Fails with INVALID_ARGUMENT if `content` is empty or too
+  // large.
+  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
+
+  // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
+  // exist.
+  rpc FetchIcon(FetchIconRequest) returns (FetchIconResponse);
+}
+
+message Icon {
+  // Canonical string form of a UUID, assigned by the server.
+  string id = 1;
+  // The encoded image (e.g. a PNG), opaque to the server. At most 1 MiB.
+  bytes content = 2;
+}
+
+message CreateIconRequest {
+  // The encoded image (e.g. a PNG), opaque to the server. From 1 byte to
+  // 1 MiB.
+  bytes content = 1;
+}
+
+message CreateIconResponse {
+  Icon icon = 1;
+}
+
+message FetchIconRequest {
+  // Canonical string form of a UUID.
+  string id = 1;
+}
+
+message FetchIconResponse {
+  Icon icon = 1;
+}

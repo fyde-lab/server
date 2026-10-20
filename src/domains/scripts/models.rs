@@ -91,7 +91,8 @@ pub struct Script {
     pub(super) description: String,
     pub(super) short_description: String,
     pub(super) is_public: bool,
-    pub(super) icon: Option<Vec<u8>>,
+    /// The script's icon, stored by the `icons` domain.
+    pub(super) icon_id: Option<Uuid>,
     pub(super) version: u64,
     pub(super) script: String,
     pub(super) settings: ScriptSettings,
@@ -131,8 +132,10 @@ impl Script {
         self.is_public
     }
 
-    pub fn icon(&self) -> Option<&[u8]> {
-        self.icon.as_deref()
+    /// The id of the script's icon, stored by the `icons` domain, `None`
+    /// if it has none.
+    pub fn icon_id(&self) -> Option<Uuid> {
+        self.icon_id
     }
 
     /// The only hosts (or subdomains of them) this script's HTTP/browser
@@ -182,10 +185,9 @@ impl Script {
     }
 }
 
-/// Everything about a [`Script`] but its content, icon and checksum, as
-/// returned by the paginated listings
+/// Everything about a [`Script`] but its content and checksum, as returned
+/// by the paginated listings
 /// ([`super::ScriptsService::list_enabled`]/[`super::ScriptsService::list_public`]).
-/// The icon is fetched on its own, with [`super::ScriptsService::fetch_icon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptMetadata {
     pub(super) id: Uuid,
@@ -193,6 +195,8 @@ pub struct ScriptMetadata {
     pub(super) description: String,
     pub(super) short_description: String,
     pub(super) is_public: bool,
+    /// See [`Script::icon_id`].
+    pub(super) icon_id: Option<Uuid>,
     pub(super) version: u64,
     pub(super) settings: ScriptSettings,
     pub(super) last_updated: SystemTime,
@@ -220,6 +224,11 @@ impl ScriptMetadata {
 
     pub fn is_public(&self) -> bool {
         self.is_public
+    }
+
+    /// See [`Script::icon_id`].
+    pub fn icon_id(&self) -> Option<Uuid> {
+        self.icon_id
     }
 
     /// See [`Script::allowed_domains`].
@@ -254,13 +263,6 @@ impl ScriptMetadata {
 pub struct ScriptsCursor {
     pub sorted_at: SystemTime,
     pub id: Uuid,
-}
-
-/// Input to [`super::ScriptsService::fetch_icon`]. Nothing to validate:
-/// `script_id` is already parsed as a UUID by the gRPC handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchScriptIcon {
-    pub script_id: Uuid,
 }
 
 /// Input to [`super::ScriptsService::list_enabled`].
@@ -302,7 +304,9 @@ pub struct NewScript {
     pub description: String,
     pub short_description: String,
     pub is_public: bool,
-    pub icon: Option<Vec<u8>>,
+    /// An icon created beforehand through the `icons` domain, which the
+    /// service checks exists.
+    pub icon_id: Option<Uuid>,
     pub script: String,
     pub settings: ScriptSettings,
     pub r#type: String,
@@ -317,7 +321,9 @@ pub struct UpdateScript {
     pub description: String,
     pub short_description: String,
     pub is_public: bool,
-    pub icon: Option<Vec<u8>>,
+    /// An icon created beforehand through the `icons` domain, which the
+    /// service checks exists.
+    pub icon_id: Option<Uuid>,
     pub script: String,
     pub settings: ScriptSettings,
     pub r#type: String,
@@ -397,7 +403,7 @@ impl FakeScript {
                 description: crate::testing::random_hex(16),
                 short_description: crate::testing::random_hex(16),
                 is_public: crate::testing::random_bool(),
-                icon: Some(crate::testing::random_bytes(16)),
+                icon_id: Some(Uuid::now_v7()),
                 version: 1,
                 script: crate::testing::random_hex(64),
                 settings: ScriptSettings {
@@ -450,8 +456,8 @@ impl FakeScript {
         self
     }
 
-    pub(crate) fn with_icon(mut self, icon: Option<Vec<u8>>) -> Self {
-        self.script.icon = icon;
+    pub(crate) fn with_icon_id(mut self, icon_id: Option<Uuid>) -> Self {
+        self.script.icon_id = icon_id;
         self
     }
 
@@ -508,6 +514,7 @@ impl FakeScriptMetadata {
                 description: script.description,
                 short_description: script.short_description,
                 is_public: script.is_public,
+                icon_id: script.icon_id,
                 version: script.version,
                 settings: script.settings,
                 last_updated: script.last_updated,
@@ -591,6 +598,7 @@ mod tests {
     fn with_methods_override_defaults() {
         let id = Uuid::now_v7();
         let user_id = Uuid::now_v7();
+        let icon_id = Uuid::now_v7();
         let last_updated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let settings = ScriptSettings {
@@ -614,7 +622,7 @@ mod tests {
             .with_description("Does something useful")
             .with_short_description("Does something")
             .with_is_public(true)
-            .with_icon(Some(vec![1, 2, 3]))
+            .with_icon_id(Some(icon_id))
             .with_version(3)
             .with_script("echo hello")
             .with_settings(settings.clone())
@@ -632,7 +640,7 @@ mod tests {
                 description: "Does something useful".to_string(),
                 short_description: "Does something".to_string(),
                 is_public: true,
-                icon: Some(vec![1, 2, 3]),
+                icon_id: Some(icon_id),
                 version: 3,
                 script: "echo hello".to_string(),
                 settings,
