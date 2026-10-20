@@ -51,6 +51,10 @@ pub trait ScriptsStorage: Send + Sync {
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
 
+    /// Fetches the icon of the script matching `id`: `None` if the script
+    /// doesn't exist, `Some(None)` if it has no icon.
+    async fn fetch_icon(&self, id: Uuid) -> Result<Option<Option<Vec<u8>>>>;
+
     /// Records that `user_id` has enabled `script_id` as of `enabled_at`.
     /// Idempotent: enabling an already-enabled script leaves the existing
     /// row untouched.
@@ -181,6 +185,20 @@ impl ScriptsStorage for PostgresScriptsStorage {
         Ok(Some(row_to_script(row)?))
     }
 
+    async fn fetch_icon(&self, id: Uuid) -> Result<Option<Option<Vec<u8>>>> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query("SELECT icon FROM scripts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to fetch the icon of script {id}: {err}"))
+            })?;
+
+        row.map(|row| row.try_get("icon").map_err(storage_err))
+            .transpose()
+    }
+
     async fn enable(&self, user_id: Uuid, script_id: Uuid, enabled_at: SystemTime) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
@@ -246,7 +264,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         // `scripts.id` breaks ties between scripts enabled within the same
         // second, so pages never overlap.
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon, scripts.version, scripts.settings, scripts.last_updated, scripts.type, user_scripts.enabled_at AS sorted_at \
+            "SELECT scripts.id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.version, scripts.settings, scripts.last_updated, scripts.type, user_scripts.enabled_at AS sorted_at \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = $1 \
@@ -303,7 +321,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         // `id` breaks ties between scripts updated within the same second,
         // so pages never overlap.
         let rows = sqlx::query(
-            "SELECT id, name, description, short_description, is_public, icon, version, settings, last_updated, type, last_updated AS sorted_at \
+            "SELECT id, name, description, short_description, is_public, version, settings, last_updated, type, last_updated AS sorted_at \
              FROM scripts \
              WHERE is_public = TRUE \
              AND ($1::BIGINT IS NULL OR (last_updated, id) < ($1::BIGINT, $2::UUID)) \
@@ -467,7 +485,6 @@ fn row_to_listed_metadata(row: sqlx::postgres::PgRow) -> Result<(ScriptMetadata,
         description: row.try_get("description").map_err(storage_err)?,
         short_description: row.try_get("short_description").map_err(storage_err)?,
         is_public: row.try_get("is_public").map_err(storage_err)?,
-        icon: row.try_get("icon").map_err(storage_err)?,
         version: version as u64,
         settings: from_settings_json(&settings)?,
         last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
@@ -537,7 +554,6 @@ mod tests {
             description: script.description.clone(),
             short_description: script.short_description.clone(),
             is_public: script.is_public,
-            icon: script.icon.clone(),
             version: script.version,
             settings: script.settings.clone(),
             last_updated: script.last_updated,
@@ -597,6 +613,42 @@ mod tests {
         let fetched = storage.fetch_by_id(Uuid::now_v7()).await.unwrap();
 
         assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn fetches_the_icon_of_a_script() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut script = script(Uuid::now_v7(), user_id);
+        script.icon = Some(vec![1, 2, 3, 4]);
+        storage.insert(&script).await.unwrap();
+
+        let icon = storage.fetch_icon(script.id).await.unwrap();
+
+        assert_eq!(icon, Some(Some(vec![1, 2, 3, 4])));
+    }
+
+    #[tokio::test]
+    async fn fetching_the_icon_of_a_script_without_one_returns_some_none() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script = script(Uuid::now_v7(), user_id);
+        storage.insert(&script).await.unwrap();
+
+        let icon = storage.fetch_icon(script.id).await.unwrap();
+
+        assert_eq!(icon, Some(None));
+    }
+
+    #[tokio::test]
+    async fn fetching_the_icon_of_an_unknown_script_returns_none() {
+        let (storage, _pool) = storage().await;
+
+        let icon = storage.fetch_icon(Uuid::now_v7()).await.unwrap();
+
+        assert_eq!(icon, None);
     }
 
     #[tokio::test]

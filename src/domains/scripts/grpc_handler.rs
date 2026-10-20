@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
 use super::{
-    ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptSettings,
-    ScriptsError, ScriptsService, UpdateScript,
+    FetchScriptIcon, ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
+    ScriptSettings, ScriptsError, ScriptsService, UpdateScript,
 };
 use crate::tools::auth;
 
@@ -17,9 +17,9 @@ pub mod proto {
 
 use proto::{
     CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
-    EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
-    ListPublicScriptsRequest, ListPublicScriptsResponse, ListUserScriptsRequest,
-    ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
+    EnableScriptRequest, EnableScriptResponse, FetchScriptIconRequest, FetchScriptIconResponse,
+    FetchScriptRequest, FetchScriptResponse, ListPublicScriptsRequest, ListPublicScriptsResponse,
+    ListUserScriptsRequest, ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -93,6 +93,32 @@ impl ScriptsServiceTrait for GrpcService {
 
         Ok(Response::new(FetchScriptResponse {
             script: Some(script.into()),
+        }))
+    }
+
+    /// Fetches the icon of the script matching `id`, empty if it has none.
+    /// Fails with NOT_FOUND if the script doesn't exist.
+    async fn fetch_script_icon(
+        &self,
+        request: Request<FetchScriptIconRequest>,
+    ) -> Result<Response<FetchScriptIconResponse>, Status> {
+        auth::session(&request)?;
+        let script_id = parse_uuid("id", &request.into_inner().id)?;
+
+        let icon = self
+            .service
+            .fetch_icon(FetchScriptIcon { script_id })
+            .await
+            .map_err(|err| match err {
+                ScriptsError::NotFound => Status::not_found("script not found"),
+                err => {
+                    tracing::error!(error = %err, %script_id, "failed to fetch script icon");
+                    Status::internal("failed to fetch script icon")
+                }
+            })?;
+
+        Ok(Response::new(FetchScriptIconResponse {
+            icon: icon.unwrap_or_default(),
         }))
     }
 
@@ -297,10 +323,6 @@ impl From<ScriptMetadata> for proto::ScriptMetadata {
             id: metadata.id().to_string(),
             name: metadata.name().to_string(),
             is_public: metadata.is_public(),
-            icon: metadata
-                .icon()
-                .map(|icon| icon.to_vec())
-                .unwrap_or_default(),
             version: metadata.version(),
             last_updated,
             description: metadata.description().to_string(),
@@ -581,6 +603,71 @@ mod tests {
         let err = grpc.fetch_script(request).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn fetches_the_icon_left_out_of_the_listings() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public: true,
+            icon: vec![1, 2, 3],
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: Default::default(),
+        });
+        create_request.extensions_mut().insert(session.clone());
+        let script_id = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap()
+            .id;
+
+        let mut icon_request = Request::new(FetchScriptIconRequest { id: script_id });
+        icon_request.extensions_mut().insert(session);
+        let icon = grpc
+            .fetch_script_icon(icon_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .icon;
+
+        assert_eq!(icon, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn fetching_the_icon_of_an_unknown_script_returns_not_found() {
+        let (grpc, _pool) = grpc_service().await;
+        let mut request = Request::new(FetchScriptIconRequest {
+            id: Uuid::now_v7().to_string(),
+        });
+        request.extensions_mut().insert(FakeSession::new().build());
+
+        let err = grpc.fetch_script_icon(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn fetching_an_icon_with_a_malformed_id_is_rejected() {
+        let (grpc, _pool) = grpc_service().await;
+        let mut request = Request::new(FetchScriptIconRequest {
+            id: "not-a-uuid".to_string(),
+        });
+        request.extensions_mut().insert(FakeSession::new().build());
+
+        let err = grpc.fetch_script_icon(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

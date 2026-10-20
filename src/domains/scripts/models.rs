@@ -182,9 +182,10 @@ impl Script {
     }
 }
 
-/// Everything about a [`Script`] but its content (and checksum), as
+/// Everything about a [`Script`] but its content, icon and checksum, as
 /// returned by the paginated listings
 /// ([`super::ScriptsService::list_enabled`]/[`super::ScriptsService::list_public`]).
+/// The icon is fetched on its own, with [`super::ScriptsService::fetch_icon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptMetadata {
     pub(super) id: Uuid,
@@ -192,7 +193,6 @@ pub struct ScriptMetadata {
     pub(super) description: String,
     pub(super) short_description: String,
     pub(super) is_public: bool,
-    pub(super) icon: Option<Vec<u8>>,
     pub(super) version: u64,
     pub(super) settings: ScriptSettings,
     pub(super) last_updated: SystemTime,
@@ -220,10 +220,6 @@ impl ScriptMetadata {
 
     pub fn is_public(&self) -> bool {
         self.is_public
-    }
-
-    pub fn icon(&self) -> Option<&[u8]> {
-        self.icon.as_deref()
     }
 
     /// See [`Script::allowed_domains`].
@@ -258,6 +254,13 @@ impl ScriptMetadata {
 pub struct ScriptsCursor {
     pub sorted_at: SystemTime,
     pub id: Uuid,
+}
+
+/// Input to [`super::ScriptsService::fetch_icon`]. Nothing to validate:
+/// `script_id` is already parsed as a UUID by the gRPC handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchScriptIcon {
+    pub script_id: Uuid,
 }
 
 /// Input to [`super::ScriptsService::list_enabled`].
@@ -505,7 +508,6 @@ impl FakeScriptMetadata {
                 description: script.description,
                 short_description: script.short_description,
                 is_public: script.is_public,
-                icon: script.icon,
                 version: script.version,
                 settings: script.settings,
                 last_updated: script.last_updated,
