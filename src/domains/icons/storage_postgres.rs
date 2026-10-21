@@ -66,12 +66,13 @@ impl IconsStorage for PostgresIconsStorage {
 
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO icons (id, content, checksum, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO icons (id, content, checksum, created_at, created_by) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(icon.id)
         .bind(&icon.content)
         .bind(&icon.checksum)
         .bind(created_at)
+        .bind(icon.created_by)
         .execute(&mut *conn)
         .await
         .map_err(|err| storage_err(&format!("failed to insert icon {}", icon.id), err))?;
@@ -81,23 +82,26 @@ impl IconsStorage for PostgresIconsStorage {
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Icon>> {
         let mut conn = self.connection().await?;
-        let row = sqlx::query("SELECT id, content, checksum, created_at FROM icons WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|err| storage_err(&format!("failed to fetch icon {id}"), err))?;
+        let row = sqlx::query(
+            "SELECT id, content, checksum, created_at, created_by FROM icons WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|err| storage_err(&format!("failed to fetch icon {id}"), err))?;
 
         row.map(row_to_icon).transpose()
     }
 
     async fn fetch_by_checksum(&self, checksum: &str) -> Result<Option<Icon>> {
         let mut conn = self.connection().await?;
-        let row =
-            sqlx::query("SELECT id, content, checksum, created_at FROM icons WHERE checksum = $1")
-                .bind(checksum)
-                .fetch_optional(&mut *conn)
-                .await
-                .map_err(|err| storage_err("failed to fetch icon by checksum", err))?;
+        let row = sqlx::query(
+            "SELECT id, content, checksum, created_at, created_by FROM icons WHERE checksum = $1",
+        )
+        .bind(checksum)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to fetch icon by checksum", err))?;
 
         row.map(row_to_icon).transpose()
     }
@@ -130,6 +134,9 @@ fn row_to_icon(row: sqlx::postgres::PgRow) -> Result<Icon> {
             .try_get("checksum")
             .map_err(|err| storage_err("failed to read icon checksum", err))?,
         created_at: UNIX_EPOCH + Duration::from_secs(created_at as u64),
+        created_by: row
+            .try_get("created_by")
+            .map_err(|err| storage_err("failed to read icon created_by", err))?,
     })
 }
 
@@ -145,15 +152,21 @@ mod tests {
     }
 
     /// A [`FakeIcon`] created on a whole second, as `created_at` is stored
-    /// in Unix seconds.
-    fn fake_icon() -> FakeIcon {
-        FakeIcon::new().with_created_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+    /// in Unix seconds, by a user inserted into `pool` (`created_by`
+    /// references `users`).
+    async fn fake_icon(pool: &PgPool) -> FakeIcon {
+        let created_by = Uuid::now_v7();
+        crate::testing::insert_fixture_user(pool, created_by).await;
+
+        FakeIcon::new()
+            .with_created_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .with_created_by(Some(created_by))
     }
 
     #[tokio::test]
     async fn fetches_an_inserted_icon_by_id_and_by_checksum() {
-        let (storage, _pool) = storage().await;
-        let icon = fake_icon().build();
+        let (storage, pool) = storage().await;
+        let icon = fake_icon(&pool).await.build();
 
         storage.insert(&icon).await.unwrap();
 
@@ -177,8 +190,8 @@ mod tests {
 
     #[tokio::test]
     async fn tells_whether_an_icon_exists() {
-        let (storage, _pool) = storage().await;
-        let icon = fake_icon().build();
+        let (storage, pool) = storage().await;
+        let icon = fake_icon(&pool).await.build();
         storage.insert(&icon).await.unwrap();
 
         assert!(storage.exists(icon.id()).await.unwrap());
@@ -187,15 +200,41 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_second_icon_with_the_same_checksum() {
-        let (storage, _pool) = storage().await;
-        let icon = fake_icon().with_checksum("same").build();
+        let (storage, pool) = storage().await;
+        let icon = fake_icon(&pool).await.with_checksum("same").build();
         storage.insert(&icon).await.unwrap();
 
-        let duplicate = fake_icon().with_checksum("same").build();
+        let duplicate = fake_icon(&pool).await.with_checksum("same").build();
 
         assert!(matches!(
             storage.insert(&duplicate).await,
             Err(IconsError::Storage(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn stores_an_icon_without_a_creator() {
+        let (storage, pool) = storage().await;
+        let icon = fake_icon(&pool).await.with_created_by(None).build();
+
+        storage.insert(&icon).await.unwrap();
+
+        assert_eq!(storage.fetch_by_id(icon.id()).await.unwrap(), Some(icon));
+    }
+
+    #[tokio::test]
+    async fn keeps_an_icon_whose_creator_is_deleted() {
+        let (storage, pool) = storage().await;
+        let icon = fake_icon(&pool).await.build();
+        storage.insert(&icon).await.unwrap();
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(icon.created_by())
+            .execute(&*pool)
+            .await
+            .unwrap();
+
+        let fetched = storage.fetch_by_id(icon.id()).await.unwrap().unwrap();
+        assert_eq!(fetched.created_by(), None);
     }
 }
