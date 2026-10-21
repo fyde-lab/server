@@ -185,13 +185,12 @@ mod tests {
             .await
             .unwrap();
 
-        let created_by: Option<Uuid> =
-            sqlx::query_scalar("SELECT created_by FROM icons WHERE id = $1")
-                .bind(Uuid::parse_str(&created.id).unwrap())
-                .fetch_one(&*pool)
-                .await
-                .unwrap();
-        assert_eq!(created_by, Some(session.user_id()));
+        let created_by: Uuid = sqlx::query_scalar("SELECT created_by FROM icons WHERE id = $1")
+            .bind(Uuid::parse_str(&created.id).unwrap())
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(created_by, session.user_id());
     }
 
     #[tokio::test]

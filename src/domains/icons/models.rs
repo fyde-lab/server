@@ -17,10 +17,8 @@ pub struct Icon {
     /// content — never caller-supplied.
     pub(super) checksum: String,
     pub(super) created_at: SystemTime,
-    /// The user whose `CreateIcon` call stored this icon, or `None` for an
-    /// icon created before creators were recorded, or whose creator's
-    /// account was since deleted.
-    pub(super) created_by: Option<Uuid>,
+    /// The user whose `CreateIcon` call stored this icon.
+    pub(super) created_by: Uuid,
 }
 
 impl Icon {
@@ -38,12 +36,6 @@ impl Icon {
     #[cfg(test)]
     pub fn checksum(&self) -> &str {
         &self.checksum
-    }
-
-    /// Only read by test fixtures today, like [`Self::checksum`].
-    #[cfg(test)]
-    pub fn created_by(&self) -> Option<Uuid> {
-        self.created_by
     }
 }
 
@@ -87,7 +79,7 @@ impl FakeIcon {
                 content: crate::testing::random_bytes(32),
                 checksum: crate::testing::random_hex(32),
                 created_at: crate::testing::random_past_time(),
-                created_by: Some(Uuid::now_v7()),
+                created_by: Uuid::now_v7(),
             },
         }
     }
@@ -112,7 +104,7 @@ impl FakeIcon {
         self
     }
 
-    pub(crate) fn with_created_by(mut self, created_by: Option<Uuid>) -> Self {
+    pub(crate) fn with_created_by(mut self, created_by: Uuid) -> Self {
         self.icon.created_by = created_by;
         self
     }
@@ -159,7 +151,7 @@ mod tests {
     #[test]
     fn with_methods_override_defaults() {
         let id = Uuid::now_v7();
-        let created_by = Some(Uuid::now_v7());
+        let created_by = Uuid::now_v7();
         let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let icon = FakeIcon::new()

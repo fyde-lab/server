@@ -73,7 +73,7 @@ impl IconsService for DefaultIconsService {
                     content,
                     checksum,
                     created_at: self.clock_provider.now(),
-                    created_by: Some(created_by),
+                    created_by,
                 };
                 self.storage.insert(&icon).await?;
                 Ok(icon)
@@ -142,7 +142,7 @@ mod tests {
             .with_content(content.clone())
             .with_checksum(checksum)
             .with_created_at(now)
-            .with_created_by(Some(created_by))
+            .with_created_by(created_by)
             .build();
 
         // Mocks

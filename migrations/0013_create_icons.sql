@@ -7,7 +7,10 @@ CREATE TABLE IF NOT EXISTS icons (
     -- Hex-encoded SHA-256 digest of `content`, computed by the server, so
     -- storing the same image twice returns the existing icon.
     checksum TEXT NOT NULL UNIQUE,
-    created_at BIGINT NOT NULL
+    created_at BIGINT NOT NULL,
+    -- The user whose `CreateIcon` call stored the icon, taken from their
+    -- session.
+    created_by UUID NOT NULL REFERENCES users (id)
 );
 
 -- A script now points at its icon rather than embedding it. Embedded icons
