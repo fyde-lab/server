@@ -160,7 +160,7 @@ mod tests {
 
         FakeIcon::new()
             .with_created_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-            .with_created_by(Some(created_by))
+            .with_created_by(created_by)
     }
 
     #[tokio::test]
@@ -210,31 +210,5 @@ mod tests {
             storage.insert(&duplicate).await,
             Err(IconsError::Storage(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn stores_an_icon_without_a_creator() {
-        let (storage, pool) = storage().await;
-        let icon = fake_icon(&pool).await.with_created_by(None).build();
-
-        storage.insert(&icon).await.unwrap();
-
-        assert_eq!(storage.fetch_by_id(icon.id()).await.unwrap(), Some(icon));
-    }
-
-    #[tokio::test]
-    async fn keeps_an_icon_whose_creator_is_deleted() {
-        let (storage, pool) = storage().await;
-        let icon = fake_icon(&pool).await.build();
-        storage.insert(&icon).await.unwrap();
-
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(icon.created_by())
-            .execute(&*pool)
-            .await
-            .unwrap();
-
-        let fetched = storage.fetch_by_id(icon.id()).await.unwrap().unwrap();
-        assert_eq!(fetched.created_by(), None);
     }
 }
