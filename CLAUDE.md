@@ -87,8 +87,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   scripts (`scripts::enable`), open sessions (`users::finish_login` returns
   `SessionLimitReached` as a normal response; the client retries with `replace_session_id`).
   `max_users` is not enforced.
-- **admin** (`admin.v1.AdminService`) and **clients** (`clients.v1.ClientsService`) are
-  admin-only. Access is enforced once in `tools::auth` for every path under
+- **admin** (`admin.v1.AdminService`), **clients** (`clients.v1.ClientsService`) and
+  `icons.v1.IconsAdminService` are admin-only. Access is enforced once in `tools::auth` for every path under
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
   itself.
@@ -96,7 +96,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   have `user_id NULL`; a user can't redefine a default's name; max 100 per user.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
-  readable by any signed-in user. Immutable once created, so clients cache them by id for good;
+  readable by any signed-in user (`IconsService`), created only by admins
+  (`IconsAdminService`, a separate service so `ADMIN_PATH_PREFIXES` gates it). Immutable once created, so clients cache them by id for good;
   `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `scripts`
   checks an `icon_id` exists (`IconsService::exists`) on create/update.
 - **usage** — reads each figure from its owning domain; the user always comes from the

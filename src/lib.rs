@@ -169,13 +169,14 @@ async fn serve(
         ))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
-        .add_service(icons::server(icons_service))
+        .add_service(icons::server(icons_service.clone()))
         .add_service(usage::server(usage_service))
         .add_service(attributes::server(attributes_service))
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))
         .add_service(clients::server(clients_service))
+        .add_service(icons::admin_server(icons_service))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await?;
 

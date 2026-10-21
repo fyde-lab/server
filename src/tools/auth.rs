@@ -10,7 +10,7 @@ use tower::{Layer, Service};
 
 use crate::domains::sessions::{Session, SessionsService};
 use crate::domains::users::{FetchUserById, Role, UsersService};
-use crate::domains::{admin, clients};
+use crate::domains::{admin, clients, icons};
 use crate::tools::logging;
 
 /// gRPC method paths exempt from authentication: the four OPAQUE
@@ -34,7 +34,11 @@ const UNAUTHENTICATED_PATHS: [&str; 6] = [
 /// [`Role::Admin`]. Each admin-only API lives in its own service, apart
 /// from the public ones, precisely so this can be a single prefix check per
 /// service that also covers any RPC added to it later.
-const ADMIN_PATH_PREFIXES: [&str; 2] = [admin::PATH_PREFIX, clients::PATH_PREFIX];
+const ADMIN_PATH_PREFIXES: [&str; 3] = [
+    admin::PATH_PREFIX,
+    clients::PATH_PREFIX,
+    icons::ADMIN_PATH_PREFIX,
+];
 
 /// Authenticates every gRPC call against an active session before it
 /// reaches its handler, and checks calls to the admin API come from an
@@ -353,6 +357,18 @@ mod tests {
         let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn authorize_reserves_icon_creation_to_admins() {
+        let path = "/icons.v1.IconsAdminService/CreateIcon";
+        let session = FakeSession::new().build();
+
+        let admin = authorize(&user_with_role(&session, Role::Admin), path, &session).await;
+        let user = authorize(&user_with_role(&session, Role::User), path, &session).await;
+
+        assert!(admin.is_ok());
+        assert_eq!(user.unwrap_err().code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

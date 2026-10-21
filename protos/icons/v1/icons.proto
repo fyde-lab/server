@@ -9,17 +9,25 @@ package icons.v1;
 // points at another icon.
 //
 // Icons are stored in clear and readable by every signed-in user, like the
-// public scripts that show them.
+// public scripts that show them, but only admins create them (see
+// IconsAdminService).
 service IconsService {
+  // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
+  // exist.
+  rpc FetchIcon(FetchIconRequest) returns (FetchIconResponse);
+}
+
+// Creates icons. Admin-only, like `admin.v1.AdminService`: every RPC here
+// requires an active session, identified by the bearer token carried in the
+// call's `authorization` metadata, whose user has the ROLE_ADMIN role. A
+// call from any other session fails with PERMISSION_DENIED before reaching
+// its handler, and a call without a valid session with UNAUTHENTICATED.
+service IconsAdminService {
   // Stores `content` as an icon and returns its id. Storing an image that
   // already exists, byte for byte, returns the existing icon's id rather
   // than a copy. Fails with INVALID_ARGUMENT if `content` is empty or too
   // large.
   rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
-
-  // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
-  // exist.
-  rpc FetchIcon(FetchIconRequest) returns (FetchIconResponse);
 }
 
 message Icon {

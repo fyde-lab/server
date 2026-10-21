@@ -12,15 +12,31 @@ pub mod proto {
 
 use proto::{
     CreateIconRequest, CreateIconResponse, FetchIconRequest, FetchIconResponse,
+    icons_admin_service_server::{
+        IconsAdminService as IconsAdminServiceTrait, IconsAdminServiceServer,
+    },
     icons_service_server::{IconsService as IconsServiceTrait, IconsServiceServer},
 };
 
-/// Builds the gRPC server for the icons API. `service` is the sole
-/// dependency: authentication is handled once for every RPC, in every
-/// domain, by the `tools::auth::AuthLayer` middleware wired into the
-/// transport server in `lib.rs` — not here.
+/// The gRPC path prefix every RPC of the icons admin API shares, which
+/// `tools::auth::AuthLayer` reserves for admins.
+pub const ADMIN_PATH_PREFIX: &str = "/icons.v1.IconsAdminService/";
+
+/// Builds the gRPC server for the public icons API (fetching icons).
+/// `service` is the sole dependency: authentication is handled once for
+/// every RPC, in every domain, by the `tools::auth::AuthLayer` middleware
+/// wired into the transport server in `lib.rs` — not here.
 pub fn server(service: Arc<dyn IconsService>) -> IconsServiceServer<impl IconsServiceTrait> {
     IconsServiceServer::new(GrpcService { service })
+}
+
+/// Builds the gRPC server for the icons admin API (creating icons). Like
+/// [`server`], but `tools::auth::AuthLayer` also checks the caller is an
+/// admin (see [`ADMIN_PATH_PREFIX`]) — not here.
+pub fn admin_server(
+    service: Arc<dyn IconsService>,
+) -> IconsAdminServiceServer<impl IconsAdminServiceTrait> {
+    IconsAdminServiceServer::new(GrpcService { service })
 }
 
 struct GrpcService {
@@ -28,7 +44,7 @@ struct GrpcService {
 }
 
 #[tonic::async_trait]
-impl IconsServiceTrait for GrpcService {
+impl IconsAdminServiceTrait for GrpcService {
     /// Stores an icon, or returns the existing one with the same content.
     async fn create_icon(
         &self,
@@ -55,7 +71,10 @@ impl IconsServiceTrait for GrpcService {
             icon: Some(icon.into()),
         }))
     }
+}
 
+#[tonic::async_trait]
+impl IconsServiceTrait for GrpcService {
     /// Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
     /// exist.
     async fn fetch_icon(

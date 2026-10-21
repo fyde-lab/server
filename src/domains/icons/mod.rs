@@ -3,7 +3,7 @@ mod models;
 mod service;
 mod storage_postgres;
 
-pub use grpc_handler::server;
+pub use grpc_handler::{ADMIN_PATH_PREFIX, admin_server, server};
 #[cfg(test)]
 pub(crate) use models::FakeIcon;
 pub use models::{CheckIconExists, CreateIcon, FetchIcon, Icon};
