@@ -114,7 +114,9 @@ where
 /// Authenticates a call to `path` against an active session identified by
 /// the bearer token carried in `headers`' `authorization` entry, failing
 /// with `UNAUTHENTICATED` if it's missing, malformed, or doesn't match a
-/// session.
+/// session — or if the session can't be looked up at all: a client told
+/// `UNAUTHENTICATED` ends its session locally (logs out) rather than
+/// retrying against a server that can't vouch for it.
 ///
 /// This is where the login/register exception lives: `path` is checked
 /// against [`UNAUTHENTICATED_PATHS`] first, and only RPCs outside that list
@@ -137,7 +139,7 @@ async fn authenticate(
         Ok(None) => Err(Status::unauthenticated("invalid authorization token")),
         Err(err) => {
             tracing::error!(error = %err, "failed to authenticate request");
-            Err(Status::internal("failed to authenticate request"))
+            Err(Status::unauthenticated("failed to authenticate request"))
         }
     }
 }
@@ -195,7 +197,7 @@ pub fn session<T>(request: &tonic::Request<T>) -> Result<&Session, Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::sessions::{FakeSession, MockSessionsService, SessionsError};
     use crate::domains::users::{FakeUser, MockUsersService, UsersError};
 
     fn headers_with_token(token: &str) -> HeaderMap {
@@ -252,6 +254,25 @@ mod tests {
             &sessions,
             "/changelog.v1.ChangelogService/RecordEvent",
             &headers_with_token("unknown-token"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_a_request_whose_session_cant_be_looked_up() {
+        let mut sessions = MockSessionsService::new();
+        sessions
+            .expect_fetch_by_token()
+            .returning(|_| Err(SessionsError::Storage("boom".to_string())));
+        let sessions: Arc<dyn SessionsService> = Arc::new(sessions);
+
+        let err = authenticate(
+            &sessions,
+            "/changelog.v1.ChangelogService/RecordEvent",
+            &headers_with_token("a-token"),
         )
         .await
         .unwrap_err();
