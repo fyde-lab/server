@@ -14,17 +14,21 @@ use crate::domains::{admin, clients};
 use crate::tools::logging;
 
 /// gRPC method paths exempt from authentication: the four OPAQUE
-/// registration/login steps are how a caller establishes a session in the
-/// first place, so requiring one first would be circular, and the standard
+/// registration/login steps, and the two account recovery steps (for a user
+/// who forgot their password, so can't log in), are how a caller
+/// establishes a session in the first place, so requiring one first would
+/// be circular, and the standard
 /// gRPC health checking protocol (`grpc.health.v1.Health`, served by
 /// `domains::status`) must be reachable before a session exists at all, to
 /// let a caller test reachability up front. Every other RPC, in every
 /// domain, must authenticate.
-const UNAUTHENTICATED_PATHS: [&str; 6] = [
+const UNAUTHENTICATED_PATHS: [&str; 8] = [
     "/users.v1.UsersService/StartRegistration",
     "/users.v1.UsersService/FinishRegistration",
     "/users.v1.UsersService/StartLogin",
     "/users.v1.UsersService/FinishLogin",
+    "/users.v1.UsersService/StartRecovery",
+    "/users.v1.UsersService/FinishRecovery",
     "/grpc.health.v1.Health/Check",
     "/grpc.health.v1.Health/Watch",
 ];
@@ -334,6 +338,49 @@ mod tests {
         .await;
 
         assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_exempts_start_recovery_without_a_token() {
+        let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
+
+        let result = authenticate(
+            &sessions,
+            "/users.v1.UsersService/StartRecovery",
+            &HeaderMap::new(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_exempts_finish_recovery_without_a_token() {
+        let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
+
+        let result = authenticate(
+            &sessions,
+            "/users.v1.UsersService/FinishRecovery",
+            &HeaderMap::new(),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_requires_a_token_to_set_a_recovery_key() {
+        let sessions: Arc<dyn SessionsService> = Arc::new(MockSessionsService::new());
+
+        let err = authenticate(
+            &sessions,
+            "/users.v1.UsersService/SetRecoveryKey",
+            &HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     const ADMIN_PATH: &str = "/admin.v1.AdminService/ListUsers";

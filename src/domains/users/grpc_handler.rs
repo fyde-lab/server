@@ -4,9 +4,10 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    FinishChangePassword, FinishLogin, ListSessions, LoggedInUser, LoginOutcome, NewUser,
-    RevokeSession, Role, SessionLimitReached, StartChangePassword, StartLogin, StartRegistration,
-    User, UsersError, UsersService,
+    DeleteRecoveryKey, FetchRecoveryKeyStatus, FinishChangePassword, FinishLogin, FinishRecovery,
+    ListSessions, LoggedInUser, LoginOutcome, NewUser, RecoveryStarted, RevokeSession, Role,
+    SessionLimitReached, SetRecoveryKey, StartChangePassword, StartLogin, StartRecovery,
+    StartRegistration, User, UsersError, UsersService,
 };
 use crate::domains::errors::ErrorsService;
 use crate::domains::sessions::{Session, SessionsError, SessionsService};
@@ -17,12 +18,15 @@ pub mod proto {
 }
 
 use proto::{
-    FinishChangePasswordRequest, FinishChangePasswordResponse, FinishLoginRequest,
-    FinishLoginResponse, FinishRegistrationRequest, FinishRegistrationResponse,
-    ListSessionsRequest, ListSessionsResponse, LoginSucceeded, LogoutRequest, LogoutResponse,
-    RevokeSessionRequest, RevokeSessionResponse, Role as ProtoRole, SessionInfo,
-    SessionLimitReached as ProtoSessionLimitReached, StartChangePasswordRequest,
-    StartChangePasswordResponse, StartLoginRequest, StartLoginResponse, StartRegistrationRequest,
+    DeleteRecoveryKeyRequest, DeleteRecoveryKeyResponse, FinishChangePasswordRequest,
+    FinishChangePasswordResponse, FinishLoginRequest, FinishLoginResponse, FinishRecoveryRequest,
+    FinishRecoveryResponse, FinishRegistrationRequest, FinishRegistrationResponse,
+    GetRecoveryKeyStatusRequest, GetRecoveryKeyStatusResponse, ListSessionsRequest,
+    ListSessionsResponse, LoginSucceeded, LogoutRequest, LogoutResponse, RevokeSessionRequest,
+    RevokeSessionResponse, Role as ProtoRole, SessionInfo,
+    SessionLimitReached as ProtoSessionLimitReached, SetRecoveryKeyRequest, SetRecoveryKeyResponse,
+    StartChangePasswordRequest, StartChangePasswordResponse, StartLoginRequest, StartLoginResponse,
+    StartRecoveryRequest, StartRecoveryResponse, StartRegistrationRequest,
     StartRegistrationResponse, finish_login_response,
     users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
@@ -41,11 +45,7 @@ impl From<Session> for SessionInfo {
         SessionInfo {
             id: session.id().to_string(),
             device_name: session.name().to_string(),
-            created_at: session
-                .created_at()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
+            created_at: to_unix_secs(session.created_at()),
         }
     }
 }
@@ -54,12 +54,12 @@ impl From<Session> for SessionInfo {
 /// business-logic dependency; `sessions` opens a session at login and
 /// closes it at logout.
 ///
-/// `start_registration`, `finish_registration`, `start_login` and
-/// `finish_login` are exempt from the `tools::auth::AuthLayer` middleware
-/// wired into the transport server in `lib.rs` (see `tools::auth`'s
-/// `authenticate` for the exception itself): they're how a caller
-/// establishes a session in the first place, so requiring one would be
-/// circular. `logout` reads the session the middleware already authenticated
+/// `start_registration`, `finish_registration`, `start_login`,
+/// `finish_login`, `start_recovery` and `finish_recovery` are exempt from the
+/// `tools::auth::AuthLayer` middleware wired into the transport server in
+/// `lib.rs` (see `tools::auth`'s `authenticate` for the exception itself):
+/// they're how a caller establishes a session in the first place, so
+/// requiring one would be circular. `logout` reads the session the middleware already authenticated
 /// and stashed on the request via [`auth::session`], only to know which one
 /// to revoke.
 pub fn server(
@@ -397,6 +397,167 @@ impl UsersServiceTrait for UsersGrpcService {
             }
         }
     }
+
+    /// Sets up (or regenerates) the recovery key of the account behind the
+    /// session [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
+    /// authenticated this call against.
+    async fn set_recovery_key(
+        &self,
+        request: Request<SetRecoveryKeyRequest>,
+    ) -> Result<Response<SetRecoveryKeyResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let request = request.into_inner();
+
+        match self
+            .service
+            .set_recovery_key(SetRecoveryKey {
+                user_id,
+                recovery_auth_key: request.recovery_auth_key,
+                recovery_encrypted_master_key: request.recovery_encrypted_master_key,
+            })
+            .await
+        {
+            Ok(()) => Ok(Response::new(SetRecoveryKeyResponse {})),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to set recovery key");
+                }
+                // See `start_change_password`: an unknown `user_id` is
+                // reported the same way as an invalid session.
+                let err = match err {
+                    UsersError::NotFound => UsersError::InvalidCredentials,
+                    other => other,
+                };
+                Err(self.to_status(err))
+            }
+        }
+    }
+
+    /// Deletes the recovery key of the account behind the session
+    /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
+    /// authenticated this call against, if any.
+    async fn delete_recovery_key(
+        &self,
+        request: Request<DeleteRecoveryKeyRequest>,
+    ) -> Result<Response<DeleteRecoveryKeyResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+
+        match self
+            .service
+            .delete_recovery_key(DeleteRecoveryKey { user_id })
+            .await
+        {
+            Ok(()) => Ok(Response::new(DeleteRecoveryKeyResponse {})),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to delete recovery key");
+                }
+                Err(self.to_status(err))
+            }
+        }
+    }
+
+    /// Tells whether the account behind the session
+    /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
+    /// authenticated this call against has a recovery key, and since when.
+    async fn get_recovery_key_status(
+        &self,
+        request: Request<GetRecoveryKeyStatusRequest>,
+    ) -> Result<Response<GetRecoveryKeyStatusResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+
+        match self
+            .service
+            .fetch_recovery_key_status(FetchRecoveryKeyStatus { user_id })
+            .await
+        {
+            Ok(created_at) => Ok(Response::new(GetRecoveryKeyStatusResponse {
+                configured: created_at.is_some(),
+                created_at: created_at.map(to_unix_secs).unwrap_or_default(),
+            })),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to fetch recovery key status");
+                }
+                Err(self.to_status(err))
+            }
+        }
+    }
+
+    /// First step of recovering an account with its recovery key: forwards
+    /// the proof of the recovery key and the OPAQUE registration request for
+    /// the new password to the service, failing with `UNAUTHENTICATED` if the
+    /// recovery key doesn't check out.
+    async fn start_recovery(
+        &self,
+        request: Request<StartRecoveryRequest>,
+    ) -> Result<Response<StartRecoveryResponse>, Status> {
+        let request = request.into_inner();
+
+        match self
+            .service
+            .start_recovery(StartRecovery {
+                username: request.username,
+                recovery_auth_key: request.recovery_auth_key,
+                opaque_request: request.opaque_request,
+            })
+            .await
+        {
+            Ok(RecoveryStarted {
+                opaque_response,
+                recovery_encrypted_master_key,
+            }) => Ok(Response::new(StartRecoveryResponse {
+                opaque_response,
+                recovery_encrypted_master_key,
+            })),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to start recovery");
+                }
+                Err(self.to_status(err))
+            }
+        }
+    }
+
+    /// Second and final step of recovering an account: replaces its password
+    /// and opens a new session in place of every one it had, failing with
+    /// `UNAUTHENTICATED` if the recovery key doesn't check out.
+    async fn finish_recovery(
+        &self,
+        request: Request<FinishRecoveryRequest>,
+    ) -> Result<Response<FinishRecoveryResponse>, Status> {
+        let request = request.into_inner();
+
+        match self
+            .service
+            .finish_recovery(FinishRecovery {
+                username: request.username,
+                recovery_auth_key: request.recovery_auth_key,
+                opaque_upload: request.opaque_upload,
+                encrypted_master_key: request.encrypted_master_key,
+                device_name: request.device_name,
+            })
+            .await
+        {
+            Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishRecoveryResponse {
+                session_token: session.token().to_string(),
+                role: ProtoRole::from(user.role()) as i32,
+            })),
+            Err(err) => {
+                if let UsersError::Storage(ref msg) = err {
+                    tracing::error!(error = %msg, "failed to finish recovery");
+                }
+                Err(self.to_status(err))
+            }
+        }
+    }
+}
+
+/// Converts a [`std::time::SystemTime`] to the Unix seconds used on the wire.
+fn to_unix_secs(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 /// A placeholder [`User`] used only to localize an error response for a
@@ -1168,6 +1329,231 @@ mod tests {
             .insert(FakeSession::new().with_token("not-a-real-token").build());
 
         let err = grpc.logout(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    const RECOVERY_AUTH_KEY: [u8; 32] = [7; 32];
+
+    /// Sets up a recovery key for the account behind `token`, whose auth key
+    /// is [`RECOVERY_AUTH_KEY`].
+    async fn set_recovery_key(grpc: &UsersGrpcService, token: &str) {
+        let request = authenticated(
+            grpc,
+            token,
+            SetRecoveryKeyRequest {
+                recovery_auth_key: RECOVERY_AUTH_KEY.to_vec(),
+                recovery_encrypted_master_key: b"recovery-wrapped-key".to_vec(),
+            },
+        )
+        .await;
+        grpc.set_recovery_key(request).await.unwrap();
+    }
+
+    /// Drives a full recovery of `username`'s account with `recovery_auth_key`
+    /// against `grpc`, setting `new_password`.
+    async fn try_recover(
+        grpc: &UsersGrpcService,
+        username: &str,
+        recovery_auth_key: [u8; 32],
+        new_password: &str,
+    ) -> Result<(StartRecoveryResponse, FinishRecoveryResponse), Status> {
+        let mut rng = OsRng;
+        let start = ClientRegistration::<FydeCipherSuite>::start(&mut rng, new_password.as_bytes())
+            .unwrap();
+
+        let started = grpc
+            .start_recovery(Request::new(StartRecoveryRequest {
+                username: username.to_string(),
+                recovery_auth_key: recovery_auth_key.to_vec(),
+                opaque_request: start.message.serialize().to_vec(),
+            }))
+            .await?
+            .into_inner();
+
+        let finish = start
+            .state
+            .finish(
+                &mut rng,
+                new_password.as_bytes(),
+                RegistrationResponse::deserialize(&started.opaque_response).unwrap(),
+                ClientRegistrationFinishParameters::default(),
+            )
+            .unwrap();
+
+        let finished = grpc
+            .finish_recovery(Request::new(FinishRecoveryRequest {
+                username: username.to_string(),
+                recovery_auth_key: recovery_auth_key.to_vec(),
+                opaque_upload: finish.message.serialize().to_vec(),
+                encrypted_master_key: b"new-encrypted-master-key".to_vec(),
+                device_name: "recovered device".to_string(),
+            }))
+            .await?
+            .into_inner();
+
+        Ok((started, finished))
+    }
+
+    #[tokio::test]
+    async fn recovery_sets_a_new_password_and_logs_every_other_device_out() {
+        let (grpc, _pool) = grpc_service().await;
+        let registered = create_user(&grpc, "alice", "forgotten password", "old device").await;
+        set_recovery_key(&grpc, &registered.session_token).await;
+
+        let (started, finished) = try_recover(&grpc, "alice", RECOVERY_AUTH_KEY, "new password")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            started.recovery_encrypted_master_key,
+            b"recovery-wrapped-key"
+        );
+        assert!(!finished.session_token.is_empty());
+        assert!(
+            grpc.sessions
+                .fetch_by_token(&registered.session_token)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let err = try_opaque_login(&grpc, "alice", "forgotten password", "device")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // The free plan allows a single session, so the new password's login
+        // replaces the one recovery opened.
+        let response = try_opaque_login_replacing(
+            &grpc,
+            "alice",
+            "new password",
+            "device",
+            &grpc
+                .sessions
+                .fetch_by_token(&finished.session_token)
+                .await
+                .unwrap()
+                .unwrap()
+                .id()
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        match response.result {
+            Some(finish_login_response::Result::Succeeded(succeeded)) => {
+                assert_eq!(succeeded.encrypted_master_key, b"new-encrypted-master-key");
+            }
+            other => panic!("expected the login to open a session, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_the_wrong_recovery_key() {
+        let (grpc, _pool) = grpc_service().await;
+        let registered = create_user(&grpc, "alice", "password", "device").await;
+        set_recovery_key(&grpc, &registered.session_token).await;
+
+        let err = try_recover(&grpc, "alice", [8; 32], "new password")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_an_account_without_a_recovery_key() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "alice", "password", "device").await;
+
+        let err = try_recover(&grpc, "alice", RECOVERY_AUTH_KEY, "new password")
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn regenerating_the_recovery_key_revokes_the_previous_one() {
+        let (grpc, _pool) = grpc_service().await;
+        let registered = create_user(&grpc, "alice", "password", "device").await;
+        set_recovery_key(&grpc, &registered.session_token).await;
+
+        let request = authenticated(
+            &grpc,
+            &registered.session_token,
+            SetRecoveryKeyRequest {
+                recovery_auth_key: vec![9; 32],
+                recovery_encrypted_master_key: b"other-recovery-wrapped-key".to_vec(),
+            },
+        )
+        .await;
+        grpc.set_recovery_key(request).await.unwrap();
+
+        let err = try_recover(&grpc, "alice", RECOVERY_AUTH_KEY, "new password")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        let (started, _) = try_recover(&grpc, "alice", [9; 32], "new password")
+            .await
+            .unwrap();
+        assert_eq!(
+            started.recovery_encrypted_master_key,
+            b"other-recovery-wrapped-key"
+        );
+    }
+
+    async fn recovery_key_status(
+        grpc: &UsersGrpcService,
+        token: &str,
+    ) -> GetRecoveryKeyStatusResponse {
+        grpc.get_recovery_key_status(
+            authenticated(grpc, token, GetRecoveryKeyStatusRequest {}).await,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+    }
+
+    #[tokio::test]
+    async fn the_recovery_key_status_follows_setting_and_deleting_it() {
+        let (grpc, _pool) = grpc_service().await;
+        let token = create_user(&grpc, "alice", "password", "device")
+            .await
+            .session_token;
+        assert_eq!(
+            recovery_key_status(&grpc, &token).await,
+            GetRecoveryKeyStatusResponse {
+                configured: false,
+                created_at: 0,
+            }
+        );
+
+        set_recovery_key(&grpc, &token).await;
+        let configured = recovery_key_status(&grpc, &token).await;
+        assert!(configured.configured);
+        assert!(configured.created_at > 0);
+
+        grpc.delete_recovery_key(authenticated(&grpc, &token, DeleteRecoveryKeyRequest {}).await)
+            .await
+            .unwrap();
+        assert!(!recovery_key_status(&grpc, &token).await.configured);
+        let err = try_recover(&grpc, "alice", RECOVERY_AUTH_KEY, "new password")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn set_recovery_key_rejects_a_request_without_a_token() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let err = grpc
+            .set_recovery_key(Request::new(SetRecoveryKeyRequest {
+                recovery_auth_key: RECOVERY_AUTH_KEY.to_vec(),
+                recovery_encrypted_master_key: b"recovery-wrapped-key".to_vec(),
+            }))
+            .await
+            .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }

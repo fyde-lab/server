@@ -87,6 +87,50 @@ service UsersService {
   // new password's OPAQUE export key. Requires an active session, same as
   // StartChangePassword.
   rpc FinishChangePassword(FinishChangePasswordRequest) returns (FinishChangePasswordResponse);
+
+  // Sets up the recovery key of the account behind the current session
+  // (identified by the bearer token carried in the call's `authorization`
+  // metadata). A user has at most one: setting one replaces (regenerates)
+  // the previous one, which stops working. It keeps the account
+  // recoverable if its password is forgotten, so the account stays
+  // recoverable if its password is forgotten. The recovery key itself is a
+  // BIP39 mnemonic generated and shown to the user client-side, which never
+  // reaches the server: the client derives two independent keys from it, and
+  // sends only `recovery_auth_key`, proving knowledge of the mnemonic at
+  // recovery (the server keeps only a digest of it), and the master key
+  // encrypted under the other one.
+  rpc SetRecoveryKey(SetRecoveryKeyRequest) returns (SetRecoveryKeyResponse);
+
+  // Deletes the recovery key of the account behind the current session, if
+  // any: the account can no longer be recovered with it. A no-op if none is
+  // set up.
+  rpc DeleteRecoveryKey(DeleteRecoveryKeyRequest) returns (DeleteRecoveryKeyResponse);
+
+  // Tells whether the account behind the current session has a recovery key
+  // set up, and since when.
+  rpc GetRecoveryKeyStatus(GetRecoveryKeyStatusRequest) returns (GetRecoveryKeyStatusResponse);
+
+  // First step of recovering an account whose password is forgotten, with
+  // its recovery key (see `SetRecoveryKey`) and no session: the client
+  // proves knowledge of the recovery key with `recovery_auth_key`, and sends
+  // an OPAQUE registration request derived from the new password, like
+  // StartRegistration. The server responds with the registration response,
+  // plus the master key encrypted under the recovery key, so the client can
+  // decrypt it and re-encrypt it under the new password. Stateless on the
+  // server. Fails with UNAUTHENTICATED, without telling the cases apart, if
+  // `username` is unknown, has no recovery key, or `recovery_auth_key`
+  // doesn't match it.
+  rpc StartRecovery(StartRecoveryRequest) returns (StartRecoveryResponse);
+
+  // Second and final step of recovering an account: checks
+  // `recovery_auth_key` again, then, atomically, persists the OPAQUE
+  // registration record derived from the new password and the master key
+  // re-encrypted under it in place of the previous ones, closes every
+  // session the user had open (whoever may have known the old password is
+  // logged out), and opens a new one for the device named `device_name`.
+  // Fails with UNAUTHENTICATED like StartRecovery. The recovery key stays
+  // valid afterwards: it protects the same master key.
+  rpc FinishRecovery(FinishRecoveryRequest) returns (FinishRecoveryResponse);
 }
 
 // A user account's privilege level. The very first account ever
@@ -265,3 +309,73 @@ message FinishChangePasswordRequest {
 }
 
 message FinishChangePasswordResponse {}
+
+message SetRecoveryKeyRequest {
+  // A 32-byte key derived client-side from the recovery key, presented
+  // again at recovery to prove knowledge of it. Independent from the key the
+  // master key is encrypted under, so it reveals nothing about it. The
+  // server persists only its SHA-256 digest.
+  bytes recovery_auth_key = 1;
+  // The user's master key, encrypted client-side under the other key
+  // derived from the recovery key. Opaque to the server: only ever stored
+  // and returned as ciphertext, never inspected.
+  bytes recovery_encrypted_master_key = 2;
+}
+
+message SetRecoveryKeyResponse {}
+
+message DeleteRecoveryKeyRequest {}
+
+message DeleteRecoveryKeyResponse {}
+
+message GetRecoveryKeyStatusRequest {}
+
+message GetRecoveryKeyStatusResponse {
+  // Whether the account has a recovery key set up.
+  bool configured = 1;
+  // Unix timestamp, in seconds, of when the current recovery key was set
+  // up. 0 when `configured` is false.
+  int64 created_at = 2;
+}
+
+message StartRecoveryRequest {
+  string username = 1;
+  // The key derived from the recovery key, as sent to `SetRecoveryKey`.
+  bytes recovery_auth_key = 2;
+  // Serialized OPAQUE `RegistrationRequest` message, derived from the new
+  // password.
+  bytes opaque_request = 3;
+}
+
+message StartRecoveryResponse {
+  // Serialized OPAQUE `RegistrationResponse` message.
+  bytes opaque_response = 1;
+  // The master key encrypted under the recovery key, as sent to
+  // `SetRecoveryKey`.
+  bytes recovery_encrypted_master_key = 2;
+}
+
+message FinishRecoveryRequest {
+  string username = 1;
+  // The key derived from the recovery key, as sent to `StartRecovery`.
+  bytes recovery_auth_key = 2;
+  // Serialized OPAQUE `RegistrationUpload` message, which the server turns
+  // into the registration record it persists in place of the account's
+  // previous one.
+  bytes opaque_upload = 3;
+  // The user's master key, re-encrypted client-side under a key derived
+  // from the new password's OPAQUE export key, like
+  // `FinishChangePasswordRequest.encrypted_master_key`.
+  bytes encrypted_master_key = 4;
+  // Human-readable name of the device opening the session, chosen by the
+  // SDK/caller.
+  string device_name = 5;
+}
+
+message FinishRecoveryResponse {
+  // Opaque session token for the newly opened session, like
+  // `LoginSucceeded.session_token`.
+  string session_token = 1;
+  // The recovered account's role.
+  Role role = 2;
+}

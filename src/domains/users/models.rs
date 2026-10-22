@@ -17,6 +17,9 @@ const MAX_DEVICE_NAME_LEN: u64 = 128;
 const MAX_LOGIN_ID_LEN: u64 = 64;
 const MAX_OPAQUE_MESSAGE_LEN: u64 = 4096;
 const MAX_ENCRYPTED_MASTER_KEY_LEN: u64 = 4096;
+/// Exact length of the key a client derives from its recovery key to prove
+/// knowledge of it (see [`SetRecoveryKey::recovery_auth_key`]).
+const RECOVERY_AUTH_KEY_LEN: u64 = 32;
 
 fn username_charset(username: &str) -> Result<(), ValidationError> {
     if !username
@@ -129,6 +132,106 @@ pub struct FinishChangePassword {
     pub opaque_upload: Vec<u8>,
     #[validate(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
+}
+
+/// Input to [`super::UsersService::set_recovery_key`]. `user_id` comes from
+/// the caller's already-authenticated session (see `tools::auth`), not a
+/// request field, so it isn't validated here.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetRecoveryKey {
+    pub user_id: Uuid,
+    /// The key the client derived from its recovery key to present again at
+    /// recovery. Only its SHA-256 digest is persisted.
+    #[validate(length(equal = RECOVERY_AUTH_KEY_LEN))]
+    pub recovery_auth_key: Vec<u8>,
+    /// The master key, encrypted client-side under the other key derived
+    /// from the recovery key. Opaque to the server.
+    #[validate(length(min = 1, max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
+    pub recovery_encrypted_master_key: Vec<u8>,
+}
+
+/// Input to [`super::UsersService::delete_recovery_key`]. `user_id` comes
+/// from the caller's already-authenticated session, so it isn't validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRecoveryKey {
+    pub user_id: Uuid,
+}
+
+/// Input to [`super::UsersService::fetch_recovery_key_status`]. `user_id`
+/// comes from the caller's already-authenticated session, so it isn't
+/// validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRecoveryKeyStatus {
+    pub user_id: Uuid,
+}
+
+/// Input to [`super::UsersService::start_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct StartRecovery {
+    #[validate(
+        length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
+        custom(function = "username_charset")
+    )]
+    pub username: String,
+    #[validate(length(equal = RECOVERY_AUTH_KEY_LEN))]
+    pub recovery_auth_key: Vec<u8>,
+    /// The client's serialized OPAQUE `RegistrationRequest`, derived from
+    /// the new password.
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    pub opaque_request: Vec<u8>,
+}
+
+/// Input to [`super::UsersService::finish_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct FinishRecovery {
+    #[validate(
+        length(min = MIN_USERNAME_LEN, max = MAX_USERNAME_LEN),
+        custom(function = "username_charset")
+    )]
+    pub username: String,
+    #[validate(length(equal = RECOVERY_AUTH_KEY_LEN))]
+    pub recovery_auth_key: Vec<u8>,
+    /// The client's serialized OPAQUE `RegistrationUpload`, derived from
+    /// the new password.
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    pub opaque_upload: Vec<u8>,
+    /// The master key, re-encrypted client-side under the new password's
+    /// export key.
+    #[validate(length(min = 1, max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
+    pub encrypted_master_key: Vec<u8>,
+    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    pub device_name: String,
+}
+
+/// A user's recovery key, as the server knows it: never the key itself (a
+/// BIP39 mnemonic that stays client-side), only what's needed to check a
+/// client knows it and to hand it back the master key it protects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryKey {
+    /// SHA-256 digest of the key the client presents at recovery.
+    pub(super) verifier: Vec<u8>,
+    /// The master key, encrypted client-side under the recovery key. Opaque
+    /// to the server.
+    pub(super) encrypted_master_key: Vec<u8>,
+    pub(super) created_at: SystemTime,
+}
+
+impl RecoveryKey {
+    pub fn created_at(&self) -> SystemTime {
+        self.created_at
+    }
+}
+
+/// What [`super::UsersService::start_recovery`] hands back to a client that
+/// proved knowledge of the account's recovery key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryStarted {
+    /// The server's serialized OPAQUE `RegistrationResponse` for the new
+    /// password.
+    pub(super) opaque_response: Vec<u8>,
+    /// The master key encrypted under the recovery key, for the client to
+    /// re-encrypt under the new password.
+    pub(super) recovery_encrypted_master_key: Vec<u8>,
 }
 
 /// Input to [`super::UsersService::list_sessions`]. `user_id` comes from the
@@ -435,6 +538,48 @@ impl FakeUser {
 
     pub fn build(self) -> User {
         self.user
+    }
+}
+
+/// Builds a [`RecoveryKey`] filled with random-but-plausible data,
+/// overridable field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeRecoveryKey {
+    recovery_key: RecoveryKey,
+}
+
+#[cfg(test)]
+impl FakeRecoveryKey {
+    pub(crate) fn new() -> Self {
+        Self {
+            recovery_key: RecoveryKey {
+                verifier: crate::testing::random_bytes(32),
+                encrypted_master_key: crate::testing::random_bytes(60),
+                created_at: crate::testing::random_past_time(),
+            },
+        }
+    }
+
+    pub(crate) fn with_verifier(mut self, verifier: impl Into<Vec<u8>>) -> Self {
+        self.recovery_key.verifier = verifier.into();
+        self
+    }
+
+    pub(crate) fn with_encrypted_master_key(
+        mut self,
+        encrypted_master_key: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.recovery_key.encrypted_master_key = encrypted_master_key.into();
+        self
+    }
+
+    pub(crate) fn with_created_at(mut self, created_at: SystemTime) -> Self {
+        self.recovery_key.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn build(self) -> RecoveryKey {
+        self.recovery_key
     }
 }
 

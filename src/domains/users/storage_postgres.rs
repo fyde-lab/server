@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{Result, Role, User, UsersError};
+use super::{RecoveryKey, Result, Role, User, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
@@ -68,6 +68,18 @@ pub trait UsersStorage: Send + Sync {
         opaque_record: Vec<u8>,
         encrypted_master_key: Vec<u8>,
     ) -> Result<()>;
+
+    /// Replaces `user_id`'s recovery key with `recovery_key`. Fails with
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    async fn set_recovery_key(&self, user_id: Uuid, recovery_key: &RecoveryKey) -> Result<()>;
+
+    /// Removes `user_id`'s recovery key, if it has one (a no-op otherwise,
+    /// including for an unknown `user_id`).
+    async fn delete_recovery_key(&self, user_id: Uuid) -> Result<()>;
+
+    /// Fetches `user_id`'s recovery key, or `None` if it has none (or
+    /// `user_id` doesn't match a known account).
+    async fn fetch_recovery_key(&self, user_id: Uuid) -> Result<Option<RecoveryKey>>;
 
     /// Lists up to `limit` users after skipping `offset`, oldest first,
     /// keeping only those whose username contains `username_contains`
@@ -225,6 +237,79 @@ impl UsersStorage for PostgresUsersStorage {
         Ok(())
     }
 
+    async fn set_recovery_key(&self, user_id: Uuid, recovery_key: &RecoveryKey) -> Result<()> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query(
+            "UPDATE users SET recovery_verifier = $1, recovery_encrypted_master_key = $2, recovery_created_at = $3 WHERE id = $4",
+        )
+        .bind(&recovery_key.verifier)
+        .bind(&recovery_key.encrypted_master_key)
+        .bind(to_unix_secs(recovery_key.created_at)?)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            UsersError::Storage(format!(
+                "failed to set the recovery key of user {user_id}: {err}"
+            ))
+        })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
+
+        Ok(())
+    }
+
+    async fn delete_recovery_key(&self, user_id: Uuid) -> Result<()> {
+        let mut conn = self.connection().await?;
+        sqlx::query(
+            "UPDATE users SET recovery_verifier = NULL, recovery_encrypted_master_key = NULL, recovery_created_at = NULL WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            UsersError::Storage(format!(
+                "failed to delete the recovery key of user {user_id}: {err}"
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    async fn fetch_recovery_key(&self, user_id: Uuid) -> Result<Option<RecoveryKey>> {
+        let mut conn = self.connection().await?;
+        let row = sqlx::query(
+            "SELECT recovery_verifier, recovery_encrypted_master_key, recovery_created_at FROM users WHERE id = $1 AND recovery_verifier IS NOT NULL",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|err| {
+            UsersError::Storage(format!(
+                "failed to fetch the recovery key of user {user_id}: {err}"
+            ))
+        })?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let map_err = |err: sqlx::Error| {
+            UsersError::Storage(format!(
+                "failed to read the recovery key of user {user_id}: {err}"
+            ))
+        };
+        Ok(Some(RecoveryKey {
+            verifier: row.try_get("recovery_verifier").map_err(map_err)?,
+            encrypted_master_key: row
+                .try_get("recovery_encrypted_master_key")
+                .map_err(map_err)?,
+            created_at: from_unix_secs(row.try_get("recovery_created_at").map_err(map_err)?),
+        }))
+    }
+
     async fn list(
         &self,
         offset: u64,
@@ -327,6 +412,7 @@ fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::users::models::FakeRecoveryKey;
     use crate::tools::postgres::TestDatabase;
 
     async fn storage() -> (PostgresUsersStorage, TestDatabase) {
@@ -435,6 +521,113 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn a_new_user_has_no_recovery_key() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+
+        assert_eq!(storage.fetch_recovery_key(user.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn sets_and_fetches_a_recovery_key() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        let recovery_key = FakeRecoveryKey::new()
+            .with_created_at(from_unix_secs(1_700_000_000))
+            .build();
+
+        storage
+            .set_recovery_key(user.id, &recovery_key)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage.fetch_recovery_key(user.id).await.unwrap(),
+            Some(recovery_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_a_recovery_key_replaces_the_previous_one_and_nothing_else() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        storage
+            .set_recovery_key(user.id, &FakeRecoveryKey::new().build())
+            .await
+            .unwrap();
+        let replacement = FakeRecoveryKey::new()
+            .with_created_at(from_unix_secs(1_800_000_000))
+            .build();
+
+        storage
+            .set_recovery_key(user.id, &replacement)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage.fetch_recovery_key(user.id).await.unwrap(),
+            Some(replacement)
+        );
+        assert_eq!(storage.fetch_by_id(user.id).await.unwrap(), Some(user));
+    }
+
+    #[tokio::test]
+    async fn setting_the_recovery_key_of_an_unknown_user_fails_with_not_found() {
+        let (storage, _pool) = storage().await;
+
+        let err = storage
+            .set_recovery_key(Uuid::now_v7(), &FakeRecoveryKey::new().build())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn deletes_a_recovery_key() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        storage
+            .set_recovery_key(user.id, &FakeRecoveryKey::new().build())
+            .await
+            .unwrap();
+
+        storage.delete_recovery_key(user.id).await.unwrap();
+
+        assert_eq!(storage.fetch_recovery_key(user.id).await.unwrap(), None);
+        // Deleting it again is a no-op.
+        storage.delete_recovery_key(user.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_password_keeps_the_recovery_key() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        let recovery_key = FakeRecoveryKey::new()
+            .with_created_at(from_unix_secs(1_700_000_000))
+            .build();
+        storage
+            .set_recovery_key(user.id, &recovery_key)
+            .await
+            .unwrap();
+
+        storage
+            .update_password(user.id, vec![1, 1, 1], vec![2, 2, 2])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage.fetch_recovery_key(user.id).await.unwrap(),
+            Some(recovery_key)
+        );
     }
 
     #[tokio::test]

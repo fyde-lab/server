@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 #[cfg(test)]
 use uuid::Uuid;
 use validator::Validate;
@@ -12,7 +14,8 @@ use crate::domains::accounts::{
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
 use crate::domains::sessions::{
-    ListMyAccountSessions, NewSession, RevokeSessionById, Session, SessionsError, SessionsService,
+    ListMyAccountSessions, NewSession, RevokeSessionById, RevokeUserSessions, Session,
+    SessionsError, SessionsService,
 };
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -20,10 +23,12 @@ use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, Result, RevokeSession, Role,
-    SessionLimitReached, SetRole, StartChangePassword, StartLogin, StartRegistration, User,
-    UsersError, UsersPage, UsersService, UsersStats, storage_postgres::UsersStorage,
+    AddToTotalSize, DeleteRecoveryKey, DeleteUser, FetchByUsername, FetchRecoveryKeyStatus,
+    FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery, ListSessions, ListUsers,
+    LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted, Result, RevokeSession, Role,
+    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin, StartRecovery,
+    StartRegistration, User, UsersError, UsersPage, UsersService, UsersStats,
+    storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -41,6 +46,14 @@ fn validate(errors_service: &dyn ErrorsService, input: &dyn Validate) -> Result<
         }
         _ => Err(UsersError::Validation(error)),
     }
+}
+
+/// The digest persisted in place of a recovery key's auth key (see
+/// [`SetRecoveryKey::recovery_auth_key`]). A plain, fast hash is enough: the
+/// auth key is 256 bits derived from a random BIP39 mnemonic, not a
+/// password, so there's nothing to brute-force out of a leaked digest.
+fn recovery_verifier(recovery_auth_key: &[u8]) -> Vec<u8> {
+    Sha256::digest(recovery_auth_key).to_vec()
 }
 
 /// Protocol state accumulated by `start_login`, round-tripped back through
@@ -95,6 +108,38 @@ impl DefaultUsersService {
             transactor,
             pending_logins: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Checks `recovery_auth_key` against `username`'s recovery key,
+    /// returning the user and its recovery key if it matches. Every way of
+    /// failing — unknown username, no recovery key, wrong key — is the same
+    /// [`UsersError::InvalidCredentials`], so a caller can't tell them apart.
+    async fn check_recovery_key(
+        &self,
+        username: &str,
+        recovery_auth_key: &[u8],
+    ) -> Result<(User, RecoveryKey)> {
+        let user = self
+            .storage
+            .fetch_by_username(username)
+            .await?
+            .ok_or(UsersError::InvalidCredentials)?;
+
+        let recovery_key = self
+            .storage
+            .fetch_recovery_key(user.id())
+            .await?
+            .ok_or(UsersError::InvalidCredentials)?;
+
+        let matches: bool = recovery_key
+            .verifier
+            .ct_eq(&recovery_verifier(recovery_auth_key))
+            .into();
+        if !matches {
+            return Err(UsersError::InvalidCredentials);
+        }
+
+        Ok((user, recovery_key))
     }
 }
 
@@ -418,6 +463,122 @@ impl UsersService for DefaultUsersService {
             .await
     }
 
+    async fn set_recovery_key(&self, input: SetRecoveryKey) -> Result<()> {
+        validate(self.errors_service.as_ref(), &input)?;
+        let SetRecoveryKey {
+            user_id,
+            recovery_auth_key,
+            recovery_encrypted_master_key,
+        } = input;
+
+        self.storage
+            .set_recovery_key(
+                user_id,
+                &RecoveryKey {
+                    verifier: recovery_verifier(&recovery_auth_key),
+                    encrypted_master_key: recovery_encrypted_master_key,
+                    created_at: self.clock_provider.now(),
+                },
+            )
+            .await
+    }
+
+    async fn delete_recovery_key(&self, input: DeleteRecoveryKey) -> Result<()> {
+        self.storage.delete_recovery_key(input.user_id).await
+    }
+
+    async fn fetch_recovery_key_status(
+        &self,
+        input: FetchRecoveryKeyStatus,
+    ) -> Result<Option<std::time::SystemTime>> {
+        Ok(self
+            .storage
+            .fetch_recovery_key(input.user_id)
+            .await?
+            .map(|recovery_key| recovery_key.created_at()))
+    }
+
+    async fn start_recovery(&self, input: StartRecovery) -> Result<RecoveryStarted> {
+        validate(self.errors_service.as_ref(), &input)?;
+        let StartRecovery {
+            username,
+            recovery_auth_key,
+            opaque_request,
+        } = input;
+
+        let (user, recovery_key) = self
+            .check_recovery_key(&username, &recovery_auth_key)
+            .await?;
+
+        let opaque_response = self
+            .opaque
+            .registration_start(user.username().as_bytes(), &opaque_request)
+            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))?;
+
+        Ok(RecoveryStarted {
+            opaque_response,
+            recovery_encrypted_master_key: recovery_key.encrypted_master_key,
+        })
+    }
+
+    async fn finish_recovery(&self, input: FinishRecovery) -> Result<LoggedInUser> {
+        validate(self.errors_service.as_ref(), &input)?;
+        let FinishRecovery {
+            username,
+            recovery_auth_key,
+            opaque_upload,
+            encrypted_master_key,
+            device_name,
+        } = input;
+
+        let opaque_record = self
+            .opaque
+            .registration_finish(&opaque_upload)
+            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
+
+        // One unit of work: the recovery key is checked again inside it, so
+        // it can't be deleted or replaced between the check and the password
+        // change, and the password only changes if the new session opens.
+        self.transactor
+            .transaction(async {
+                let (mut user, _) = self
+                    .check_recovery_key(&username, &recovery_auth_key)
+                    .await?;
+                let user_id = user.id();
+
+                self.storage
+                    .update_password(user_id, opaque_record.clone(), encrypted_master_key.clone())
+                    .await?;
+                user.opaque_record = opaque_record;
+                user.encrypted_master_key = encrypted_master_key;
+
+                // Whoever may have known the old password is logged out.
+                // That also frees every slot the user held towards its
+                // plan's session limit, so opening the new session below
+                // can't exceed it: plans allow a single user per account.
+                self.sessions
+                    .revoke_all_for_user(RevokeUserSessions { user_id })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to close the sessions of user {user_id}: {err}"
+                        ))
+                    })?;
+
+                let session = self
+                    .sessions
+                    .create(NewSession {
+                        user_id,
+                        name: device_name,
+                    })
+                    .await
+                    .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
+
+                Ok(LoggedInUser { user, session })
+            })
+            .await
+    }
+
     async fn list_sessions(&self, input: ListSessions) -> Result<Vec<Session>> {
         let ListSessions { user_id } = input;
 
@@ -494,6 +655,7 @@ mod tests {
     use crate::domains::plans::FakePlan;
     use crate::domains::sessions::{FakeSession, MockSessionsService, Session};
     use crate::domains::users::FakeUser;
+    use crate::domains::users::models::FakeRecoveryKey;
     use crate::domains::users::storage_postgres::MockUsersStorage;
     use crate::tools::clock::MockClockProvider;
     use crate::tools::opaque::MockOpaqueServer;
@@ -1821,6 +1983,420 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    const RECOVERY_AUTH_KEY: [u8; 32] = [7; 32];
+
+    /// Sets up `storage` so `user` has a recovery key whose auth key is
+    /// [`RECOVERY_AUTH_KEY`], encrypting `b"the-recovery-wrapped-key"`,
+    /// looked up `times` times.
+    fn expect_recovery_key(storage: &mut MockUsersStorage, user: &User, times: usize) {
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_username()
+            .with(eq(user.username().to_string()))
+            .times(times)
+            .returning(move |_| Ok(Some(returned.clone())));
+        let recovery_key = FakeRecoveryKey::new()
+            .with_verifier(recovery_verifier(&RECOVERY_AUTH_KEY))
+            .with_encrypted_master_key(b"the-recovery-wrapped-key".to_vec())
+            .build();
+        storage
+            .expect_fetch_recovery_key()
+            .with(eq(user.id()))
+            .times(times)
+            .returning(move |_| Ok(Some(recovery_key.clone())));
+    }
+
+    fn start_recovery_input(user: &User, recovery_auth_key: [u8; 32]) -> StartRecovery {
+        StartRecovery {
+            username: user.username().to_string(),
+            recovery_auth_key: recovery_auth_key.to_vec(),
+            opaque_request: b"the-request".to_vec(),
+        }
+    }
+
+    fn finish_recovery_input(user: &User, recovery_auth_key: [u8; 32]) -> FinishRecovery {
+        FinishRecovery {
+            username: user.username().to_string(),
+            recovery_auth_key: recovery_auth_key.to_vec(),
+            opaque_upload: b"the-upload".to_vec(),
+            encrypted_master_key: b"the-new-key".to_vec(),
+            device_name: "new device".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_recovery_key_persists_only_a_digest_of_the_auth_key() {
+        let mut storage = MockUsersStorage::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        let user_id = Uuid::now_v7();
+        let now = crate::testing::random_past_time();
+        clock_provider.expect_now().times(1).return_const(now);
+        let expected = FakeRecoveryKey::new()
+            .with_verifier(Sha256::digest(RECOVERY_AUTH_KEY).to_vec())
+            .with_encrypted_master_key(b"the-recovery-wrapped-key".to_vec())
+            .with_created_at(now)
+            .build();
+        storage
+            .expect_set_recovery_key()
+            .withf(move |id, recovery_key| *id == user_id && *recovery_key == expected)
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            clock_provider,
+            MockOpaqueServer::new(),
+        )
+        .set_recovery_key(SetRecoveryKey {
+            user_id,
+            recovery_auth_key: RECOVERY_AUTH_KEY.to_vec(),
+            recovery_encrypted_master_key: b"the-recovery-wrapped-key".to_vec(),
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_recovery_key_rejects_an_auth_key_of_the_wrong_length() {
+        let err = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .set_recovery_key(SetRecoveryKey {
+            user_id: Uuid::now_v7(),
+            recovery_auth_key: vec![7; 16],
+            recovery_encrypted_master_key: b"the-recovery-wrapped-key".to_vec(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_key_removes_the_users_recovery_key() {
+        let mut storage = MockUsersStorage::new();
+        let user_id = Uuid::now_v7();
+        storage
+            .expect_delete_recovery_key()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .delete_recovery_key(DeleteRecoveryKey { user_id })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_recovery_key_status_reports_when_the_key_was_set_up() {
+        let mut storage = MockUsersStorage::new();
+        let user_id = Uuid::now_v7();
+        let recovery_key = FakeRecoveryKey::new().build();
+        let created_at = recovery_key.created_at();
+        storage
+            .expect_fetch_recovery_key()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(move |_| Ok(Some(recovery_key)));
+
+        let status = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .fetch_recovery_key_status(FetchRecoveryKeyStatus { user_id })
+        .await
+        .unwrap();
+
+        assert_eq!(status, Some(created_at));
+    }
+
+    #[tokio::test]
+    async fn fetch_recovery_key_status_reports_none_without_a_recovery_key() {
+        let mut storage = MockUsersStorage::new();
+        storage
+            .expect_fetch_recovery_key()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let status = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .fetch_recovery_key_status(FetchRecoveryKeyStatus {
+            user_id: Uuid::now_v7(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(status, None);
+    }
+
+    #[tokio::test]
+    async fn start_recovery_returns_the_registration_response_and_the_recovery_wrapped_key() {
+        let mut storage = MockUsersStorage::new();
+        let mut opaque = MockOpaqueServer::new();
+        let user = FakeUser::new().build();
+        expect_recovery_key(&mut storage, &user, 1);
+        let username = user.username().to_string();
+        opaque
+            .expect_registration_start()
+            .withf(move |credential_identifier, request| {
+                credential_identifier == username.as_bytes() && request == b"the-request"
+            })
+            .times(1)
+            .returning(|_, _| Ok(b"the-response".to_vec()));
+
+        let started = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        )
+        .start_recovery(start_recovery_input(&user, RECOVERY_AUTH_KEY))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            started,
+            RecoveryStarted {
+                opaque_response: b"the-response".to_vec(),
+                recovery_encrypted_master_key: b"the-recovery-wrapped-key".to_vec(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn start_recovery_rejects_the_wrong_recovery_key() {
+        let mut storage = MockUsersStorage::new();
+        let user = FakeUser::new().build();
+        expect_recovery_key(&mut storage, &user, 1);
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .start_recovery(start_recovery_input(&user, [8; 32]))
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn start_recovery_rejects_a_user_without_a_recovery_key() {
+        let mut storage = MockUsersStorage::new();
+        let user = FakeUser::new().build();
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_username()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        storage
+            .expect_fetch_recovery_key()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .start_recovery(start_recovery_input(&user, RECOVERY_AUTH_KEY))
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn start_recovery_rejects_an_unknown_username() {
+        let mut storage = MockUsersStorage::new();
+        storage
+            .expect_fetch_by_username()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .start_recovery(start_recovery_input(
+            &FakeUser::new().build(),
+            RECOVERY_AUTH_KEY,
+        ))
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn finish_recovery_replaces_the_password_and_every_session_with_a_new_one() {
+        let mut storage = MockUsersStorage::new();
+        let mut sessions = MockSessionsService::new();
+        let mut opaque = MockOpaqueServer::new();
+        let user = FakeUser::new().build();
+        let user_id = user.id();
+        expect_recovery_key(&mut storage, &user, 1);
+        opaque
+            .expect_registration_finish()
+            .withf(|upload| upload == b"the-upload")
+            .times(1)
+            .returning(|_| Ok(b"the-new-record".to_vec()));
+        storage
+            .expect_update_password()
+            .withf(move |id, record, key| {
+                *id == user_id && record == b"the-new-record" && key == b"the-new-key"
+            })
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+        sessions
+            .expect_revoke_all_for_user()
+            .with(eq(RevokeUserSessions { user_id }))
+            .times(1)
+            .return_once(|_| Ok(2));
+        let session = FakeSession::new().with_user_id(user_id).build();
+        let returned_session = session.clone();
+        sessions
+            .expect_create()
+            .with(eq(NewSession {
+                user_id,
+                name: "new device".to_string(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned_session));
+
+        let transactor = Arc::new(FakeTransactor::new());
+        let logged_in = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        )
+        .finish_recovery(finish_recovery_input(&user, RECOVERY_AUTH_KEY))
+        .await
+        .unwrap();
+
+        assert_eq!(logged_in.session, session);
+        assert_eq!(logged_in.user.id(), user_id);
+        assert_eq!(logged_in.user.opaque_record(), b"the-new-record");
+        assert_eq!(logged_in.user.encrypted_master_key(), b"the-new-key");
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn finish_recovery_changes_nothing_with_the_wrong_recovery_key() {
+        let mut storage = MockUsersStorage::new();
+        let mut opaque = MockOpaqueServer::new();
+        let user = FakeUser::new().build();
+        expect_recovery_key(&mut storage, &user, 1);
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .returning(|_| Ok(b"the-new-record".to_vec()));
+
+        let transactor = Arc::new(FakeTransactor::new());
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        )
+        .finish_recovery(finish_recovery_input(&user, [8; 32]))
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn finish_recovery_rolls_back_the_password_change_if_the_session_cant_be_opened() {
+        let mut storage = MockUsersStorage::new();
+        let mut sessions = MockSessionsService::new();
+        let mut opaque = MockOpaqueServer::new();
+        let user = FakeUser::new().build();
+        expect_recovery_key(&mut storage, &user, 1);
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .returning(|_| Ok(b"the-new-record".to_vec()));
+        storage
+            .expect_update_password()
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+        sessions
+            .expect_revoke_all_for_user()
+            .times(1)
+            .return_once(|_| Ok(1));
+        sessions.expect_create().times(1).return_once(|_| {
+            Err(crate::domains::sessions::SessionsError::Storage(
+                "boom".to_string(),
+            ))
+        });
+
+        let transactor = Arc::new(FakeTransactor::new());
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        )
+        .finish_recovery(finish_recovery_input(&user, RECOVERY_AUTH_KEY))
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
     }
 
     #[tokio::test]
