@@ -103,6 +103,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **attributes** — definitions only (values stay in client-encrypted metadata). Defaults
   have `user_id NULL`; a user can't redefine a default's name; max 100 per user.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
+  Scoped per user: `consume_since` takes the session's user (never caller-supplied) and
+  streams only that user's entries, from history (`list_since` filters on `user_id`) and the
+  live broadcast alike — another user's are both a leak and undecryptable to the caller.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
   readable by any signed-in user. Immutable once created, so clients cache them by id for good;
   `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `created_by`
