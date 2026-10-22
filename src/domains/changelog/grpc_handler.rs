@@ -318,6 +318,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consume_since_chains_each_entry_to_the_same_users_previous_one() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        let user_id = session.user_id();
+        let other_user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
+        // Recorded in between: never what the caller's next entry chains to.
+        grpc.service
+            .record(other_user_id, b"theirs".to_vec())
+            .await
+            .unwrap();
+        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+
+        let mut stream = grpc
+            .consume_since(consume_request(&session, ""))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let replayed_first = stream.next().await.unwrap().unwrap();
+        let replayed_second = stream.next().await.unwrap().unwrap();
+
+        assert!(replayed_first.previous_id.is_empty());
+        assert_eq!(replayed_second.previous_id, first.id().to_string());
+
+        // Live entries too.
+        grpc.service
+            .record(other_user_id, b"theirs, live".to_vec())
+            .await
+            .unwrap();
+        grpc.service
+            .record(user_id, b"three".to_vec())
+            .await
+            .unwrap();
+
+        let live = stream.next().await.unwrap().unwrap();
+        assert_eq!(live.previous_id, replayed_second.id);
+    }
+
+    #[tokio::test]
     async fn consume_since_streams_only_the_callers_entries() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
