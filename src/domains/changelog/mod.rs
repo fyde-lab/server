@@ -55,16 +55,20 @@ pub trait Service: Send + Sync {
     /// size limit.
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
-    /// Streams every entry with an id strictly greater than `id`, oldest
-    /// first — so a client can resume from the id of the last entry it
-    /// processed without receiving it again: replays persisted history first, then continues with entries
-    /// recorded live. Subscribes before reading history so nothing recorded
+    /// Streams every entry `user_id` recorded with an id strictly greater
+    /// than `id`, oldest first — so a client can resume from the id of the
+    /// last entry it processed without receiving it again: replays
+    /// persisted history first, then continues with entries recorded live.
+    /// `user_id` is the authenticated user making the request: each user's
+    /// events are encrypted under their own master key, so another user's
+    /// would be both a leak and undecryptable to them. Subscribes before reading history so nothing recorded
     /// during the replay is missed, and skips anything already covered by
     /// the replay once the live tail starts. Pass `None` to consume from the
     /// beginning of the changelog — e.g. the first time an app starts and
     /// has no cursor yet.
     async fn consume_since(
         &self,
+        user_id: Uuid,
         id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
 
