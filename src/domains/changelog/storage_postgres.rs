@@ -22,10 +22,15 @@ pub trait ChangelogStorage: Send + Sync {
     /// called — see [`ChangelogEntry::id`] for why it must be a UUIDv7.
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()>;
 
-    /// Lists up to `limit` entries with an id strictly greater than `id`,
-    /// oldest first. `None` lists from the beginning of the
-    /// changelog.
-    async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>>;
+    /// Lists up to `limit` of `user_id`'s entries with an id strictly
+    /// greater than `id`, oldest first. `None` lists from the beginning of
+    /// that user's changelog.
+    async fn list_since(
+        &self,
+        user_id: Uuid,
+        id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<ChangelogEntry>>;
 
     /// The id of the most recently inserted entry recorded by `user_id`, or
     /// `None` if that user has no entries yet. Used by
@@ -84,12 +89,18 @@ impl ChangelogStorage for PostgresChangelogStorage {
         Ok(())
     }
 
-    async fn list_since(&self, id: Option<Uuid>, limit: i64) -> Result<Vec<ChangelogEntry>> {
+    async fn list_since(
+        &self,
+        user_id: Uuid,
+        id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<ChangelogEntry>> {
         let mut conn = self.connection().await?;
         let rows = sqlx::query(
             "SELECT id, user_id, encrypted_content, size_byte, previous_id FROM changelog
-             WHERE id > $1 ORDER BY id ASC LIMIT $2",
+             WHERE user_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3",
         )
+        .bind(user_id)
         .bind(id.unwrap_or(Uuid::nil()))
         .bind(limit)
         .fetch_all(&mut *conn)
@@ -189,7 +200,7 @@ mod tests {
 
         storage.insert(&inserted).await.unwrap();
 
-        let page = storage.list_since(None, 10).await.unwrap();
+        let page = storage.list_since(user_id, None, 10).await.unwrap();
 
         assert_eq!(page, vec![inserted]);
     }
@@ -205,7 +216,10 @@ mod tests {
         second.previous_id = Some(first.id);
         storage.insert(&second).await.unwrap();
 
-        let page = storage.list_since(Some(first.id), 10).await.unwrap();
+        let page = storage
+            .list_since(user_id, Some(first.id), 10)
+            .await
+            .unwrap();
 
         assert_eq!(page, vec![second]);
     }
@@ -268,7 +282,10 @@ mod tests {
         let second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
         storage.insert(&second).await.unwrap();
 
-        let page = storage.list_since(Some(first.id), 10).await.unwrap();
+        let page = storage
+            .list_since(user_id, Some(first.id), 10)
+            .await
+            .unwrap();
 
         assert_eq!(page, vec![second]);
     }
@@ -290,7 +307,7 @@ mod tests {
                 .unwrap();
         }
 
-        let page = storage.list_since(None, 2).await.unwrap();
+        let page = storage.list_since(user_id, None, 2).await.unwrap();
 
         assert_eq!(page.len(), 2);
     }
@@ -315,6 +332,26 @@ mod tests {
 
         assert_eq!(deleted, 2);
         assert_eq!(storage.count().await.unwrap(), 1);
-        assert_eq!(storage.list_since(None, 10).await.unwrap(), vec![others]);
+        assert_eq!(
+            storage.list_since(other_user_id, None, 10).await.unwrap(),
+            vec![others]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_since_ignores_other_users_entries() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        let other_user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let others = entry(Uuid::now_v7(), other_user_id, b"one");
+        storage.insert(&others).await.unwrap();
+        let own = entry(Uuid::from_u128(others.id.as_u128() + 1), user_id, b"two");
+        storage.insert(&own).await.unwrap();
+
+        let page = storage.list_since(user_id, None, 10).await.unwrap();
+
+        assert_eq!(page, vec![own]);
     }
 }

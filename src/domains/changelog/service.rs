@@ -81,13 +81,18 @@ impl DefaultService {
     /// is `None`. Used internally by [`Self::consume_since`] to build its
     /// replay portion. An `id` that doesn't (yet) exist is not an error, it
     /// just yields nothing. `limit` of `0` falls back to [`DEFAULT_PAGE_SIZE`].
-    async fn list_since(&self, id: Option<Uuid>, limit: u32) -> Result<Vec<ChangelogEntry>> {
+    async fn list_since(
+        &self,
+        user_id: Uuid,
+        id: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<ChangelogEntry>> {
         let limit = match limit {
             0 => DEFAULT_PAGE_SIZE,
             limit => limit.min(MAX_PAGE_SIZE),
         } as i64;
 
-        self.storage.list_since(id, limit).await
+        self.storage.list_since(user_id, id, limit).await
     }
 }
 
@@ -157,6 +162,7 @@ impl Service for DefaultService {
 
     async fn consume_since(
         &self,
+        user_id: Uuid,
         id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
         let live = self.events.subscribe();
@@ -164,7 +170,7 @@ impl Service for DefaultService {
         let mut history = Vec::new();
         let mut next = id;
         loop {
-            let page = self.list_since(next, 0).await?;
+            let page = self.list_since(user_id, next, 0).await?;
             let Some(last) = page.last() else {
                 break;
             };
@@ -177,6 +183,8 @@ impl Service for DefaultService {
 
         let replay = tokio_stream::iter(history).map(Ok);
         let live = BroadcastStream::new(live).filter_map(move |entry| match entry {
+            // Every user's entries are broadcast; only the caller's are theirs.
+            Ok(entry) if entry.user_id != user_id => None,
             Ok(entry) => {
                 let passes = match last_history_id {
                     Some(last) => entry.id > last,
@@ -397,6 +405,7 @@ mod tests {
         let uuid_provider = MockUuidProvider::new();
 
         // Variables
+        let user_id = Uuid::new_v4();
         let id = Uuid::now_v7();
         let entries = vec![
             FakeChangelogEntry::new().build(),
@@ -407,9 +416,9 @@ mod tests {
         let returned_entries = entries.clone();
         storage
             .expect_list_since()
-            .with(eq(Some(id)), eq(10i64))
+            .with(eq(user_id), eq(Some(id)), eq(10i64))
             .times(1)
-            .return_once(move |_, _| Ok(returned_entries));
+            .return_once(move |_, _, _| Ok(returned_entries));
 
         // Run
         let page = DefaultService::new(
@@ -418,7 +427,7 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .list_since(Some(id), 10)
+        .list_since(user_id, Some(id), 10)
         .await
         .unwrap();
 
@@ -433,14 +442,15 @@ mod tests {
         let uuid_provider = MockUuidProvider::new();
 
         // Variables
+        let user_id = Uuid::new_v4();
         let id = Uuid::now_v7();
 
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(Some(id)), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(user_id), eq(Some(id)), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
-            .return_once(|_, _| Ok(Vec::new()));
+            .return_once(|_, _, _| Ok(Vec::new()));
 
         // Run
         DefaultService::new(
@@ -449,7 +459,7 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .list_since(Some(id), 0)
+        .list_since(user_id, Some(id), 0)
         .await
         .unwrap();
     }
@@ -461,14 +471,15 @@ mod tests {
         let uuid_provider = MockUuidProvider::new();
 
         // Variables
+        let user_id = Uuid::new_v4();
         let id = Uuid::now_v7();
 
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(Some(id)), eq(MAX_PAGE_SIZE as i64))
+            .with(eq(user_id), eq(Some(id)), eq(MAX_PAGE_SIZE as i64))
             .times(1)
-            .return_once(|_, _| Ok(Vec::new()));
+            .return_once(|_, _, _| Ok(Vec::new()));
 
         // Run
         DefaultService::new(
@@ -477,7 +488,7 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .list_since(Some(id), MAX_PAGE_SIZE + 500)
+        .list_since(user_id, Some(id), MAX_PAGE_SIZE + 500)
         .await
         .unwrap();
     }
@@ -489,6 +500,7 @@ mod tests {
         let uuid_provider = MockUuidProvider::new();
 
         // Variables
+        let user_id = Uuid::new_v4();
         let first = FakeChangelogEntry::new()
             .with_id(Uuid::from_u128(1))
             .build();
@@ -503,22 +515,30 @@ mod tests {
         let (page_one_first, page_one_second) = (first.clone(), second.clone());
         storage
             .expect_list_since()
-            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(user_id), eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
-            .return_once(move |_, _| Ok(vec![page_one_first, page_one_second]));
+            .return_once(move |_, _, _| Ok(vec![page_one_first, page_one_second]));
 
         let page_two_entry = third.clone();
         storage
             .expect_list_since()
-            .with(eq(Some(second.id())), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(
+                eq(user_id),
+                eq(Some(second.id())),
+                eq(DEFAULT_PAGE_SIZE as i64),
+            )
             .times(1)
-            .return_once(move |_, _| Ok(vec![page_two_entry]));
+            .return_once(move |_, _, _| Ok(vec![page_two_entry]));
 
         storage
             .expect_list_since()
-            .with(eq(Some(third.id())), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(
+                eq(user_id),
+                eq(Some(third.id())),
+                eq(DEFAULT_PAGE_SIZE as i64),
+            )
             .times(1)
-            .return_once(|_, _| Ok(Vec::new()));
+            .return_once(|_, _, _| Ok(Vec::new()));
 
         // Run
         let mut stream = DefaultService::new(
@@ -527,7 +547,7 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .consume_since(None)
+        .consume_since(user_id, None)
         .await
         .unwrap();
         let replayed_first = stream.next().await.unwrap().unwrap();
@@ -554,19 +574,24 @@ mod tests {
         let live_entry = FakeChangelogEntry::new()
             .with_id(Uuid::from_u128(2))
             .build();
+        let user_id = live_entry.user_id();
 
         // Mocks
         let history_entry = replayed_entry.clone();
         storage
             .expect_list_since()
-            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(user_id), eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
-            .return_once(move |_, _| Ok(vec![history_entry]));
+            .return_once(move |_, _, _| Ok(vec![history_entry]));
         storage
             .expect_list_since()
-            .with(eq(Some(replayed_entry.id())), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(
+                eq(user_id),
+                eq(Some(replayed_entry.id())),
+                eq(DEFAULT_PAGE_SIZE as i64),
+            )
             .times(1)
-            .return_once(|_, _| Ok(Vec::new()));
+            .return_once(|_, _, _| Ok(Vec::new()));
         let live_entry_previous_id = live_entry.previous_id();
         storage
             .expect_latest_id_for_user()
@@ -598,7 +623,7 @@ mod tests {
             Arc::new(users),
             Arc::new(FakeTransactor::new()),
         );
-        let mut stream = service.consume_since(None).await.unwrap();
+        let mut stream = service.consume_since(user_id, None).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
             .record(
@@ -616,6 +641,9 @@ mod tests {
 
     #[tokio::test]
     async fn consume_since_reports_an_error_when_the_subscriber_falls_behind() {
+        // Variables
+        let user_id = Uuid::new_v4();
+
         // Init
         let mut storage = MockChangelogStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
@@ -624,9 +652,9 @@ mod tests {
         // Mocks
         storage
             .expect_list_since()
-            .with(eq(None), eq(DEFAULT_PAGE_SIZE as i64))
+            .with(eq(user_id), eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
-            .return_once(|_, _| Ok(Vec::new()));
+            .return_once(|_, _, _| Ok(Vec::new()));
         storage.expect_latest_id_for_user().returning(|_| Ok(None));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
@@ -639,7 +667,7 @@ mod tests {
             Arc::new(users),
             Arc::new(FakeTransactor::new()),
         );
-        let mut stream = service.consume_since(None).await.unwrap();
+        let mut stream = service.consume_since(user_id, None).await.unwrap();
 
         for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
             service
