@@ -5,10 +5,11 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, DeleteUser, FetchByUsername, FetchUserById, FinishChangePassword, FinishLogin,
-    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RevokeSession, Role,
-    SessionLimitReached, SetRole, StartChangePassword, StartLogin, StartRegistration, User,
-    UsersPage, UsersStats,
+    AddToTotalSize, DeleteRecoveryKey, DeleteUser, FetchByUsername, FetchRecoveryKeyStatus,
+    FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery, ListSessions, ListUsers,
+    LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted, RevokeSession, Role,
+    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin, StartRecovery,
+    StartRegistration, User, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -158,6 +159,42 @@ pub trait UsersService: Send + Sync {
     /// in place of the old value. Fails if `user_id` doesn't match a known
     /// account.
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()>;
+
+    /// Sets up `input.user_id`'s recovery key. A user has at most one, so
+    /// this replaces (regenerates) the previous one, if any: persists the SHA-256 digest of
+    /// `input.recovery_auth_key` (never the key itself) and
+    /// `input.recovery_encrypted_master_key` as-is. Fails with
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    async fn set_recovery_key(&self, input: SetRecoveryKey) -> Result<()>;
+
+    /// Deletes `input.user_id`'s recovery key, if any: the account can no
+    /// longer be recovered with it.
+    async fn delete_recovery_key(&self, input: DeleteRecoveryKey) -> Result<()>;
+
+    /// Returns when `input.user_id`'s current recovery key was set up, or
+    /// `None` if it has none.
+    async fn fetch_recovery_key_status(
+        &self,
+        input: FetchRecoveryKeyStatus,
+    ) -> Result<Option<std::time::SystemTime>>;
+
+    /// First step of recovering `input.username`'s account with its
+    /// recovery key: checks `input.recovery_auth_key` against it, then
+    /// computes the server's OPAQUE registration response for the new
+    /// password from `input.opaque_request`, like `start_registration`.
+    /// Returns it alongside the master key encrypted under the recovery key.
+    /// Stateless. Fails with [`UsersError::InvalidCredentials`], whichever
+    /// the reason, if the username is unknown, has no recovery key, or the
+    /// key doesn't match.
+    async fn start_recovery(&self, input: StartRecovery) -> Result<RecoveryStarted>;
+
+    /// Second and final step of recovering an account: checks
+    /// `input.recovery_auth_key` again like `start_recovery`, then, in one
+    /// unit of work, replaces the account's OPAQUE record and master key
+    /// with the ones derived from the new password, closes every session the
+    /// user had open, and opens a new one for `input.device_name`. The
+    /// recovery key itself is kept.
+    async fn finish_recovery(&self, input: FinishRecovery) -> Result<LoggedInUser>;
 
     /// Lists every session open on the account `input.user_id` belongs to,
     /// across all of its users, oldest first — the sessions its plan's
