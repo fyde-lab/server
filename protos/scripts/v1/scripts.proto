@@ -136,8 +136,12 @@ message ScriptMetadata {
 }
 
 message CreateScriptRequest {
+  // A new script is always private: only an admin publishes one, through
+  // admin.v1.AdminService's SetScriptVisibility.
+  reserved 2;
+  reserved "is_public";
+
   string name = 1;
-  bool is_public = 2;
   string script = 4;
   string description = 5;
   string short_description = 6;
@@ -186,9 +190,14 @@ message DisableScriptResponse {}
 
 message UpdateScriptRequest {
   // Canonical string form of a UUIDv7.
+  // Updating a script makes it private again: only an admin publishes one,
+  // through admin.v1.AdminService's SetScriptVisibility, so a published
+  // script's content never changes without an admin publishing it again.
+  reserved 3;
+  reserved "is_public";
+
   string id = 1;
   string name = 2;
-  bool is_public = 3;
   string script = 5;
   string description = 6;
   string short_description = 7;

@@ -190,7 +190,6 @@ impl ScriptsService for DefaultScriptsService {
             name,
             description,
             short_description,
-            is_public,
             icon_id,
             script,
             settings,
@@ -207,7 +206,8 @@ impl ScriptsService for DefaultScriptsService {
             name,
             description,
             short_description,
-            is_public,
+            // Only an admin publishes a script (`set_public`).
+            is_public: false,
             icon_id,
             version: 1,
             script,
@@ -324,7 +324,10 @@ impl ScriptsService for DefaultScriptsService {
                     name: update.name,
                     description: update.description,
                     short_description: update.short_description,
-                    is_public: update.is_public,
+                    // Unpublished by any change: what an admin published is
+                    // never replaced by content no admin has seen. Only an
+                    // admin publishes it again (`set_public`).
+                    is_public: false,
                     icon_id: update.icon_id,
                     version: existing.version + 1,
                     script: update.script,
@@ -418,8 +421,9 @@ mod tests {
 
         // Variables — checksum is overwritten to the value the service
         // itself will compute from `script.script`, since create() derives
-        // it rather than taking FakeScript's random default.
-        let mut script = FakeScript::new().build();
+        // it rather than taking FakeScript's random default. Private: only
+        // an admin publishes a script.
+        let mut script = FakeScript::new().with_is_public(false).build();
         script.checksum = compute_checksum(&script.script);
 
         // Mocks
@@ -458,7 +462,6 @@ mod tests {
             name: script.name().to_string(),
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
             icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
@@ -481,6 +484,7 @@ mod tests {
 
         // Variables
         let mut script = FakeScript::new()
+            .with_is_public(false)
             .with_type("scraper")
             .with_icon_id(None)
             .build();
@@ -516,7 +520,6 @@ mod tests {
             name: script.name().to_string(),
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
             icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
@@ -559,7 +562,6 @@ mod tests {
             name: "My Script".to_string(),
             description: String::new(),
             short_description: String::new(),
-            is_public: false,
             icon_id: Some(icon_id),
             script: "echo hello".to_string(),
             settings: ScriptSettings::default(),
@@ -598,7 +600,6 @@ mod tests {
             name: "My Script".to_string(),
             description: String::new(),
             short_description: String::new(),
-            is_public: false,
             icon_id: Some(Uuid::now_v7()),
             script: "echo hello".to_string(),
             settings: ScriptSettings::default(),
@@ -1098,7 +1099,11 @@ mod tests {
         let mut icons = MockIconsService::new();
 
         // Variables
-        let existing = FakeScript::new().with_version(1).build();
+        // Published: the update must unpublish it.
+        let existing = FakeScript::new()
+            .with_version(1)
+            .with_is_public(true)
+            .build();
         let now = crate::testing::random_past_time();
         let icon_id = Uuid::now_v7();
 
@@ -1117,7 +1122,7 @@ mod tests {
         clock_provider.expect_now().times(1).return_const(now);
         storage
             .expect_update()
-            .withf(move |script| script.version() == 2)
+            .withf(move |script| script.version() == 2 && !script.is_public())
             .times(1)
             .return_once(|_| Ok(()));
 
@@ -1138,7 +1143,6 @@ mod tests {
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
-            is_public: true,
             icon_id: Some(icon_id),
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
@@ -1187,7 +1191,6 @@ mod tests {
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
-            is_public: false,
             icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
@@ -1236,7 +1239,6 @@ mod tests {
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
-            is_public: false,
             icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
@@ -1273,7 +1275,6 @@ mod tests {
             name: script.name().to_string(),
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
             icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
@@ -1309,7 +1310,6 @@ mod tests {
             name: script.name().to_string(),
             description: script.description().to_string(),
             short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
             icon_id: script.icon_id(),
             script: script.script().to_string(),
             settings: script.settings().clone(),
@@ -1354,7 +1354,6 @@ mod tests {
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
-            is_public: true,
             icon_id: None,
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),

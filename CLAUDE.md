@@ -109,6 +109,11 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `previous_id` is user-scoped too: `record` sets it to the same user's latest entry
   (`latest_id_for_user`, under that user's `record_locks` lock), never another user's, so
   each user's entries form one chain clients check for gaps.
+- **scripts** — any user creates and updates their own scripts, but only an admin publishes one
+  (`admin.v1`'s `SetScriptVisibility` → `ScriptsService::set_public`): `create` stores a script
+  private and `update` makes it private again, so a published script's content never changes
+  without an admin publishing it again. Installed copies are unaffected (clients install a
+  snapshot).
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
   readable by any signed-in user. Immutable once created, so clients cache them by id for good;
   `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `created_by`

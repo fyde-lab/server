@@ -303,7 +303,6 @@ pub struct NewScript {
     pub name: String,
     pub description: String,
     pub short_description: String,
-    pub is_public: bool,
     /// An icon created beforehand through the `icons` domain, which the
     /// service checks exists.
     pub icon_id: Option<Uuid>,
@@ -320,7 +319,6 @@ pub struct UpdateScript {
     pub name: String,
     pub description: String,
     pub short_description: String,
-    pub is_public: bool,
     /// An icon created beforehand through the `icons` domain, which the
     /// service checks exists.
     pub icon_id: Option<Uuid>,

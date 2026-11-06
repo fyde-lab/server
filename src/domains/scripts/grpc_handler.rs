@@ -53,7 +53,6 @@ impl ScriptsServiceTrait for GrpcService {
                 name: request.name,
                 description: request.description,
                 short_description: request.short_description,
-                is_public: request.is_public,
                 icon_id,
                 script: request.script,
                 settings: ScriptSettings {
@@ -167,7 +166,6 @@ impl ScriptsServiceTrait for GrpcService {
                 name: request.name,
                 description: request.description,
                 short_description: request.short_description,
-                is_public: request.is_public,
                 icon_id,
                 script: request.script,
                 settings: ScriptSettings {
@@ -447,6 +445,18 @@ mod tests {
     }
 
     /// Inserts a fixture icon, returning its id as a request carries it.
+    /// Publishes the script `id` the way an admin would (`set_public`, which
+    /// only the admin API reaches).
+    async fn publish(grpc: &GrpcService, id: &str) {
+        grpc.service
+            .set_public(crate::domains::scripts::SetScriptVisibility {
+                script_id: Uuid::parse_str(id).unwrap(),
+                is_public: true,
+            })
+            .await
+            .unwrap();
+    }
+
     async fn insert_icon(pool: &sqlx::PgPool) -> String {
         let id = Uuid::now_v7();
         let created_by = Uuid::now_v7();
@@ -473,7 +483,6 @@ mod tests {
 
         let mut request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: true,
             icon_id: icon_id.clone(),
             script: "echo hello".to_string(),
             description: "Does something useful".to_string(),
@@ -488,7 +497,8 @@ mod tests {
         let script = response.script.unwrap();
 
         assert_eq!(script.name, "My Script");
-        assert!(script.is_public);
+        // Only an admin publishes a script.
+        assert!(!script.is_public);
         assert_eq!(script.icon_id, icon_id);
         assert_eq!(script.version, 1);
         assert!(Uuid::parse_str(&script.id).is_ok());
@@ -537,7 +547,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Scraper".to_string(),
-            is_public: true,
             icon_id: String::new(),
             script: "return { run = function(parameters) end }".to_string(),
             description: String::new(),
@@ -579,7 +588,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -635,7 +643,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: true,
             icon_id: icon_id.clone(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -645,7 +652,14 @@ mod tests {
             parameters: Default::default(),
         });
         create_request.extensions_mut().insert(session.clone());
-        grpc.create_script(create_request).await.unwrap();
+        let created = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        publish(&grpc, &created.id).await;
 
         let mut list_request = Request::new(ListPublicScriptsRequest::default());
         list_request.extensions_mut().insert(session);
@@ -669,7 +683,6 @@ mod tests {
         for icon_id in [Uuid::now_v7().to_string(), "not-a-uuid".to_string()] {
             let mut request = Request::new(CreateScriptRequest {
                 name: "My Script".to_string(),
-                is_public: true,
                 icon_id,
                 script: "echo hello".to_string(),
                 description: String::new(),
@@ -707,7 +720,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -749,7 +761,6 @@ mod tests {
         for _ in 0..6 {
             let mut create_request = Request::new(CreateScriptRequest {
                 name: "My Script".to_string(),
-                is_public: false,
                 icon_id: String::new(),
                 script: "echo hello".to_string(),
                 description: String::new(),
@@ -800,7 +811,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -846,7 +856,6 @@ mod tests {
 
         let mut public_request = Request::new(CreateScriptRequest {
             name: "Public Script".to_string(),
-            is_public: true,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -863,10 +872,10 @@ mod tests {
             .into_inner()
             .script
             .unwrap();
+        publish(&grpc, &public_script.id).await;
 
         let mut private_request = Request::new(CreateScriptRequest {
             name: "Private Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -900,7 +909,6 @@ mod tests {
         for name in ["First", "Second", "Third"] {
             let mut create_request = Request::new(CreateScriptRequest {
                 name: name.to_string(),
-                is_public: true,
                 icon_id: String::new(),
                 script: "echo hello".to_string(),
                 description: String::new(),
@@ -910,7 +918,14 @@ mod tests {
                 parameters: Default::default(),
             });
             create_request.extensions_mut().insert(session.clone());
-            grpc.create_script(create_request).await.unwrap();
+            let created = grpc
+                .create_script(create_request)
+                .await
+                .unwrap()
+                .into_inner()
+                .script
+                .unwrap();
+            publish(&grpc, &created.id).await;
         }
 
         let mut listed = Vec::new();
@@ -983,7 +998,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -1000,11 +1014,11 @@ mod tests {
             .into_inner()
             .script
             .unwrap();
+        publish(&grpc, &created.id).await;
 
         let mut update_request = Request::new(UpdateScriptRequest {
             id: created.id.clone(),
             name: "New Name".to_string(),
-            is_public: true,
             icon_id: icon_id.clone(),
             script: "echo updated".to_string(),
             description: "New description".to_string(),
@@ -1025,7 +1039,8 @@ mod tests {
 
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "New Name");
-        assert!(updated.is_public);
+        // The update unpublished it: only an admin publishes it again.
+        assert!(!updated.is_public);
         assert_eq!(updated.icon_id, icon_id);
         assert_eq!(updated.script, "echo updated");
         assert_eq!(updated.description, "New description");
@@ -1043,7 +1058,6 @@ mod tests {
         let mut request = Request::new(UpdateScriptRequest {
             id: Uuid::now_v7().to_string(),
             name: "New Name".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo updated".to_string(),
             description: String::new(),
@@ -1069,7 +1083,6 @@ mod tests {
 
         let mut create_request = Request::new(CreateScriptRequest {
             name: "My Script".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo hello".to_string(),
             description: String::new(),
@@ -1090,7 +1103,6 @@ mod tests {
         let mut update_request = Request::new(UpdateScriptRequest {
             id: created.id.clone(),
             name: "New Name".to_string(),
-            is_public: false,
             icon_id: String::new(),
             script: "echo updated".to_string(),
             description: String::new(),
