@@ -38,8 +38,9 @@ tonic-prost-build = "0.14.6"
 anyhow = "1.0.104"
 # Only used by the `tests/` end-to-end suite (see `tests/common/mod.rs`),
 # which drives a real server started by `spawn_test_server` through the
-# real client SDK.
-fyde-sdk = { path = "../sdk" }
+# real client SDK. Tracked at the sdk repo's remote `master`, pinned to a
+# commit in Cargo.lock (`cargo update -p fyde-sdk` to bump it).
+fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "master" }
 lopdf = "0.39"
 mockall = "0.15.0"
 # Only used to force the `tests/` end-to-end suite to run serially (see
