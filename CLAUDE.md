@@ -16,8 +16,9 @@ task lint-protos            # = cd protos && buf lint
 ```
 
 - Dev shell: `shell.nix` via direnv (`rustc`, `protoc`, `buf`, and the sdk's native build deps:
-  webkitgtk, BoringSSL's toolchain...). Building the tests needs `../sdk` checked out and network
-  access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
+  webkitgtk, BoringSSL's toolchain...). The tests' `fyde-sdk` dev-dependency is the sdk repo's
+  `master`, pinned to a commit in `Cargo.lock` (`cargo update -p fyde-sdk` to bump it); building it
+  needs network access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
   missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
   `LOG_FORMAT` (`text`|`json`). An invalid `RUST_LOG`/`LOG_FORMAT` fails startup.
