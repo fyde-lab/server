@@ -89,6 +89,10 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   stateless (both re-check the auth key; every failure is `InvalidCredentials`);
   `FinishRecovery` replaces the OPAQUE record + master key, revokes all the user's sessions and
   opens one, in one unit of work. The recovery key survives password changes and recovery.
+- **sessions** — the database keeps only each token's SHA-256 (`token_digest`, column
+  `token_digest`): `create` returns the token itself once, `fetch_by_token` hands back the one
+  presented, and listed sessions carry the digest. Test fixtures inserting a session row must
+  store `token_digest(token)`.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded reference
   data. Quotas are enforced in `service.rs` inside the caller's unit of work: size
