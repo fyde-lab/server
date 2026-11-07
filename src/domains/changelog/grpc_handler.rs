@@ -483,9 +483,15 @@ mod tests {
             ..crate::ServerLimits::default()
         };
         tokio::spawn(async move {
-            crate::serve_with_limits(listener, pool, limits)
-                .await
-                .unwrap()
+            crate::serve_with_limits(
+                listener,
+                pool,
+                // The user is inserted directly: none is made by registering.
+                crate::domains::users::AdminBootstrap::Nobody,
+                limits,
+            )
+            .await
+            .unwrap()
         });
         let user_id = Uuid::now_v7();
         insert_user(&database, user_id).await;

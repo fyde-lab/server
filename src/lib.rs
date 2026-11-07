@@ -82,13 +82,14 @@ async fn serve(
     pool: PgPool,
     admin_bootstrap: users::AdminBootstrap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_with_limits(listener, pool, ServerLimits::default()).await
+    serve_with_limits(listener, pool, admin_bootstrap, ServerLimits::default()).await
 }
 
 /// [`serve`], with `limits` in place of the default [`ServerLimits`].
 pub(crate) async fn serve_with_limits(
     listener: TcpListener,
     pool: PgPool,
+    admin_bootstrap: users::AdminBootstrap,
     limits: ServerLimits,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
