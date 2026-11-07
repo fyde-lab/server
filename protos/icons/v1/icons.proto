@@ -9,14 +9,9 @@ package icons.v1;
 // points at another icon.
 //
 // Icons are stored in clear and readable by every signed-in user, like the
-// public scripts that show them.
+// public scripts that show them. Only admins create them, through
+// `admin.v1.AdminService`'s CreateIcon.
 service IconsService {
-  // Stores `content` as an icon and returns its id. Storing an image that
-  // already exists, byte for byte, returns the existing icon's id rather
-  // than a copy. Fails with INVALID_ARGUMENT if `content` is empty or too
-  // large.
-  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
-
   // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
   // exist.
   rpc FetchIcon(FetchIconRequest) returns (FetchIconResponse);
@@ -27,16 +22,6 @@ message Icon {
   string id = 1;
   // The encoded image (e.g. a PNG), opaque to the server. At most 1 MiB.
   bytes content = 2;
-}
-
-message CreateIconRequest {
-  // The encoded image (e.g. a PNG), opaque to the server. From 1 byte to
-  // 1 MiB.
-  bytes content = 1;
-}
-
-message CreateIconResponse {
-  Icon icon = 1;
 }
 
 message FetchIconRequest {

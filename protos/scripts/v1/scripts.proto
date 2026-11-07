@@ -2,14 +2,12 @@ syntax = "proto3";
 
 package scripts.v1;
 
-// Manages user-authored scripts: creating them, fetching them by id, and
-// enabling/disabling them for the authenticated user. Unlike Documents,
-// script content is not treated as an opaque encrypted blob by the server —
-// scripts can be marked public and shared between users.
+// Reads scripts and enables/disables them for the authenticated user.
+// Unlike Documents, script content is not treated as an opaque encrypted
+// blob by the server — scripts can be marked public and shared between
+// users. Only admins write scripts, through `admin.v1.AdminService`'s
+// CreateScript/UpdateScript.
 service ScriptsService {
-  // Creates a new script owned by the authenticated user, at version 1.
-  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
-
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
   // exist.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
@@ -21,11 +19,6 @@ service ScriptsService {
   // Disables `script_id` for the authenticated user. Disabling a script
   // that isn't enabled is a no-op.
   rpc DisableScript(DisableScriptRequest) returns (DisableScriptResponse);
-
-  // Updates a script owned by the authenticated user, incrementing its
-  // version. Fails with NOT_FOUND if the script doesn't exist, and
-  // PERMISSION_DENIED if the authenticated user isn't its owner.
-  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
 
   // Lists the scripts currently enabled for the authenticated user, most
   // recently enabled first, a page at a time. Only their metadata is
@@ -43,8 +36,7 @@ service ScriptsService {
 
 // A single configurable parameter a script declares it needs from the
 // user (e.g. a login username, an API key) before it can run. A script's
-// full set of these is carried as a map on `Script`/`CreateScriptRequest`/
-// `UpdateScriptRequest`, keyed by the parameter's machine name (e.g.
+// full set of these is carried as a map on `Script`/`ScriptMetadata`, keyed by the parameter's machine name (e.g.
 // "username", "password") as the script itself refers to it.
 message ScriptParameter {
   // What kind of value this parameter expects, so a client can render the
@@ -135,32 +127,6 @@ message ScriptMetadata {
   string icon_id = 14;
 }
 
-message CreateScriptRequest {
-  string name = 1;
-  bool is_public = 2;
-  string script = 4;
-  string description = 5;
-  string short_description = 6;
-  // The only hosts (or subdomains of them) this script's HTTP/browser
-  // calls may reach. Empty means unrestricted.
-  repeated string allowed_domains = 8;
-  // What kind of script this is (e.g. "scraper" for every script under
-  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
-  // storage and filtering.
-  string type = 9;
-  // The parameters this script needs from the user before it can run,
-  // keyed by the parameter's machine name.
-  map<string, ScriptParameter> parameters = 10;
-  // Optional. The id of an icon created beforehand with
-  // icons.v1.IconsService's CreateIcon. Fails with INVALID_ARGUMENT if no
-  // such icon exists.
-  string icon_id = 11;
-}
-
-message CreateScriptResponse {
-  Script script = 1;
-}
-
 message FetchScriptRequest {
   // Canonical string form of a UUIDv7.
   string id = 1;
@@ -183,34 +149,6 @@ message DisableScriptRequest {
 }
 
 message DisableScriptResponse {}
-
-message UpdateScriptRequest {
-  // Canonical string form of a UUIDv7.
-  string id = 1;
-  string name = 2;
-  bool is_public = 3;
-  string script = 5;
-  string description = 6;
-  string short_description = 7;
-  // The only hosts (or subdomains of them) this script's HTTP/browser
-  // calls may reach. Empty means unrestricted.
-  repeated string allowed_domains = 9;
-  // What kind of script this is (e.g. "scraper" for every script under
-  // fyde-scripts' scrapers/ directory). Opaque to the server beyond
-  // storage and filtering.
-  string type = 10;
-  // The parameters this script needs from the user before it can run,
-  // keyed by the parameter's machine name.
-  map<string, ScriptParameter> parameters = 11;
-  // Optional. The id of an icon created beforehand with
-  // icons.v1.IconsService's CreateIcon. Fails with INVALID_ARGUMENT if no
-  // such icon exists.
-  string icon_id = 12;
-}
-
-message UpdateScriptResponse {
-  Script script = 1;
-}
 
 message ListUserScriptsRequest {
   // How many scripts to return at most, from 1 to 200. 0 means the default,

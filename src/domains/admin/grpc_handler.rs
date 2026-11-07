@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5,13 +6,13 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers,
-    RevokeSession, RevokeUserSessions, SetAccountPlan, SetScriptVisibility, SetUserRole,
-    UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetUser,
+    ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan,
+    SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
-use crate::domains::scripts::Script;
+use crate::domains::scripts::{Script, ScriptParameter, ScriptParameterType};
 use crate::domains::sessions::Session;
 use crate::domains::users::Role;
 use crate::tools::auth;
@@ -21,13 +22,14 @@ pub mod proto {
 }
 
 use proto::{
+    CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
     DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
     GetStatsRequest, GetStatsResponse, GetUserRequest, GetUserResponse, ListPlansRequest,
     ListPlansResponse, ListScriptsRequest, ListScriptsResponse, ListUsersRequest,
     ListUsersResponse, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
     RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse,
     SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
-    SetUserRoleResponse, UserRole,
+    SetUserRoleResponse, UpdateScriptRequest, UpdateScriptResponse, UserRole,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
 };
 
@@ -65,6 +67,60 @@ fn to_status(err: AdminError, action: &str) -> Status {
 fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(value)
         .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
+}
+
+/// Like [`parse_uuid`], but an empty `value` (an unset optional field)
+/// reads as `None`.
+fn parse_optional_uuid(field: &str, value: &str) -> Result<Option<Uuid>, Status> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+
+    parse_uuid(field, value).map(Some)
+}
+
+/// Converts a request's script content into the domain's. An unspecified
+/// (or unknown) parameter type reads as a string, the most permissive form
+/// control, rather than failing the whole request.
+fn content_into_domain(content: Option<proto::ScriptContent>) -> Result<ScriptContent, Status> {
+    let content = content.ok_or_else(|| Status::invalid_argument("missing content"))?;
+
+    Ok(ScriptContent {
+        icon_id: parse_optional_uuid("content.icon_id", &content.icon_id)?,
+        name: content.name,
+        description: content.description,
+        short_description: content.short_description,
+        is_public: content.is_public,
+        script: content.script,
+        allowed_domains: content.allowed_domains,
+        parameters: parameters_into_domain(content.parameters),
+        script_type: content.r#type,
+    })
+}
+
+fn parameters_into_domain(
+    parameters: HashMap<String, proto::ScriptParameter>,
+) -> HashMap<String, ScriptParameter> {
+    parameters
+        .into_iter()
+        .map(|(key, parameter)| {
+            let parameter_type = match proto::script_parameter::Type::try_from(parameter.r#type) {
+                Ok(proto::script_parameter::Type::Number) => ScriptParameterType::Number,
+                Ok(proto::script_parameter::Type::Boolean) => ScriptParameterType::Boolean,
+                _ => ScriptParameterType::String,
+            };
+            (
+                key,
+                ScriptParameter {
+                    label: parameter.label,
+                    placeholder: parameter.placeholder,
+                    parameter_type,
+                    required: parameter.required,
+                    secret: parameter.secret,
+                },
+            )
+        })
+        .collect()
 }
 
 fn unix_secs(time: SystemTime) -> i64 {
@@ -303,6 +359,61 @@ impl AdminServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "delete script"))?;
 
         Ok(Response::new(DeleteScriptResponse {}))
+    }
+
+    async fn create_script(
+        &self,
+        request: Request<CreateScriptRequest>,
+    ) -> Result<Response<CreateScriptResponse>, Status> {
+        let actor_id = auth::session(&request)?.user_id();
+        let content = content_into_domain(request.into_inner().content)?;
+
+        let script = self
+            .service
+            .create_script(CreateScript { actor_id, content })
+            .await
+            .map_err(|err| to_status(err, "create script"))?;
+
+        Ok(Response::new(CreateScriptResponse {
+            script: Some(script.into()),
+        }))
+    }
+
+    async fn update_script(
+        &self,
+        request: Request<UpdateScriptRequest>,
+    ) -> Result<Response<UpdateScriptResponse>, Status> {
+        let request = request.into_inner();
+        let script_id = parse_uuid("script_id", &request.script_id)?;
+        let content = content_into_domain(request.content)?;
+
+        let script = self
+            .service
+            .update_script(UpdateScript { script_id, content })
+            .await
+            .map_err(|err| to_status(err, "update script"))?;
+
+        Ok(Response::new(UpdateScriptResponse {
+            script: Some(script.into()),
+        }))
+    }
+
+    async fn create_icon(
+        &self,
+        request: Request<CreateIconRequest>,
+    ) -> Result<Response<CreateIconResponse>, Status> {
+        let actor_id = auth::session(&request)?.user_id();
+        let content = request.into_inner().content;
+
+        let icon = self
+            .service
+            .create_icon(CreateIcon { actor_id, content })
+            .await
+            .map_err(|err| to_status(err, "create icon"))?;
+
+        Ok(Response::new(CreateIconResponse {
+            icon_id: icon.id().to_string(),
+        }))
     }
 }
 
@@ -717,6 +828,237 @@ mod tests {
             .await
             .unwrap_err();
 
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    fn script_content(name: &str, icon_id: &str) -> Option<proto::ScriptContent> {
+        Some(proto::ScriptContent {
+            name: name.to_string(),
+            is_public: true,
+            script: "return { run = function(parameters) end }".to_string(),
+            description: "Fetches statements".to_string(),
+            short_description: "Statements".to_string(),
+            allowed_domains: vec!["example.com".to_string()],
+            r#type: "scraper".to_string(),
+            parameters: HashMap::from([(
+                "password".to_string(),
+                proto::ScriptParameter {
+                    label: "Mot de passe".to_string(),
+                    placeholder: String::new(),
+                    r#type: proto::script_parameter::Type::String as i32,
+                    required: true,
+                    secret: true,
+                },
+            )]),
+            icon_id: icon_id.to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_admin_creates_an_icon_and_a_script_then_updates_the_script() {
+        let (url, database) = start_server().await;
+        let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
+        let mut client = client(&url).await;
+
+        let icon_id = client
+            .create_icon(authorized(
+                CreateIconRequest {
+                    content: vec![1, 2, 3],
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .icon_id;
+        // The same image again is the same icon.
+        let same_icon_id = client
+            .create_icon(authorized(
+                CreateIconRequest {
+                    content: vec![1, 2, 3],
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .icon_id;
+        assert_eq!(same_icon_id, icon_id);
+
+        let created = client
+            .create_script(authorized(
+                CreateScriptRequest {
+                    content: script_content("Ameli", &icon_id),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        assert_eq!(created.owner_user_id, admin_id.to_string());
+        assert_eq!(created.version, 1);
+        assert!(created.is_public);
+
+        let updated = client
+            .update_script(authorized(
+                UpdateScriptRequest {
+                    script_id: created.id.clone(),
+                    content: script_content("Ameli v2", ""),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "Ameli v2");
+        assert_eq!(updated.version, 2);
+
+        let (settings, stored_icon_id): (String, Option<Uuid>) =
+            sqlx::query_as("SELECT settings::text, icon_id FROM scripts WHERE id = $1")
+                .bind(Uuid::parse_str(&created.id).unwrap())
+                .fetch_one(&*database)
+                .await
+                .unwrap();
+        assert!(settings.contains("Mot de passe"), "{settings}");
+        assert_eq!(stored_icon_id, None);
+    }
+
+    #[tokio::test]
+    async fn an_admin_updates_a_script_another_user_owns() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (other_admin_id, other_admin_token) = insert_user(&database, "other", "admin").await;
+        let mut client = client(&url).await;
+
+        let created = client
+            .create_script(authorized(
+                CreateScriptRequest {
+                    content: script_content("Ameli", ""),
+                },
+                &other_admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let updated = client
+            .update_script(authorized(
+                UpdateScriptRequest {
+                    script_id: created.id,
+                    content: script_content("Ameli v2", ""),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert_eq!(updated.owner_user_id, other_admin_id.to_string());
+        assert_eq!(updated.version, 2);
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_cant_write_scripts_or_icons() {
+        let (url, database) = start_server().await;
+        let (_, token) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        let err = client
+            .create_icon(authorized(
+                CreateIconRequest {
+                    content: vec![1, 2, 3],
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let err = client
+            .create_script(authorized(
+                CreateScriptRequest {
+                    content: script_content("Ameli", ""),
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let err = client
+            .update_script(authorized(
+                UpdateScriptRequest {
+                    script_id: Uuid::now_v7().to_string(),
+                    content: script_content("Ameli", ""),
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let (scripts, icons): (i64, i64) =
+            sqlx::query_as("SELECT (SELECT COUNT(*) FROM scripts), (SELECT COUNT(*) FROM icons)")
+                .fetch_one(&*database)
+                .await
+                .unwrap();
+        assert_eq!((scripts, icons), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_script_and_icon_writes() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let mut client = client(&url).await;
+
+        for content in [
+            None,
+            script_content("", ""),
+            script_content("Ameli", "not-a-uuid"),
+            script_content("Ameli", &Uuid::now_v7().to_string()),
+            script_content("Ameli", "").map(|content| proto::ScriptContent {
+                r#type: "unknown".to_string(),
+                ..content
+            }),
+        ] {
+            let err = client
+                .create_script(authorized(CreateScriptRequest { content }, &admin_token))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+
+        let err = client
+            .update_script(authorized(
+                UpdateScriptRequest {
+                    script_id: Uuid::now_v7().to_string(),
+                    content: script_content("Ameli", ""),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // The size bound itself is tested by `icons`' own models.
+        let err = client
+            .create_icon(authorized(
+                CreateIconRequest {
+                    content: Vec::new(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }
