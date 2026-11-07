@@ -15,7 +15,8 @@ service ScriptsService {
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
   // Enables `script_id` for the authenticated user. Enabling an
-  // already-enabled script is a no-op.
+  // already-enabled script is a no-op. Fails with NOT_FOUND if it doesn't
+  // exist or is another user's private script.
   rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
 
   // Disables `script_id` for the authenticated user. Disabling a script

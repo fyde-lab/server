@@ -237,6 +237,19 @@ impl ScriptsService for DefaultScriptsService {
                     return Ok(());
                 }
 
+                // Only a public script, or one of the user's own: enabling
+                // another user's private script would list it in this
+                // user's `list_enabled`. Unknown and off-limits ids get the
+                // same answer, so neither tells a private script is there.
+                let script = self
+                    .storage
+                    .fetch_by_id(script_id)
+                    .await?
+                    .ok_or(ScriptsError::NotFound)?;
+                if !script.is_public && script.user_id != user_id {
+                    return Err(ScriptsError::NotFound);
+                }
+
                 let user = self
                     .users
                     .fetch_by_id(FetchUserById { user_id })
@@ -713,7 +726,7 @@ mod tests {
 
         // Variables
         let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let script = FakeScript::new().with_is_public(true).build();
         let now = crate::testing::random_past_time();
         let (users, accounts) = user_on_plan(&user, 5);
 
@@ -723,6 +736,12 @@ mod tests {
             .with(eq(user.id()), eq(script.id()))
             .times(1)
             .return_once(|_, _| Ok(false));
+        let returned_script = script.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(script.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_script)));
         storage
             .expect_count_enabled_for_account()
             .with(eq(user.account_id()))
@@ -761,7 +780,7 @@ mod tests {
 
         // Variables
         let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let script = FakeScript::new().with_is_public(true).build();
         let (users, accounts) = user_on_plan(&user, 5);
 
         // Mocks
@@ -769,6 +788,12 @@ mod tests {
             .expect_is_enabled()
             .times(1)
             .return_once(|_, _| Ok(false));
+        let returned_script = script.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(script.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_script)));
         storage
             .expect_count_enabled_for_account()
             .times(1)
@@ -820,6 +845,107 @@ mod tests {
             Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+        .enable(user.id(), script.id())
+        .await
+        .unwrap();
+    }
+
+    /// A service enabling `script_id` for a user who hasn't enabled it yet,
+    /// where the storage finds `script` under that id. Nothing past the
+    /// visibility check is expected.
+    fn enabling_service(
+        user_id: Uuid,
+        script_id: Uuid,
+        script: Option<Script>,
+    ) -> (DefaultScriptsService, Arc<FakeTransactor>) {
+        let mut storage = MockScriptsStorage::new();
+        storage
+            .expect_is_enabled()
+            .with(eq(user_id), eq(script_id))
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        storage
+            .expect_fetch_by_id()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(move |_| Ok(script));
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let service = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            transactor.clone(),
+        );
+        (service, transactor)
+    }
+
+    #[tokio::test]
+    async fn enabling_an_unknown_script_fails_with_not_found() {
+        let (user_id, script_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let (service, transactor) = enabling_service(user_id, script_id, None);
+
+        let err = service.enable(user_id, script_id).await.unwrap_err();
+
+        assert!(matches!(err, ScriptsError::NotFound));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn enabling_another_users_private_script_fails_with_not_found() {
+        let script = FakeScript::new().with_is_public(false).build();
+        let user_id = Uuid::now_v7();
+        let (service, transactor) = enabling_service(user_id, script.id(), Some(script.clone()));
+
+        let err = service.enable(user_id, script.id()).await.unwrap_err();
+
+        assert!(matches!(err, ScriptsError::NotFound));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_user_enables_its_own_private_script() {
+        let mut storage = MockScriptsStorage::new();
+        let mut clock_provider = MockClockProvider::new();
+        let user = FakeUser::new().build();
+        let script = FakeScript::new()
+            .with_is_public(false)
+            .with_user_id(user.id())
+            .build();
+        let (users, accounts) = user_on_plan(&user, 5);
+        let now = crate::testing::random_past_time();
+        storage
+            .expect_is_enabled()
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        let returned_script = script.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned_script)));
+        storage
+            .expect_count_enabled_for_account()
+            .times(1)
+            .return_once(|_| Ok(0));
+        clock_provider.expect_now().times(1).return_const(now);
+        storage
+            .expect_enable()
+            .with(eq(user.id()), eq(script.id()), eq(now))
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users),
+            Arc::new(accounts),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(clock_provider),
             Arc::new(FakeTransactor::new()),
         )
         .enable(user.id(), script.id())

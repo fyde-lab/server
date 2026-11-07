@@ -56,7 +56,8 @@ pub trait ScriptsService: Send + Sync {
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
 
     /// Enables `script_id` for `user_id`. Enabling an already-enabled
-    /// script is a no-op. Otherwise, fails with
+    /// script is a no-op. Otherwise, fails with [`ScriptsError::NotFound`]
+    /// if it doesn't exist or is another user's private script, and with
     /// [`ScriptsError::QuotaExceeded`] if `user_id`'s account already has
     /// as many scripts enabled as its plan allows.
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;

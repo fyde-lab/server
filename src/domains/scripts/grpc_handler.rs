@@ -98,9 +98,10 @@ impl ScriptsServiceTrait for GrpcService {
     }
 
     /// Enables `script_id` for the authenticated user. Enabling an
-    /// already-enabled script is a no-op. Fails with RESOURCE_EXHAUSTED if
-    /// the user's account already has as many scripts enabled as its plan
-    /// allows.
+    /// already-enabled script is a no-op. Fails with NOT_FOUND if it
+    /// doesn't exist or is another user's private script, and
+    /// RESOURCE_EXHAUSTED if the user's account already has as many scripts
+    /// enabled as its plan allows.
     async fn enable_script(
         &self,
         request: Request<EnableScriptRequest>,
@@ -112,6 +113,7 @@ impl ScriptsServiceTrait for GrpcService {
             .enable(user_id, script_id)
             .await
             .map_err(|err| match err {
+                ScriptsError::NotFound => Status::not_found("script not found"),
                 ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
                 err => {
                     tracing::error!(
@@ -737,6 +739,48 @@ mod tests {
         });
         disable_request.extensions_mut().insert(session);
         grpc.disable_script(disable_request).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enabling_an_unknown_or_another_users_private_script_is_not_found() {
+        let (grpc, pool) = grpc_service().await;
+        let owner = FakeSession::new().build();
+        let other = FakeSession::new().build();
+        insert_user(&pool, owner.user_id()).await;
+        insert_user(&pool, other.user_id()).await;
+
+        let mut create_request = Request::new(CreateScriptRequest {
+            name: "Private".to_string(),
+            is_public: false,
+            icon_id: String::new(),
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: Default::default(),
+        });
+        create_request.extensions_mut().insert(owner);
+        let private_id = grpc
+            .create_script(create_request)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap()
+            .id;
+
+        for script_id in [private_id, Uuid::now_v7().to_string()] {
+            let mut request = Request::new(EnableScriptRequest { script_id });
+            request.extensions_mut().insert(other.clone());
+            let status = grpc.enable_script(request).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::NotFound);
+        }
+        let enabled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_scripts")
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(enabled, 0);
     }
 
     #[tokio::test]
