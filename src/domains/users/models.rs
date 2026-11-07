@@ -91,6 +91,10 @@ pub struct FinishLogin {
     /// account's sessions by `finish_login` itself, once the caller is
     /// authenticated.
     pub replace_session_id: Option<Uuid>,
+    /// Opens an admin session (see `sessions::Session::is_admin`), which
+    /// doesn't count toward the account's plan session limit. Refused with
+    /// [`super::UsersError::NotAdmin`] unless the user is an admin.
+    pub admin_session: bool,
 }
 
 /// Input to [`super::UsersService::fetch_by_id`]. Not validated: `user_id`
@@ -457,8 +461,9 @@ pub enum LoginOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLimitReached {
     pub(super) max_sessions: u32,
-    /// Every session the account has open, oldest first, for the user to
-    /// pick one to replace.
+    /// Every session the account has open that counts toward the limit
+    /// (admin sessions don't), oldest first, for the user to pick one to
+    /// replace.
     pub(super) sessions: Vec<Session>,
 }
 

@@ -81,7 +81,10 @@ impl UsageService for DefaultUsageService {
             .map_err(storage_err(format!(
                 "failed to list the sessions of account {account_id}"
             )))?
-            .len() as u64;
+            .iter()
+            // Admin sessions don't count toward the plan's session limit.
+            .filter(|session| !session.is_admin())
+            .count() as u64;
         let enabled_scripts = self
             .scripts
             .count_enabled_for_account(CountAccountEnabledScripts { account_id })
@@ -148,9 +151,15 @@ mod tests {
         let account = FakeAccount::new().with_total_size(1234).build();
         let user = FakeUser::new().with_account_id(account.id()).build();
         let plan = FakePlan::new().build();
+        // The admin session doesn't count toward the plan's session limit,
+        // so it isn't reported either.
         let sessions = vec![
             FakeSession::new().with_user_id(user.id()).build(),
             FakeSession::new().build(),
+            FakeSession::new()
+                .with_user_id(user.id())
+                .with_admin(true)
+                .build(),
         ];
 
         // Mocks

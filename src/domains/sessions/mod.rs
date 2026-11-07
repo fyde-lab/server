@@ -5,8 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeSession;
 pub use models::{
-    ListMyAccountSessions, ListUserSessions, NewSession, RevokeSessionById, RevokeUserSessions,
-    Session,
+    ListMyAccountSessions, ListUserSessions, NewSession, RevokeAdminSessions, RevokeSessionById,
+    RevokeUserSessions, Session,
 };
 pub use service::DefaultSessionsService;
 #[cfg(test)]
@@ -64,6 +64,10 @@ pub trait SessionsService: Send + Sync {
     /// Revokes every session of `input.user_id`, returning how many were
     /// revoked (possibly none).
     async fn revoke_all_for_user(&self, input: RevokeUserSessions) -> Result<u64>;
+
+    /// Revokes every admin session (see [`Session::is_admin`]) of
+    /// `input.user_id`, returning how many were revoked (possibly none).
+    async fn revoke_admin_sessions_for_user(&self, input: RevokeAdminSessions) -> Result<u64>;
 
     /// Counts every open session, across every user.
     async fn count(&self) -> Result<u64>;

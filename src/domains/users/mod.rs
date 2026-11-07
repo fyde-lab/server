@@ -39,6 +39,9 @@ pub enum UsersError {
     Validation(errors::Error),
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
+    /// An admin session was asked for a user that isn't an admin.
+    #[error("not an admin")]
+    NotAdmin,
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
@@ -70,7 +73,7 @@ impl From<UsersError> for errors::Error {
                 code: errors::ErrorType::NotFound,
                 details: None,
             },
-            UsersError::QuotaExceeded(_) => errors::Error {
+            UsersError::QuotaExceeded(_) | UsersError::NotAdmin => errors::Error {
                 code: errors::ErrorType::Forbidden,
                 details: None,
             },

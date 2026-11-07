@@ -97,6 +97,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `token_digest`): `create` returns the token itself once, `fetch_by_token` hands back the one
   presented, and listed sessions carry the digest. Test fixtures inserting a session row must
   store `token_digest(token)`.
+  Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
+  don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
+  demotes an admin.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded reference
   data. Quotas are enforced in `service.rs` inside the caller's unit of work: size

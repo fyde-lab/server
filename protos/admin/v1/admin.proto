@@ -27,9 +27,11 @@ service AdminService {
   rpc GetUser(GetUserRequest) returns (GetUserResponse);
 
   // Changes a user's role. Takes effect on the user's very next call, on
-  // every session it has open. Fails with NOT_FOUND if the user doesn't
-  // exist, and FAILED_PRECONDITION when targeting the calling admin itself
-  // (so an admin can never lock itself out).
+  // every session it has open. Demoting an admin also closes its admin
+  // sessions (see `users.v1.FinishLoginRequest.admin_session`). Fails with
+  // NOT_FOUND if the user doesn't exist, and FAILED_PRECONDITION when
+  // targeting the calling admin itself (so an admin can never lock itself
+  // out).
   rpc SetUserRole(SetUserRoleRequest) returns (SetUserRoleResponse);
 
   // Deletes a user and everything it owns on the server: its sessions, its
@@ -168,6 +170,10 @@ message Session {
   string device_name = 3;
   // Unix timestamp, in seconds, of when the session was opened.
   int64 created_at = 4;
+  // Whether this is an admin session (see
+  // `users.v1.FinishLoginRequest.admin_session`): it doesn't count toward
+  // the account's plan session limit.
+  bool admin = 5;
 }
 
 // A script, as listed to an admin: everything but its source and icon,

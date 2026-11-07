@@ -309,6 +309,7 @@ impl UsersService for DefaultUsersService {
                     .create(NewSession {
                         user_id: user.id(),
                         name: device_name,
+                        admin: false,
                     })
                     .await
                     .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
@@ -370,6 +371,7 @@ impl UsersService for DefaultUsersService {
             opaque_upload,
             device_name,
             replace_session_id,
+            admin_session,
         } = input;
 
         let pending = self
@@ -389,6 +391,12 @@ impl UsersService for DefaultUsersService {
             })
             .await?
             .ok_or(UsersError::InvalidCredentials)?;
+
+        // Checked once the credentials are: an unauthenticated caller learns
+        // nothing about the account's role.
+        if admin_session && user.role() != Role::Admin {
+            return Err(UsersError::NotAdmin);
+        }
 
         let account_id = user.account_id();
 
@@ -426,11 +434,19 @@ impl UsersService for DefaultUsersService {
                     return Err(UsersError::NotFound);
                 }
 
-                let remaining = sessions.len() - usize::from(replace_session_id.is_some());
-                if remaining >= plan.max_sessions() as usize {
+                // Admin sessions don't count toward the limit, and an admin
+                // session is never refused by it.
+                let counted: Vec<Session> = sessions
+                    .into_iter()
+                    .filter(|session| !session.is_admin())
+                    .collect();
+                let frees_a_slot = replace_session_id
+                    .is_some_and(|id| counted.iter().any(|session| session.id() == id));
+                let remaining = counted.len() - usize::from(frees_a_slot);
+                if !admin_session && remaining >= plan.max_sessions() as usize {
                     return Ok(LoginOutcome::SessionLimitReached(SessionLimitReached {
                         max_sessions: plan.max_sessions(),
-                        sessions,
+                        sessions: counted,
                     }));
                 }
 
@@ -450,6 +466,7 @@ impl UsersService for DefaultUsersService {
                     .create(NewSession {
                         user_id: user.id(),
                         name: device_name,
+                        admin: admin_session,
                     })
                     .await
                     .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
@@ -639,6 +656,7 @@ impl UsersService for DefaultUsersService {
                     .create(NewSession {
                         user_id,
                         name: device_name,
+                        admin: false,
                     })
                     .await
                     .map_err(|err| UsersError::Storage(format!("failed to open session: {err}")))?;
@@ -834,6 +852,16 @@ mod tests {
         user: &User,
         replace_session_id: Option<uuid::Uuid>,
     ) -> Result<LoginOutcome> {
+        login_with(service, user, replace_session_id, false).await
+    }
+
+    /// Like [`login`], asking for an admin session when `admin_session`.
+    async fn login_with(
+        service: &DefaultUsersService,
+        user: &User,
+        replace_session_id: Option<uuid::Uuid>,
+        admin_session: bool,
+    ) -> Result<LoginOutcome> {
         let (login_id, _response) = service
             .start_login(StartLogin {
                 username: user.username().to_string(),
@@ -848,6 +876,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "new device".to_string(),
                 replace_session_id,
+                admin_session,
             })
             .await
     }
@@ -939,6 +968,7 @@ mod tests {
             .with(eq(NewSession {
                 user_id: user.id(),
                 name: session.name().to_string(),
+                admin: false,
             }))
             .times(1)
             .return_once(move |_| Ok(created_session));
@@ -1024,6 +1054,7 @@ mod tests {
             .with(eq(NewSession {
                 user_id: user.id(),
                 name: session.name().to_string(),
+                admin: false,
             }))
             .times(1)
             .return_once(move |_| Ok(created_session));
@@ -1447,6 +1478,7 @@ mod tests {
             .with(eq(NewSession {
                 user_id: user.id(),
                 name: session.name().to_string(),
+                admin: false,
             }))
             .times(1)
             .return_once(move |_| Ok(created_session));
@@ -1473,6 +1505,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: session.name().to_string(),
                 replace_session_id: None,
+                admin_session: false,
             })
             .await
             .unwrap();
@@ -1509,6 +1542,7 @@ mod tests {
             opaque_upload: b"the-upload".to_vec(),
             device_name: "device".to_string(),
             replace_session_id: None,
+            admin_session: false,
         })
         .await
         .unwrap_err();
@@ -1561,6 +1595,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
                 replace_session_id: None,
+                admin_session: false,
             })
             .await
     }
@@ -1654,6 +1689,7 @@ mod tests {
                 opaque_upload: b"wrong-upload".to_vec(),
                 device_name: "device".to_string(),
                 replace_session_id: None,
+                admin_session: false,
             })
             .await
             .unwrap_err();
@@ -1722,6 +1758,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
                 replace_session_id: None,
+                admin_session: false,
             })
             .await
             .unwrap();
@@ -1731,6 +1768,7 @@ mod tests {
                 opaque_upload: b"the-upload".to_vec(),
                 device_name: "device".to_string(),
                 replace_session_id: None,
+                admin_session: false,
             })
             .await
             .unwrap_err();
@@ -1807,6 +1845,7 @@ mod tests {
             .with(eq(NewSession {
                 user_id: user.id(),
                 name: "new device".to_string(),
+                admin: false,
             }))
             .times(1)
             .return_once(move |_| Ok(returned));
@@ -1895,6 +1934,168 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn finish_login_opens_an_admin_session_for_an_admin_at_the_plans_limit() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_role(Role::Admin).build();
+        let open = vec![
+            FakeSession::new().with_user_id(user.id()).build(),
+            FakeSession::new().with_user_id(user.id()).build(),
+        ];
+        let new_session = FakeSession::new()
+            .with_user_id(user.id())
+            .with_admin(true)
+            .build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 2, open);
+        // No `expect_revoke_by_id()`: nothing is closed to make room.
+        let returned = new_session.clone();
+        sessions
+            .expect_create()
+            .with(eq(NewSession {
+                user_id: user.id(),
+                name: "new device".to_string(),
+                admin: true,
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login_with(&service, &user, None, true).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            LoginOutcome::LoggedIn(LoggedInUser {
+                user,
+                session: new_session,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_login_refuses_an_admin_session_to_a_user_that_isnt_an_admin() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_role(Role::User).build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        // No expectations on `accounts`/`sessions`: nothing is read, opened
+        // or closed.
+
+        let service = service(
+            storage,
+            uuid_provider,
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        );
+        let err = login_with(&service, &user, None, true).await.unwrap_err();
+
+        assert!(matches!(err, UsersError::NotAdmin));
+    }
+
+    #[tokio::test]
+    async fn finish_login_doesnt_count_admin_sessions_toward_the_plans_limit() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        // The plan allows one session, and the only open one is an admin
+        // session: a regular login still fits.
+        let user = FakeUser::new().with_role(Role::Admin).build();
+        let open = vec![
+            FakeSession::new()
+                .with_user_id(user.id())
+                .with_admin(true)
+                .build(),
+        ];
+        let new_session = FakeSession::new().with_user_id(user.id()).build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(&mut accounts, &mut sessions, &user, 1, open);
+        let returned = new_session.clone();
+        sessions
+            .expect_create()
+            .with(eq(NewSession {
+                user_id: user.id(),
+                name: "new device".to_string(),
+                admin: false,
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login(&service, &user, None).await.unwrap();
+
+        assert!(matches!(outcome, LoginOutcome::LoggedIn(_)));
+    }
+
+    #[tokio::test]
+    async fn finish_login_offers_only_counted_sessions_to_replace() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        let user = FakeUser::new().with_role(Role::Admin).build();
+        let admin = FakeSession::new()
+            .with_user_id(user.id())
+            .with_admin(true)
+            .build();
+        let regular = FakeSession::new().with_user_id(user.id()).build();
+        expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
+        expect_session_limit_check(
+            &mut accounts,
+            &mut sessions,
+            &user,
+            1,
+            vec![admin.clone(), regular.clone()],
+        );
+        // No `expect_revoke_by_id()`/`expect_create()`: replacing the admin
+        // session frees no slot, so nothing is closed or opened.
+
+        let service = service(
+            storage,
+            uuid_provider,
+            sessions,
+            accounts,
+            MockClockProvider::new(),
+            opaque,
+        );
+        let outcome = login(&service, &user, Some(admin.id())).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            LoginOutcome::SessionLimitReached(SessionLimitReached {
+                max_sessions: 1,
+                sessions: vec![regular],
+            })
+        );
     }
 
     #[tokio::test]
@@ -2517,6 +2718,7 @@ mod tests {
             .with(eq(NewSession {
                 user_id,
                 name: "new device".to_string(),
+                admin: false,
             }))
             .times(1)
             .return_once(move |_| Ok(returned_session));
@@ -3010,6 +3212,7 @@ mod tests {
             opaque_upload: b"the-upload".to_vec(),
             device_name: "device".to_string(),
             replace_session_id: None,
+            admin_session: false,
         })
         .await
         .unwrap_err();
@@ -3039,6 +3242,7 @@ mod tests {
             opaque_upload: b"the-upload".to_vec(),
             device_name: String::new(),
             replace_session_id: None,
+            admin_session: false,
         })
         .await
         .unwrap_err();

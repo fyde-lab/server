@@ -31,7 +31,9 @@ message PlanLimits {
 message AccountUsage {
   // Scripts enabled, across the account's users.
   uint32 enabled_scripts = 1;
-  // Sessions open, across the account's users.
+  // Sessions open, across the account's users, that count toward the
+  // limit: admin sessions (see `users.v1.FinishLoginRequest.admin_session`)
+  // don't.
   uint32 open_sessions = 2;
   // Bytes stored, across the account's users.
   uint64 total_size = 3;

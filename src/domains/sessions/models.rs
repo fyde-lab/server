@@ -16,6 +16,10 @@ pub struct Session {
     /// (see [`super::token_digest`]), which authenticates nothing.
     pub(super) token: String,
     pub(super) created_at: SystemTime,
+    /// Whether this is an admin session: opened by an admin for
+    /// administration, it doesn't count toward the account's plan session
+    /// limit, and is closed when its user stops being an admin.
+    pub(super) admin: bool,
 }
 
 impl Session {
@@ -38,6 +42,10 @@ impl Session {
     pub fn created_at(&self) -> SystemTime {
         self.created_at
     }
+
+    pub fn is_admin(&self) -> bool {
+        self.admin
+    }
 }
 
 /// A new session to be created by the sessions service.
@@ -45,6 +53,9 @@ impl Session {
 pub struct NewSession {
     pub user_id: Uuid,
     pub name: String,
+    /// See [`Session::is_admin`]. Only `users::finish_login` sets it, and
+    /// only for a user it checked is an admin.
+    pub admin: bool,
 }
 
 /// Input to [`super::SessionsService::list_my_account`]. Not validated:
@@ -78,6 +89,14 @@ pub struct RevokeUserSessions {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::SessionsService::revoke_admin_sessions_for_user`]. Not
+/// validated here: only reachable through `admin::AdminService`, which
+/// parses `user_id` from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeAdminSessions {
+    pub user_id: Uuid,
+}
+
 /// Builds a [`Session`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
@@ -95,6 +114,7 @@ impl FakeSession {
                 name: crate::testing::random_device_name(),
                 token: crate::testing::random_hex(32),
                 created_at: crate::testing::random_past_time(),
+                admin: false,
             },
         }
     }
@@ -121,6 +141,11 @@ impl FakeSession {
 
     pub(crate) fn with_created_at(mut self, created_at: SystemTime) -> Self {
         self.session.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn with_admin(mut self, admin: bool) -> Self {
+        self.session.admin = admin;
         self
     }
 
@@ -153,6 +178,7 @@ mod tests {
             .with_name("Pierre's iPhone")
             .with_token("deadbeef")
             .with_created_at(created_at)
+            .with_admin(true)
             .build();
 
         assert_eq!(
@@ -163,6 +189,7 @@ mod tests {
                 name: "Pierre's iPhone".to_string(),
                 token: "deadbeef".to_string(),
                 created_at,
+                admin: true,
             }
         );
     }
