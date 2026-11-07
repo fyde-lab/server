@@ -5,6 +5,7 @@ mod tools;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -43,9 +44,51 @@ pub use tools::logging::init as init_logging;
 /// TCP listener on the configured port, backed by the configured database)
 /// and [`spawn_test_server`] (an OS-assigned localhost port, backed by a
 /// private throwaway database), so both go through identical wiring.
+/// Transport limits every connection is served with, so no client can tie
+/// up the server with unbounded work: none were set before, leaving a
+/// stalled unary call, an idle connection, or thousands of streams on one
+/// connection all unbounded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServerLimits {
+    /// How long a call's handler may take to produce its response. It
+    /// doesn't cut a stream once it's flowing: `ConsumeSince`'s live tail
+    /// lasts as long as its client stays connected.
+    pub(crate) request_timeout: Duration,
+    /// How many calls one connection may have in flight at once.
+    pub(crate) concurrency_per_connection: usize,
+    /// How many HTTP/2 streams one connection may open at once.
+    pub(crate) max_concurrent_streams: u32,
+    /// How often an idle connection is pinged, and how long the server
+    /// waits for the answer before closing it, so dead peers (a phone
+    /// gone out of coverage) don't hold a live tail open forever.
+    pub(crate) keepalive_interval: Duration,
+    pub(crate) keepalive_timeout: Duration,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            concurrency_per_connection: 64,
+            max_concurrent_streams: 128,
+            keepalive_interval: Duration::from_secs(30),
+            keepalive_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_with_limits(listener, pool, ServerLimits::default()).await
+}
+
+/// [`serve`], with `limits` in place of the default [`ServerLimits`].
+pub(crate) async fn serve_with_limits(
+    listener: TcpListener,
+    pool: PgPool,
+    limits: ServerLimits,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let uuid_provider: Arc<dyn UuidProvider> = Arc::new(DefaultUuidProvider);
     let token_provider: Arc<dyn TokenProvider> = Arc::new(DefaultTokenProvider);
@@ -150,6 +193,12 @@ async fn serve(
     ));
 
     tonic::transport::Server::builder()
+        .timeout(limits.request_timeout)
+        .concurrency_limit_per_connection(limits.concurrency_per_connection)
+        .max_concurrent_streams(limits.max_concurrent_streams)
+        .http2_keepalive_interval(Some(limits.keepalive_interval))
+        .http2_keepalive_timeout(Some(limits.keepalive_timeout))
+        .tcp_keepalive(Some(limits.keepalive_interval))
         // Outermost, so a call `AuthLayer` rejects is still logged.
         .layer(
             TraceLayer::new_for_grpc()

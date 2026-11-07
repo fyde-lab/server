@@ -39,7 +39,9 @@ passes; CI also runs `buf breaking` against the PR base, so breaking changes fai
 ## Architecture
 
 `src/lib.rs`'s `serve` builds the shared `PgPool` (`tools::postgres`) and services, and
-registers them with tonic. Domains live in `src/domains/<name>/`:
+registers them with tonic, under `ServerLimits` (30 s request timeout, which doesn't cut a
+flowing stream; 64 calls and 128 HTTP/2 streams per connection; 30 s keepalive pings). Domains
+live in `src/domains/<name>/`:
 
 - `models.rs` — plain structs (no logic). Error enum + `Result` alias live in `mod.rs`.
 - `mod.rs` — re-exports, error enum, and the `Service` trait other code depends on.

@@ -398,4 +398,68 @@ mod tests {
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"mine, live");
     }
+
+    /// The server's request timeout (`ServerLimits::request_timeout`)
+    /// bounds how long a handler takes to answer, not how long a stream
+    /// flows: a live tail outlives it.
+    #[tokio::test]
+    async fn a_live_stream_outlives_the_servers_request_timeout() {
+        use proto::changelog_service_client::ChangelogServiceClient;
+
+        let database = TestDatabase::create().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let pool = database.pool().clone();
+        let limits = crate::ServerLimits {
+            request_timeout: std::time::Duration::from_millis(200),
+            ..crate::ServerLimits::default()
+        };
+        tokio::spawn(async move {
+            crate::serve_with_limits(listener, pool, limits)
+                .await
+                .unwrap()
+        });
+        let user_id = Uuid::now_v7();
+        insert_user(&database, user_id).await;
+        // The real users service reads the user back, language included.
+        sqlx::query("UPDATE users SET language = 'en' WHERE id = $1")
+            .bind(user_id)
+            .execute(&*database)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES ($1, $2, 'laptop', 'the-token', 1700000000)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(user_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        fn authorized<T>(message: T) -> Request<T> {
+            let mut request = Request::new(message);
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer the-token".parse().unwrap());
+            request
+        }
+        let mut client = ChangelogServiceClient::connect(url).await.unwrap();
+
+        let mut stream = client
+            .consume_since(authorized(ConsumeSinceRequest { id: String::new() }))
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let recorded = client
+            .record_event(authorized(RecordEventRequest {
+                encrypted_content: b"late".to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let received = stream.message().await.unwrap().unwrap();
+        assert_eq!(received.id, recorded.id);
+        assert_eq!(received.encrypted_content, b"late");
+    }
 }
