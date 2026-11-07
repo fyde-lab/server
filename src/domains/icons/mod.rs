@@ -24,6 +24,8 @@ pub enum IconsError {
     NotFound,
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, IconsError>;
@@ -44,7 +46,10 @@ pub trait IconsService: Send + Sync {
     /// icon with the very same content already exists, returns it instead of
     /// storing a copy (keeping its original creator). Fails
     /// with [`IconsError::InvalidInput`] if the content is empty or larger
-    /// than [`models::MAX_ICON_SIZE`].
+    /// than [`models::MAX_ICON_SIZE`], and with [`IconsError::QuotaExceeded`]
+    /// if storing it would take the icons `input.created_by` created past
+    /// [`models::MAX_ICONS_SIZE_PER_USER`] (an existing icon is returned
+    /// whatever the creator's total).
     async fn create(&self, input: CreateIcon) -> Result<Icon>;
 
     /// Fetches the icon matching `input.icon_id`. Fails with

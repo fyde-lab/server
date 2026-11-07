@@ -6,6 +6,12 @@ use validator::Validate;
 /// The largest an icon's content can be, in bytes (1 MiB).
 pub const MAX_ICON_SIZE: u64 = 1024 * 1024;
 
+/// The most bytes of icons one user may have created, in total (16 MiB).
+/// Icons aren't counted against the plan's size quota, so this bounds what
+/// an account can store through them; the 94 logos `fyde-scripts`
+/// publishes total ~3.3 MB.
+pub const MAX_ICONS_SIZE_PER_USER: u64 = 16 * 1024 * 1024;
+
 /// An image shown for another entity (e.g. a script's icon), opaque to the
 /// server. Never updated once created.
 #[derive(Debug, Clone, PartialEq, Eq)]

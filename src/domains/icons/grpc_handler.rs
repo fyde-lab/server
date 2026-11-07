@@ -47,6 +47,7 @@ impl IconsServiceTrait for GrpcService {
             .await
             .map_err(|err| match err {
                 IconsError::InvalidInput(message) => Status::invalid_argument(message),
+                IconsError::QuotaExceeded(message) => Status::resource_exhausted(message),
                 err => {
                     tracing::error!(error = %err, %user_id, "failed to create icon");
                     Status::internal("failed to create icon")

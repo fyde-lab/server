@@ -6,6 +6,7 @@ use validator::{Validate, ValidationErrors};
 
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
+use super::models::MAX_ICONS_SIZE_PER_USER;
 use super::storage_postgres::IconsStorage;
 use super::{CheckIconExists, CreateIcon, FetchIcon, Icon, IconsError, IconsService, Result};
 
@@ -66,6 +67,14 @@ impl IconsService for DefaultIconsService {
             .transaction(async {
                 if let Some(existing) = self.storage.fetch_by_checksum(&checksum).await? {
                     return Ok(existing);
+                }
+
+                let total = self.storage.total_size_created_by(created_by).await?;
+                if total.saturating_add(content.len() as u64) > MAX_ICONS_SIZE_PER_USER {
+                    return Err(IconsError::QuotaExceeded(format!(
+                        "user {created_by} already created {total} bytes of icons, \
+                         and may create at most {MAX_ICONS_SIZE_PER_USER}"
+                    )));
                 }
 
                 let icon = Icon {
@@ -151,6 +160,11 @@ mod tests {
             .with(eq(checksum))
             .times(1)
             .return_once(|_| Ok(None));
+        storage
+            .expect_total_size_created_by()
+            .with(eq(created_by))
+            .times(1)
+            .return_once(|_| Ok(0));
         uuid_provider.expect_generate().times(1).return_const(id);
         clock_provider.expect_now().times(1).return_const(now);
         let inserted = expected.clone();
@@ -207,6 +221,73 @@ mod tests {
 
         // Asserts
         assert_eq!(icon, existing);
+    }
+
+    #[tokio::test]
+    async fn creating_an_icon_past_the_creators_total_fails_with_quota_exceeded() {
+        let mut storage = MockIconsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        let created_by = Uuid::now_v7();
+        storage
+            .expect_fetch_by_checksum()
+            .times(1)
+            .return_once(|_| Ok(None));
+        // One byte short of room for a 2-byte icon.
+        storage
+            .expect_total_size_created_by()
+            .with(eq(created_by))
+            .times(1)
+            .return_once(|_| Ok(MAX_ICONS_SIZE_PER_USER - 1));
+        storage.expect_insert().never();
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            transactor.clone(),
+        )
+        .create(CreateIcon {
+            content: vec![1, 2],
+            created_by,
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, IconsError::QuotaExceeded(_)), "{err:?}");
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_icon_filling_the_creators_total_exactly_is_stored() {
+        let mut storage = MockIconsStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+        storage
+            .expect_fetch_by_checksum()
+            .times(1)
+            .return_once(|_| Ok(None));
+        storage
+            .expect_total_size_created_by()
+            .times(1)
+            .return_once(|_| Ok(MAX_ICONS_SIZE_PER_USER - 2));
+        uuid_provider.expect_generate().return_const(Uuid::now_v7());
+        clock_provider
+            .expect_now()
+            .return_const(std::time::UNIX_EPOCH);
+        storage.expect_insert().times(1).return_once(|_| Ok(()));
+
+        service(
+            storage,
+            uuid_provider,
+            clock_provider,
+            Arc::new(FakeTransactor::new()),
+        )
+        .create(CreateIcon {
+            content: vec![1, 2],
+            created_by: Uuid::now_v7(),
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

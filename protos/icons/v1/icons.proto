@@ -14,7 +14,8 @@ service IconsService {
   // Stores `content` as an icon and returns its id. Storing an image that
   // already exists, byte for byte, returns the existing icon's id rather
   // than a copy. Fails with INVALID_ARGUMENT if `content` is empty or too
-  // large.
+  // large, and RESOURCE_EXHAUSTED if storing a new one would take the icons
+  // the caller created past 16 MiB in total.
   rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
 
   // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't

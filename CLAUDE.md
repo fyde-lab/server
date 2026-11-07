@@ -111,7 +111,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   each user's entries form one chain clients check for gaps.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
   readable by any signed-in user. Immutable once created, so clients cache them by id for good;
-  `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `created_by`
+  `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB each, and
+  16 MiB in total per creator (icons aren't counted in the plan's size quota). `created_by`
   is the session's user (never caller-supplied), kept from the first creator on a dedup hit.
   `scripts`
   checks an `icon_id` exists (`IconsService::exists`) on create/update.

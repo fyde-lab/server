@@ -31,6 +31,9 @@ pub trait IconsStorage: Send + Sync {
 
     /// Whether an icon matching `id` exists.
     async fn exists(&self, id: Uuid) -> Result<bool>;
+
+    /// The total size, in bytes, of every icon `user_id` created.
+    async fn total_size_created_by(&self, user_id: Uuid) -> Result<u64>;
 }
 
 /// An [`IconsStorage`] backed by a Postgres database.
@@ -116,6 +119,19 @@ impl IconsStorage for PostgresIconsStorage {
 
         Ok(row.is_some())
     }
+
+    async fn total_size_created_by(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(octet_length(content)), 0)::BIGINT FROM icons WHERE created_by = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to sum the size of a user's icons", err))?;
+
+        Ok(total as u64)
+    }
 }
 
 fn row_to_icon(row: sqlx::postgres::PgRow) -> Result<Icon> {
@@ -196,6 +212,28 @@ mod tests {
 
         assert!(storage.exists(icon.id()).await.unwrap());
         assert!(!storage.exists(Uuid::now_v7()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sums_the_size_of_the_icons_a_user_created() {
+        let (storage, pool) = storage().await;
+        let (user_id, other_id) = (Uuid::now_v7(), Uuid::now_v7());
+        crate::testing::insert_fixture_user(&pool, user_id).await;
+        crate::testing::insert_fixture_user(&pool, other_id).await;
+        for (created_by, size) in [(user_id, 3), (user_id, 5), (other_id, 7)] {
+            let icon = FakeIcon::new()
+                .with_content(vec![size as u8; size])
+                .with_created_by(created_by)
+                .build();
+            storage.insert(&icon).await.unwrap();
+        }
+
+        assert_eq!(storage.total_size_created_by(user_id).await.unwrap(), 8);
+        assert_eq!(storage.total_size_created_by(other_id).await.unwrap(), 7);
+        assert_eq!(
+            storage.total_size_created_by(Uuid::now_v7()).await.unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
