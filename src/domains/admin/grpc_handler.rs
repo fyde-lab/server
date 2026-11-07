@@ -505,7 +505,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let pool = database.pool().clone();
-        tokio::spawn(async move { crate::serve(listener, pool).await.unwrap() });
+        // Admins are inserted directly: none is made by registering.
+        tokio::spawn(async move {
+            crate::serve(
+                listener,
+                pool,
+                crate::domains::users::AdminBootstrap::Nobody,
+            )
+            .await
+            .unwrap()
+        });
         (url, database)
     }
 

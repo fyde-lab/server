@@ -80,6 +80,7 @@ impl Default for ServerLimits {
 async fn serve(
     listener: TcpListener,
     pool: PgPool,
+    admin_bootstrap: users::AdminBootstrap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     serve_with_limits(listener, pool, ServerLimits::default()).await
 }
@@ -133,6 +134,7 @@ pub(crate) async fn serve_with_limits(
         opaque,
         errors_service.clone(),
         transactor.clone(),
+        admin_bootstrap,
     ));
 
     let changelog_storage = PostgresChangelogStorage::new(pool.clone());
@@ -239,6 +241,7 @@ pub(crate) async fn serve_with_limits(
 pub async fn run(
     addr: SocketAddr,
     database_url: &str,
+    admin_username: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr)
         .await
@@ -247,7 +250,20 @@ pub async fn run(
         .await
         .map_err(|err| format!("failed to connect to the database: {err}"))?;
     tracing::info!(%addr, "gRPC listening");
-    serve(listener, pool).await
+    let admin_bootstrap = match admin_username {
+        Some(username) => {
+            tracing::info!(%username, "the account registering this username will be an admin");
+            users::AdminBootstrap::Username(username)
+        }
+        None => {
+            tracing::warn!(
+                "FYDE_ADMIN_USERNAME isn't set: no newly registered account will be an admin"
+            );
+            users::AdminBootstrap::Nobody
+        }
+    };
+
+    serve(listener, pool, admin_bootstrap).await
 }
 
 /// A real server started by [`spawn_test_server`]. Dropping it stops the
@@ -327,7 +343,14 @@ pub fn spawn_test_server() -> TestServer {
             let _ = addr_tx.send(Ok(addr));
 
             tokio::select! {
-                result = serve(listener, database.pool().clone()) => {
+                // Each test server is a fresh, private database, so the
+                // first account the test registers is its admin, as the
+                // end-to-end suites expect.
+                result = serve(
+                    listener,
+                    database.pool().clone(),
+                    users::AdminBootstrap::FirstUser,
+                ) => {
                     if let Err(err) = result {
                         panic!("test server failed: {err}");
                     }

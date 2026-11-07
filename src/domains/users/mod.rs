@@ -5,11 +5,11 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, DeleteRecoveryKey, DeleteUser, FetchByUsername, FetchRecoveryKeyStatus,
-    FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery, ListSessions, ListUsers,
-    LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted, RevokeSession, Role,
-    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin, StartRecovery,
-    StartRegistration, User, UsersPage, UsersStats,
+    AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
+    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery,
+    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted,
+    RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
+    StartLogin, StartRecovery, StartRegistration, User, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
