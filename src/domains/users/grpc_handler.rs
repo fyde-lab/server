@@ -645,6 +645,7 @@ mod tests {
             opaque,
             errors_service.clone(),
             Arc::new(PostgresTransactor::new(pool.clone())),
+            crate::domains::users::AdminBootstrap::FirstUser,
         ));
 
         (

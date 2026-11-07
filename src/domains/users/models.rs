@@ -332,10 +332,25 @@ pub struct DeleteUser {
     pub user_id: Uuid,
 }
 
-/// A user account's privilege level. The very first account ever
-/// registered is promoted to [`Role::Admin`] by
-/// [`super::UsersService::finish_registration`]; every account after that
-/// defaults to [`Role::User`].
+/// Which newly registered account, if any, is made an admin (on the admin
+/// plan) by [`super::UsersService::finish_registration`]. Registration is
+/// open to anyone, so the server's operator has to name the admin: `main`
+/// reads it from `FYDE_ADMIN_USERNAME`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminBootstrap {
+    /// No new account is made an admin; existing admins promote others
+    /// through `admin.v1.AdminService/SetUserRole`.
+    Nobody,
+    /// The account registering this username, whenever it does.
+    Username(String),
+    /// The very first account ever registered. Only for
+    /// `spawn_test_server`'s throwaway servers: on a real one, whoever
+    /// reaches a fresh deployment first would own it.
+    FirstUser,
+}
+
+/// A user account's privilege level. A newly registered account is a
+/// [`Role::User`] unless [`AdminBootstrap`] names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Admin,

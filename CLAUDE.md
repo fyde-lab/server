@@ -20,7 +20,11 @@ task lint-protos            # = cd protos && buf lint
   access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
   missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
-  `LOG_FORMAT` (`text`|`json`). An invalid `RUST_LOG`/`LOG_FORMAT` fails startup.
+  `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the account registering this username
+  is made an admin, on the admin plan; unset, no new account is: registration is open, so
+  "first account is admin" would hand a fresh deployment to whoever registers first — that
+  mode, `AdminBootstrap::FirstUser`, is only for `spawn_test_server`). An invalid
+  `RUST_LOG`/`LOG_FORMAT` fails startup.
 - Tests: unit tests are inline (`#[cfg(test)] mod tests`); the end-to-end suite is `tests/`
   (see Testing below).
   Storage and `grpc_handler.rs` tests create a throwaway, migrated database per test via

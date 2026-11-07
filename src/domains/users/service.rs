@@ -24,12 +24,12 @@ use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::{
-    AddToTotalSize, DeleteRecoveryKey, DeleteUser, FetchByUsername, FetchRecoveryKeyStatus,
-    FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery, ListSessions, ListUsers,
-    LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted, Result, RevokeSession, Role,
-    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin, StartRecovery,
-    StartRegistration, User, UsersError, UsersPage, UsersService, UsersStats,
-    storage_postgres::UsersStorage,
+    AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
+    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery,
+    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted,
+    Result, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
+    StartLogin, StartRecovery, StartRegistration, User, UsersError, UsersPage, UsersService,
+    UsersStats, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -105,6 +105,7 @@ pub struct DefaultUsersService {
     /// tests.
     pending_login_ttl: Duration,
     max_pending_logins: usize,
+    admin_bootstrap: AdminBootstrap,
 }
 
 impl DefaultUsersService {
@@ -119,6 +120,7 @@ impl DefaultUsersService {
         opaque: Arc<dyn OpaqueServer>,
         errors_service: Arc<dyn ErrorsService>,
         transactor: Arc<dyn Transactor>,
+        admin_bootstrap: AdminBootstrap,
     ) -> Self {
         Self {
             storage,
@@ -132,6 +134,7 @@ impl DefaultUsersService {
             pending_logins: Mutex::new(HashMap::new()),
             pending_login_ttl: PENDING_LOGIN_TTL,
             max_pending_logins: MAX_PENDING_LOGINS,
+            admin_bootstrap,
         }
     }
 
@@ -246,7 +249,7 @@ impl UsersService for DefaultUsersService {
 
         // Everything below runs in one transaction, so a failure at any
         // step (e.g. the username turning out to be taken) leaves no
-        // account, user, or session behind. It also makes the first-admin
+        // account, user, or session behind. It also makes the first-user
         // promotion's count-then-insert atomic: no other registration can
         // interleave between the two.
         self.transactor
@@ -264,10 +267,14 @@ impl UsersService for DefaultUsersService {
                     return Err(UsersError::UsernameTaken);
                 }
 
-                // The very first account ever registered is promoted to
-                // admin, and its account put on the admin plan.
-                let existing_users = self.storage.count().await?;
-                let (role, plan_id) = if existing_users == 0 {
+                // Only the account `admin_bootstrap` names is made an admin,
+                // its account put on the admin plan.
+                let is_admin = match &self.admin_bootstrap {
+                    AdminBootstrap::Nobody => false,
+                    AdminBootstrap::Username(admin) => *admin == username,
+                    AdminBootstrap::FirstUser => self.storage.count().await? == 0,
+                };
+                let (role, plan_id) = if is_admin {
                     (Role::Admin, ADMIN_PLAN_ID)
                 } else {
                     (Role::User, FREE_PLAN_ID)
@@ -789,6 +796,9 @@ mod tests {
             Arc::new(opaque),
             Arc::new(DefaultErrorsService::new()),
             transactor,
+            // What every test before `AdminBootstrap` was written against;
+            // the other modes have their own tests.
+            AdminBootstrap::FirstUser,
         )
     }
 
@@ -1078,6 +1088,95 @@ mod tests {
         .unwrap();
 
         assert_eq!(created.user.role(), Role::Admin);
+    }
+
+    /// Registers `username` on a service promoting `admin_bootstrap`'s
+    /// account, returning the role and plan it was given. The user count is
+    /// only expected to be read in `FirstUser` mode.
+    async fn register_under(admin_bootstrap: AdminBootstrap, username: &str) -> (Role, String) {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut sessions = MockSessionsService::new();
+        let mut accounts = MockAccountsService::new();
+        let mut clock_provider = MockClockProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+        opaque
+            .expect_registration_finish()
+            .return_once(|_| Ok(b"the-record".to_vec()));
+        uuid_provider.expect_generate().return_const(Uuid::now_v7());
+        clock_provider
+            .expect_now()
+            .return_const(crate::testing::random_past_time());
+        let plan = Arc::new(std::sync::Mutex::new(String::new()));
+        accounts.expect_create().returning({
+            let plan = plan.clone();
+            move |input| {
+                *plan.lock().unwrap() = input.plan_id.clone();
+                Ok(FakeAccount::new().build())
+            }
+        });
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
+        if admin_bootstrap == AdminBootstrap::FirstUser {
+            storage.expect_count().times(1).return_once(|| Ok(0));
+        }
+        storage.expect_insert().return_once(|_| Ok(()));
+        sessions
+            .expect_create()
+            .return_once(|_| Ok(FakeSession::new().build()));
+
+        let created = DefaultUsersService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(sessions),
+            Arc::new(accounts),
+            Arc::new(clock_provider),
+            Arc::new(opaque),
+            Arc::new(DefaultErrorsService::new()),
+            Arc::new(FakeTransactor::new()),
+            admin_bootstrap,
+        )
+        .finish_registration(NewUser {
+            username: username.to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: b"the-key".to_vec(),
+            language: "en".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let plan = plan.lock().unwrap().clone();
+        (created.user.role(), plan)
+    }
+
+    #[tokio::test]
+    async fn finish_registration_makes_the_configured_username_an_admin() {
+        let bootstrap = AdminBootstrap::Username("root".to_string());
+
+        // Whether or not anyone registered before: the user count isn't read.
+        let (role, plan) = register_under(bootstrap, "root").await;
+
+        assert_eq!((role, plan.as_str()), (Role::Admin, ADMIN_PLAN_ID));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_makes_any_other_username_a_regular_user() {
+        let bootstrap = AdminBootstrap::Username("root".to_string());
+
+        let (role, plan) = register_under(bootstrap, "Root").await;
+
+        assert_eq!((role, plan.as_str()), (Role::User, FREE_PLAN_ID));
+    }
+
+    #[tokio::test]
+    async fn finish_registration_makes_nobody_an_admin_unless_configured() {
+        // Not even the very first account: the user count isn't read.
+        let (role, plan) = register_under(AdminBootstrap::Nobody, "first").await;
+
+        assert_eq!((role, plan.as_str()), (Role::User, FREE_PLAN_ID));
     }
 
     #[tokio::test]
