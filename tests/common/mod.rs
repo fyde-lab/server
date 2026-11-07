@@ -63,6 +63,9 @@ impl Scenario {
             url: server.url().to_string(),
             client_name: "test".to_string(),
             storage: Storage::Memory,
+            // Nothing here runs an on-device model, so nothing is ever
+            // downloaded there.
+            models_dir: std::env::temp_dir().join("fyde-server-test-models"),
             log_level: LogLevel::Off,
             on_log: None,
             on_document_change: None,
