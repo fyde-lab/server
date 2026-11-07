@@ -9,6 +9,8 @@ pub use models::{
     Session,
 };
 pub use service::DefaultSessionsService;
+#[cfg(test)]
+pub(crate) use service::token_digest;
 pub use storage_postgres::PostgresSessionsStorage;
 
 use async_trait::async_trait;

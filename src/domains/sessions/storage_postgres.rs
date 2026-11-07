@@ -34,15 +34,18 @@ fn from_unix_secs(secs: i64) -> SystemTime {
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait SessionsStorage: Send + Sync {
-    /// Persists a fully-formed session.
+    /// Persists a fully-formed session, whose `token` must already be its
+    /// token's digest.
     async fn insert(&self, session: &Session) -> Result<()>;
 
-    /// Fetches a session by token, or `None` if it doesn't exist.
-    async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>>;
+    /// Fetches the session whose token has `digest` (see
+    /// [`super::token_digest`]), or `None` if it doesn't exist. The
+    /// returned session's `token` is that digest.
+    async fn fetch_by_token_digest(&self, digest: &str) -> Result<Option<Session>>;
 
-    /// Deletes the session matching `token`, returning whether a session was
+    /// Deletes the session whose token has `digest`, returning whether a session was
     /// actually deleted.
-    async fn delete_by_token(&self, token: &str) -> Result<bool>;
+    async fn delete_by_token_digest(&self, digest: &str) -> Result<bool>;
 
     /// Lists every session of every user of the account `user_id` belongs
     /// to, oldest first.
@@ -89,7 +92,7 @@ impl SessionsStorage for PostgresSessionsStorage {
     async fn insert(&self, session: &Session) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO sessions (id, user_id, name, token_digest, created_at) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(session.id)
         .bind(session.user_id)
@@ -103,12 +106,12 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(())
     }
 
-    async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>> {
+    async fn fetch_by_token_digest(&self, digest: &str) -> Result<Option<Session>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, token, created_at FROM sessions WHERE token = $1",
+            "SELECT id, user_id, name, token_digest, created_at FROM sessions WHERE token_digest = $1",
         )
-        .bind(token)
+        .bind(digest)
         .fetch_optional(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -120,10 +123,10 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(Some(row_to_session(row)?))
     }
 
-    async fn delete_by_token(&self, token: &str) -> Result<bool> {
+    async fn delete_by_token_digest(&self, digest: &str) -> Result<bool> {
         let mut conn = self.connection().await?;
-        let result = sqlx::query("DELETE FROM sessions WHERE token = $1")
-            .bind(token)
+        let result = sqlx::query("DELETE FROM sessions WHERE token_digest = $1")
+            .bind(digest)
             .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
@@ -136,7 +139,7 @@ impl SessionsStorage for PostgresSessionsStorage {
         // `id` breaks ties between sessions opened within the same second:
         // ids are UUIDv7, so they sort by creation time too.
         let rows = sqlx::query(
-            "SELECT s.id, s.user_id, s.name, s.token, s.created_at FROM sessions s \
+            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at FROM sessions s \
              JOIN users u ON u.id = s.user_id \
              WHERE u.account_id = (SELECT account_id FROM users WHERE id = $1) \
              ORDER BY s.created_at, s.id",
@@ -168,7 +171,7 @@ impl SessionsStorage for PostgresSessionsStorage {
         let mut conn = self.connection().await?;
         // `id` breaks ties, as in `list_by_user_account`.
         let rows = sqlx::query(
-            "SELECT id, user_id, name, token, created_at FROM sessions \
+            "SELECT id, user_id, name, token_digest, created_at FROM sessions \
              WHERE user_id = $1 ORDER BY created_at, id",
         )
         .bind(user_id)
@@ -213,7 +216,7 @@ fn row_to_session(row: sqlx::postgres::PgRow) -> Result<Session> {
         id: row.try_get("id").map_err(storage_err)?,
         user_id: row.try_get("user_id").map_err(storage_err)?,
         name: row.try_get("name").map_err(storage_err)?,
-        token: row.try_get("token").map_err(storage_err)?,
+        token: row.try_get("token_digest").map_err(storage_err)?,
         created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
     })
 }
@@ -254,7 +257,7 @@ mod tests {
 
         storage.insert(&session).await.unwrap();
 
-        let fetched = storage.fetch_by_token("a-token").await.unwrap();
+        let fetched = storage.fetch_by_token_digest("a-token").await.unwrap();
 
         assert_eq!(fetched, Some(session));
     }
@@ -263,7 +266,7 @@ mod tests {
     async fn fetching_an_unknown_token_returns_none() {
         let (storage, _pool) = storage().await;
 
-        let fetched = storage.fetch_by_token("nope").await.unwrap();
+        let fetched = storage.fetch_by_token_digest("nope").await.unwrap();
 
         assert_eq!(fetched, None);
     }
@@ -275,17 +278,20 @@ mod tests {
         insert_user(&pool, user_id).await;
         storage.insert(&session("a-token", user_id)).await.unwrap();
 
-        let deleted = storage.delete_by_token("a-token").await.unwrap();
+        let deleted = storage.delete_by_token_digest("a-token").await.unwrap();
 
         assert!(deleted);
-        assert_eq!(storage.fetch_by_token("a-token").await.unwrap(), None);
+        assert_eq!(
+            storage.fetch_by_token_digest("a-token").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
     async fn deleting_an_unknown_token_returns_false() {
         let (storage, _pool) = storage().await;
 
-        let deleted = storage.delete_by_token("nope").await.unwrap();
+        let deleted = storage.delete_by_token_digest("nope").await.unwrap();
 
         assert!(!deleted);
     }
@@ -340,7 +346,10 @@ mod tests {
         let deleted = storage.delete_by_id(session.id).await.unwrap();
 
         assert!(deleted);
-        assert_eq!(storage.fetch_by_token("a-token").await.unwrap(), None);
+        assert_eq!(
+            storage.fetch_by_token_digest("a-token").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -395,7 +404,7 @@ mod tests {
         assert_eq!(storage.count().await.unwrap(), 1);
         assert!(
             storage
-                .fetch_by_token("someone-elses")
+                .fetch_by_token_digest("someone-elses")
                 .await
                 .unwrap()
                 .is_some()
