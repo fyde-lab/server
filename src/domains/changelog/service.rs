@@ -162,12 +162,18 @@ impl Service for DefaultService {
                 Ok::<_, ChangelogError>(entry)
             })
             .await?;
-        drop(guard);
 
         // Only broadcast once committed, so no subscriber ever sees an
         // entry that was rolled back. No subscriber is not an error: it just
         // means nobody is watching.
+        //
+        // Still under the user's lock: released first, the next `record` of
+        // the same user could commit and broadcast its entry before this
+        // one, and a live subscriber would see `previous_id` point at an
+        // entry it hasn't received yet (a gap, which fails the client's
+        // sync pass). `send` never waits, so holding the lock costs nothing.
         let _ = self.events.send(entry.clone());
+        drop(guard);
 
         Ok(entry)
     }
