@@ -65,7 +65,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   nesting = savepoints). Domain errors used there need `From<TransactorError>`.
 - **Every `Postgres*Storage` method runs queries on `self.connection().await?`, never on
   `&self.pool`** — that's how it joins the caller's transaction.
-- Every unit of work takes one global `pg_advisory_xact_lock`, so units are serialized. Never
+- Every unit of work takes one global `pg_advisory_xact_lock`, so units are serialized. In a
+  process, units first queue on `PostgresTransactor`'s own mutex, so waiting ones hold no pool
+  connection (they'd starve every other query, `tools::auth`'s included). Never
   await, inside a unit of work, something that may wait on another unit (take such locks
   first — see `changelog::record`'s `record_locks`).
 - A failed statement aborts the Postgres transaction: don't catch a storage error inside a
