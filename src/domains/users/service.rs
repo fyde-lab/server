@@ -3040,6 +3040,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_login_rejects_a_disguised_device_name_before_its_login_id_is_used() {
+        // No expectations at all: the pending login isn't even looked up.
+        let err = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .finish_login(FinishLogin {
+            login_id: "a-login-id".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "Pierre's \u{202E}enohPi".to_string(),
+            replace_session_id: None,
+            admin_session: false,
+        })
+        .await
+        .unwrap_err();
+
+        let UsersError::Validation(error) = err else {
+            panic!("expected a validation error, got {err:?}");
+        };
+        let Some(errors::ErrorDetails::ValidationError(fields)) = error.details else {
+            panic!("expected field errors");
+        };
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field, "device_name");
+        assert_eq!(fields[0].code, errors::ErrorCode::InvalidCharacter);
+    }
+
+    #[tokio::test]
     async fn finish_registration_rejects_an_invalid_device_name() {
         let storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
