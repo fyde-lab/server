@@ -61,6 +61,10 @@ pub trait SessionsStorage: Send + Sync {
     /// Deletes every session of `user_id`, returning how many were deleted.
     async fn delete_by_user(&self, user_id: Uuid) -> Result<u64>;
 
+    /// Deletes every admin session of `user_id`, returning how many were
+    /// deleted.
+    async fn delete_admin_by_user(&self, user_id: Uuid) -> Result<u64>;
+
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
 }
@@ -92,13 +96,14 @@ impl SessionsStorage for PostgresSessionsStorage {
     async fn insert(&self, session: &Session) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO sessions (id, user_id, name, token_digest, created_at) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO sessions (id, user_id, name, token_digest, created_at, admin) VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(session.id)
         .bind(session.user_id)
         .bind(&session.name)
         .bind(&session.token)
         .bind(to_unix_secs(session.created_at)?)
+        .bind(session.admin)
         .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -109,7 +114,7 @@ impl SessionsStorage for PostgresSessionsStorage {
     async fn fetch_by_token_digest(&self, digest: &str) -> Result<Option<Session>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, token_digest, created_at FROM sessions WHERE token_digest = $1",
+            "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions WHERE token_digest = $1",
         )
         .bind(digest)
         .fetch_optional(&mut *conn)
@@ -139,7 +144,7 @@ impl SessionsStorage for PostgresSessionsStorage {
         // `id` breaks ties between sessions opened within the same second:
         // ids are UUIDv7, so they sort by creation time too.
         let rows = sqlx::query(
-            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at FROM sessions s \
+            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at, s.admin FROM sessions s \
              JOIN users u ON u.id = s.user_id \
              WHERE u.account_id = (SELECT account_id FROM users WHERE id = $1) \
              ORDER BY s.created_at, s.id",
@@ -171,7 +176,7 @@ impl SessionsStorage for PostgresSessionsStorage {
         let mut conn = self.connection().await?;
         // `id` breaks ties, as in `list_by_user_account`.
         let rows = sqlx::query(
-            "SELECT id, user_id, name, token_digest, created_at FROM sessions \
+            "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions \
              WHERE user_id = $1 ORDER BY created_at, id",
         )
         .bind(user_id)
@@ -199,6 +204,21 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(result.rows_affected())
     }
 
+    async fn delete_admin_by_user(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND admin")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                SessionsError::Storage(format!(
+                    "failed to delete admin sessions of user {user_id}: {err}"
+                ))
+            })?;
+
+        Ok(result.rows_affected())
+    }
+
     async fn count(&self) -> Result<u64> {
         let mut conn = self.connection().await?;
         let row = sqlx::query("SELECT COUNT(*) AS count FROM sessions")
@@ -218,6 +238,7 @@ fn row_to_session(row: sqlx::postgres::PgRow) -> Result<Session> {
         name: row.try_get("name").map_err(storage_err)?,
         token: row.try_get("token_digest").map_err(storage_err)?,
         created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
+        admin: row.try_get("admin").map_err(storage_err)?,
     })
 }
 
@@ -245,6 +266,14 @@ mod tests {
             name: "Pierre's iPhone".to_string(),
             token: token.to_string(),
             created_at: from_unix_secs(1_700_000_000),
+            admin: false,
+        }
+    }
+
+    fn admin_session(token: &str, user_id: Uuid) -> Session {
+        Session {
+            admin: true,
+            ..session(token, user_id)
         }
     }
 
@@ -409,5 +438,53 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn persists_whether_a_session_is_an_admin_one() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let regular = session("regular", user_id);
+        let admin = admin_session("admin", user_id);
+        storage.insert(&regular).await.unwrap();
+        storage.insert(&admin).await.unwrap();
+
+        let fetched = storage.fetch_by_token_digest("admin").await.unwrap();
+        assert_eq!(fetched, Some(admin.clone()));
+        let listed = storage.list_by_user_account(user_id).await.unwrap();
+        assert_eq!(listed.iter().filter(|s| s.admin).count(), 1);
+        let listed = storage.list_by_user(user_id).await.unwrap();
+        assert_eq!(listed.iter().filter(|s| s.admin).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_a_users_admin_sessions() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        storage.insert(&session("regular", user_id)).await.unwrap();
+        storage
+            .insert(&admin_session("admin-1", user_id))
+            .await
+            .unwrap();
+        storage
+            .insert(&admin_session("admin-2", user_id))
+            .await
+            .unwrap();
+        storage
+            .insert(&admin_session("someone-elses", other_user_id))
+            .await
+            .unwrap();
+
+        let deleted = storage.delete_admin_by_user(user_id).await.unwrap();
+
+        assert_eq!(deleted, 2);
+        let left = storage.list_by_user(user_id).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(!left[0].admin);
+        assert_eq!(storage.list_by_user(other_user_id).await.unwrap().len(), 1);
     }
 }

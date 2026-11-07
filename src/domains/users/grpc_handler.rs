@@ -46,6 +46,7 @@ impl From<Session> for SessionInfo {
             id: session.id().to_string(),
             device_name: session.name().to_string(),
             created_at: to_unix_secs(session.created_at()),
+            admin: session.is_admin(),
         }
     }
 }
@@ -194,7 +195,9 @@ impl UsersServiceTrait for UsersGrpcService {
     /// `UNAUTHENTICATED` if the credentials are invalid or `login_id` is
     /// unknown. Answers with `session_limit_reached` instead if the account
     /// is already at its plan's session limit, and fails with `NOT_FOUND` if
-    /// `request.replace_session_id` isn't one of the account's sessions.
+    /// `request.replace_session_id` isn't one of the account's sessions, and
+    /// with `PERMISSION_DENIED` if `request.admin_session` is set for a user
+    /// that isn't an admin.
     async fn finish_login(
         &self,
         request: Request<FinishLoginRequest>,
@@ -216,6 +219,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 opaque_upload: request.opaque_upload,
                 device_name: request.device_name,
                 replace_session_id,
+                admin_session: request.admin_session,
             })
             .await
         {
@@ -723,6 +727,27 @@ mod tests {
         device_name: &str,
         replace_session_id: &str,
     ) -> Result<FinishLoginResponse, Status> {
+        try_opaque_login_with(
+            grpc,
+            username,
+            password,
+            device_name,
+            replace_session_id,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`try_opaque_login_replacing`], asking for an admin session when
+    /// `admin_session`.
+    async fn try_opaque_login_with(
+        grpc: &UsersGrpcService,
+        username: &str,
+        password: &str,
+        device_name: &str,
+        replace_session_id: &str,
+        admin_session: bool,
+    ) -> Result<FinishLoginResponse, Status> {
         let mut rng = OsRng;
         let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
 
@@ -752,6 +777,7 @@ mod tests {
             opaque_upload: finish.message.serialize().to_vec(),
             device_name: device_name.to_string(),
             replace_session_id: replace_session_id.to_string(),
+            admin_session,
         }))
         .await
         .map(Response::into_inner)
@@ -921,6 +947,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reached.sessions[0].id, session.id().to_string());
+    }
+
+    #[tokio::test]
+    async fn an_admin_session_is_refused_to_a_user_that_isnt_an_admin() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "admin", "admin password", "device").await;
+        create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+
+        let err = try_opaque_login_with(&grpc, "bob", "bob password", "panel", "", true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn an_admin_session_isnt_counted_toward_the_plans_session_limit() {
+        let (grpc, _pool) = grpc_service().await;
+        // The admin plan allows 3 sessions: fill them.
+        create_user(&grpc, "admin", "admin password", "device 1").await;
+        opaque_login(&grpc, "admin", "admin password", "device 2").await;
+        opaque_login(&grpc, "admin", "admin password", "device 3").await;
+
+        // An admin session still opens...
+        let response = try_opaque_login_with(&grpc, "admin", "admin password", "panel", "", true)
+            .await
+            .unwrap();
+        let Some(finish_login_response::Result::Succeeded(panel)) = response.result else {
+            panic!("expected the admin session to open");
+        };
+
+        // ...is listed as one...
+        let mut request = Request::new(ListSessionsRequest {});
+        let session = grpc
+            .sessions
+            .fetch_by_token(&panel.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+        request.extensions_mut().insert(session);
+        let listed = grpc.list_sessions(request).await.unwrap().into_inner();
+        assert_eq!(listed.sessions.len(), 4);
+        assert_eq!(
+            listed
+                .sessions
+                .iter()
+                .filter(|s| s.admin)
+                .map(|s| s.device_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["panel"]
+        );
+
+        // ...and isn't among the sessions a regular login may replace.
+        let reached = session_limit_reached(
+            try_opaque_login(&grpc, "admin", "admin password", "device 4")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(reached.max_sessions, 3);
+        assert_eq!(reached.sessions.len(), 3);
+        assert!(reached.sessions.iter().all(|s| !s.admin));
     }
 
     #[tokio::test]

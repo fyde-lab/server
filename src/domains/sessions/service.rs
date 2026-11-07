@@ -6,8 +6,9 @@ use sha2::{Digest, Sha256};
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeSessionById,
-    RevokeUserSessions, Session, SessionsError, SessionsService, storage_postgres::SessionsStorage,
+    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeAdminSessions,
+    RevokeSessionById, RevokeUserSessions, Session, SessionsError, SessionsService,
+    storage_postgres::SessionsStorage,
 };
 
 /// What the database keeps in place of a session's `token`: its SHA-256,
@@ -51,7 +52,11 @@ impl DefaultSessionsService {
 #[async_trait]
 impl SessionsService for DefaultSessionsService {
     async fn create(&self, session: NewSession) -> Result<Session> {
-        let NewSession { user_id, name } = session;
+        let NewSession {
+            user_id,
+            name,
+            admin,
+        } = session;
 
         let token = self.token_provider.generate();
         let stored = Session {
@@ -60,6 +65,7 @@ impl SessionsService for DefaultSessionsService {
             name,
             token: token_digest(&token),
             created_at: self.clock_provider.now(),
+            admin,
         };
 
         self.storage.insert(&stored).await?;
@@ -115,6 +121,10 @@ impl SessionsService for DefaultSessionsService {
         self.storage.delete_by_user(input.user_id).await
     }
 
+    async fn revoke_admin_sessions_for_user(&self, input: RevokeAdminSessions) -> Result<u64> {
+        self.storage.delete_admin_by_user(input.user_id).await
+    }
+
     async fn count(&self) -> Result<u64> {
         self.storage.count().await
     }
@@ -139,8 +149,8 @@ mod tests {
         let mut token_provider = MockTokenProvider::new();
         let mut clock_provider = MockClockProvider::new();
 
-        // Variables
-        let session = FakeSession::new().build();
+        // Variables: an admin session, so the flag is checked to be stored too.
+        let session = FakeSession::new().with_admin(true).build();
 
         // Mocks
         uuid_provider
@@ -162,6 +172,7 @@ mod tests {
             .with_name(session.name())
             .with_token(token_digest(session.token()))
             .with_created_at(session.created_at())
+            .with_admin(true)
             .build();
         storage
             .expect_insert()
@@ -179,6 +190,7 @@ mod tests {
         .create(NewSession {
             user_id: session.user_id(),
             name: session.name().to_string(),
+            admin: session.is_admin(),
         })
         .await
         .unwrap();
@@ -498,5 +510,33 @@ mod tests {
 
         // Asserts
         assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn revokes_a_users_admin_sessions() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete_admin_by_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(2));
+
+        // Run
+        let revoked = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockTokenProvider::new()),
+            Arc::new(MockClockProvider::new()),
+        )
+        .revoke_admin_sessions_for_user(RevokeAdminSessions { user_id })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(revoked, 2);
     }
 }

@@ -254,15 +254,31 @@ impl AdminService for DefaultAdminService {
             ));
         }
 
-        self.users
-            .set_role(users::SetRole { user_id, role })
-            .await
-            .map_err(|err| match err {
-                UsersError::NotFound => user_not_found(),
-                err => {
-                    AdminError::Storage(format!("failed to set the role of user {user_id}: {err}"))
+        // One unit of work: a demoted admin never keeps an admin session,
+        // which would let it use the API past its plan's session limit.
+        self.transactor
+            .transaction(async {
+                self.users
+                    .set_role(users::SetRole { user_id, role })
+                    .await
+                    .map_err(|err| match err {
+                        UsersError::NotFound => user_not_found(),
+                        err => AdminError::Storage(format!(
+                            "failed to set the role of user {user_id}: {err}"
+                        )),
+                    })?;
+
+                if role != users::Role::Admin {
+                    self.sessions
+                        .revoke_admin_sessions_for_user(sessions::RevokeAdminSessions { user_id })
+                        .await
+                        .map_err(storage_err(format!(
+                            "failed to close the admin sessions of user {user_id}"
+                        )))?;
                 }
+                Ok(())
             })
+            .await
     }
 
     async fn delete_user(&self, input: DeleteUser) -> Result<()> {
@@ -875,6 +891,80 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn demoting_an_admin_closes_its_admin_sessions() {
+        // Init
+        let mut mocks = Mocks::new();
+        let user_id = Uuid::now_v7();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Mocks
+        mocks
+            .users
+            .expect_set_role()
+            .with(eq(users::SetRole {
+                user_id,
+                role: Role::User,
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+        mocks
+            .sessions
+            .expect_revoke_admin_sessions_for_user()
+            .with(eq(sessions::RevokeAdminSessions { user_id }))
+            .times(1)
+            .return_once(|_| Ok(1));
+
+        // Run
+        mocks
+            .service(transactor.clone())
+            .set_user_role(SetUserRole {
+                actor_id: Uuid::now_v7(),
+                user_id,
+                role: Role::User,
+            })
+            .await
+            .unwrap();
+
+        // Asserts: both happened in one unit of work.
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_demotion_is_rolled_back_if_its_admin_sessions_cant_be_closed() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Mocks
+        mocks
+            .users
+            .expect_set_role()
+            .times(1)
+            .return_once(|_| Ok(()));
+        mocks
+            .sessions
+            .expect_revoke_admin_sessions_for_user()
+            .times(1)
+            .return_once(|_| Err(SessionsError::Storage("boom".to_string())));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .set_user_role(SetUserRole {
+                actor_id: Uuid::now_v7(),
+                user_id: Uuid::now_v7(),
+                role: Role::User,
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::Storage(_)));
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]

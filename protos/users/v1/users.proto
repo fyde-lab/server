@@ -200,6 +200,12 @@ message FinishLoginRequest {
   // new one. Fails with NOT_FOUND if it doesn't name an open session of the
   // authenticated account. Leave empty for a regular login.
   string replace_session_id = 4;
+  // Opens an admin session: one used for administration (e.g. by an admin
+  // panel), which doesn't count toward the account's plan session limit,
+  // so it's never refused with `session_limit_reached`. Fails with
+  // PERMISSION_DENIED, opening nothing, unless the user has the ROLE_ADMIN
+  // role. The session is closed when its user stops being an admin.
+  bool admin_session = 5;
 }
 
 message FinishRegistrationResponse {
@@ -249,9 +255,10 @@ message LoginSucceeded {
 message SessionLimitReached {
   // The most sessions the account's plan allows it to have open at once.
   uint32 max_sessions = 1;
-  // Every session the account currently has open, oldest first. Pass one's
-  // `id` as `FinishLoginRequest.replace_session_id` to close it in favor of
-  // the new one.
+  // Every session the account currently has open that counts toward the
+  // limit (admin sessions don't), oldest first. Pass one's `id` as
+  // `FinishLoginRequest.replace_session_id` to close it in favor of the new
+  // one.
   repeated SessionInfo sessions = 2;
 }
 
@@ -263,6 +270,10 @@ message SessionInfo {
   string device_name = 2;
   // Unix timestamp, in seconds, of when the session was opened.
   int64 created_at = 3;
+  // Whether this is an admin session (see
+  // `FinishLoginRequest.admin_session`), which doesn't count toward the
+  // account's plan session limit.
+  bool admin = 4;
 }
 
 message LogoutRequest {}

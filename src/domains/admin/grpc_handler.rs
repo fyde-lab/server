@@ -467,6 +467,7 @@ impl From<Session> for proto::Session {
             user_id: session.user_id().to_string(),
             device_name: session.name().to_string(),
             created_at: unix_secs(session.created_at()),
+            admin: session.is_admin(),
         }
     }
 }
