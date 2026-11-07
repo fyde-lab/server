@@ -3,8 +3,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
-use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 use uuid::Uuid;
 
 use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
@@ -20,6 +20,12 @@ use super::{
 /// The maximum number of not-yet-delivered entries buffered per subscriber
 /// before the slowest one starts missing entries.
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
+
+/// How many entries a `consume_since` stream holds ready ahead of its
+/// consumer: once full, the next page of history isn't read until the
+/// consumer catches up, so a slow one holds at most a page plus this much
+/// in memory.
+const STREAM_BUFFER: usize = 32;
 
 /// The page size [`DefaultService::list_since`] uses when given a `limit`
 /// of `0`.
@@ -129,12 +135,87 @@ impl DefaultService {
         id: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<ChangelogEntry>> {
-        let limit = match limit {
-            0 => DEFAULT_PAGE_SIZE,
-            limit => limit.min(MAX_PAGE_SIZE),
-        } as i64;
+        list_page(self.storage.as_ref(), user_id, id, limit).await
+    }
+}
 
-        self.storage.list_since(user_id, id, limit).await
+/// Lists up to `limit` of `user_id`'s entries after `id` (see
+/// [`DefaultService::list_since`]): [`DEFAULT_PAGE_SIZE`] for `0`, at most
+/// [`MAX_PAGE_SIZE`].
+async fn list_page(
+    storage: &dyn ChangelogStorage,
+    user_id: Uuid,
+    id: Option<Uuid>,
+    limit: u32,
+) -> Result<Vec<ChangelogEntry>> {
+    let limit = match limit {
+        0 => DEFAULT_PAGE_SIZE,
+        limit => limit.min(MAX_PAGE_SIZE),
+    } as i64;
+
+    storage.list_since(user_id, id, limit).await
+}
+
+/// Feeds `tx` with `user_id`'s entries after `since`: `first_page`, then
+/// each following page of history fetched only once the previous one has
+/// been taken off the bounded channel, then every live entry `live`
+/// receives for that user. Ends on the first error (after sending it), or
+/// as soon as the stream's consumer is gone.
+async fn stream_entries(
+    storage: Arc<dyn ChangelogStorage>,
+    user_id: Uuid,
+    since: Option<Uuid>,
+    first_page: Vec<ChangelogEntry>,
+    mut live: broadcast::Receiver<ChangelogEntry>,
+    tx: mpsc::Sender<Result<ChangelogEntry>>,
+) {
+    // The id of the last entry sent (or the caller's own cursor): a live
+    // entry at or before it was already replayed from history.
+    let mut last = since;
+
+    let mut page = first_page;
+    while let Some(page_last) = page.last().map(|entry| entry.id) {
+        for entry in page {
+            if tx.send(Ok(entry)).await.is_err() {
+                return;
+            }
+        }
+        // `list_since` is exclusive, so the next page starts right after
+        // `page_last`.
+        last = Some(page_last);
+        page = match list_page(storage.as_ref(), user_id, last, 0).await {
+            Ok(page) => page,
+            Err(err) => {
+                let _ = tx.send(Err(err)).await;
+                return;
+            }
+        };
+    }
+
+    loop {
+        let received = tokio::select! {
+            received = live.recv() => received,
+            // Nobody to forward to anymore: don't wait for the next entry
+            // to find out.
+            () = tx.closed() => return,
+        };
+        let item = match received {
+            // Every user's entries are broadcast; only the caller's are theirs.
+            Ok(entry) if entry.user_id != user_id => continue,
+            Ok(entry) if last.is_some_and(|last| entry.id <= last) => continue,
+            Ok(entry) => {
+                last = Some(entry.id);
+                Ok(entry)
+            }
+            Err(broadcast::error::RecvError::Lagged(missed)) => Err(ChangelogError::Lagged(
+                format!("missed {missed} live entries"),
+            )),
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let failed = item.is_err();
+        if tx.send(item).await.is_err() || failed {
+            return;
+        }
     }
 }
 
@@ -223,37 +304,30 @@ impl Service for DefaultService {
         user_id: Uuid,
         id: Option<Uuid>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
+        // Subscribed before reading history, so an entry recorded while the
+        // history is being replayed is caught live rather than missed.
         let live = self.events.subscribe();
 
-        let mut history = Vec::new();
-        let mut next = id;
-        loop {
-            let page = self.list_since(user_id, next, 0).await?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            // `list_since` is exclusive, so the next page starts right
-            // after `last`.
-            next = Some(last.id);
-            history.extend(page);
-        }
-        let last_history_id = history.last().map(|entry| entry.id);
+        // The first page is read here, so a storage failure up front fails
+        // the call itself rather than its stream.
+        let first_page = self.list_since(user_id, id, 0).await?;
 
-        let replay = tokio_stream::iter(history).map(Ok);
-        let live = BroadcastStream::new(live).filter_map(move |entry| match entry {
-            // Every user's entries are broadcast; only the caller's are theirs.
-            Ok(entry) if entry.user_id != user_id => None,
-            Ok(entry) => {
-                let passes = match last_history_id {
-                    Some(last) => entry.id > last,
-                    None => id.is_none_or(|id| entry.id > id),
-                };
-                passes.then_some(Ok(entry))
-            }
-            Err(err) => Some(Err(ChangelogError::Lagged(err.to_string()))),
-        });
+        // History is streamed a page at a time, the next one only read once
+        // the consumer has taken the previous one off this bounded channel:
+        // the whole history used to be loaded into memory first, which for a
+        // large account (and several concurrent calls) could exhaust the
+        // server's.
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+        tokio::spawn(stream_entries(
+            self.storage.clone(),
+            user_id,
+            id,
+            first_page,
+            live,
+            tx,
+        ));
 
-        Ok(Box::pin(replay.chain(live)))
+        Ok(Box::pin(ReceiverStream::new(rx)))
     }
 
     async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64> {
@@ -274,6 +348,8 @@ mod tests {
     use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_stream::StreamExt;
 
     #[tokio::test]
     async fn records_an_entry_successfully() {
@@ -746,6 +822,124 @@ mod tests {
         assert_eq!(replayed_third, third);
     }
 
+    /// Waits until `condition` holds, letting spawned tasks run meanwhile.
+    async fn eventually(condition: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition never held");
+    }
+
+    #[tokio::test]
+    async fn consume_since_reads_the_next_page_only_once_the_consumer_catches_up() {
+        let user_id = Uuid::now_v7();
+        let pages = 3;
+        // Full pages of distinct, increasing ids, then an empty one.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut storage = MockChangelogStorage::new();
+        storage.expect_list_since().returning({
+            let reads = reads.clone();
+            move |_, _, limit| {
+                let page = reads.fetch_add(1, Ordering::SeqCst);
+                if page >= pages {
+                    return Ok(Vec::new());
+                }
+                Ok((0..limit as u128)
+                    .map(|i| {
+                        FakeChangelogEntry::new()
+                            .with_id(Uuid::from_u128(1 + page as u128 * 1000 + i))
+                            .build()
+                    })
+                    .collect())
+            }
+        });
+        let service = service(storage);
+
+        let mut stream = service.consume_since(user_id, None).await.unwrap();
+        stream.next().await.unwrap().unwrap();
+        // However long the consumer dawdles, only the first page (larger than
+        // the stream's buffer) has been read.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        let mut replayed = 1;
+        let mut previous = Uuid::nil();
+        while replayed < pages * DEFAULT_PAGE_SIZE as usize {
+            let entry = stream.next().await.unwrap().unwrap();
+            assert!(entry.id() > previous);
+            previous = entry.id();
+            replayed += 1;
+        }
+        eventually(|| reads.load(Ordering::SeqCst) == pages + 1).await;
+    }
+
+    #[tokio::test]
+    async fn consume_since_stops_once_its_stream_is_dropped() {
+        let mut storage = MockChangelogStorage::new();
+        storage
+            .expect_list_since()
+            .times(1)
+            .return_once(|_, _, _| Ok(Vec::new()));
+        let service = service(storage);
+
+        let stream = service.consume_since(Uuid::now_v7(), None).await.unwrap();
+        eventually(|| service.events.receiver_count() == 1).await;
+        drop(stream);
+
+        // The live tail let go of its subscription without waiting for an
+        // entry to arrive.
+        eventually(|| service.events.receiver_count() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn consume_since_fails_up_front_if_its_first_page_cant_be_read() {
+        let mut storage = MockChangelogStorage::new();
+        storage
+            .expect_list_since()
+            .times(1)
+            .return_once(|_, _, _| Err(ChangelogError::Storage("boom".to_string())));
+
+        let result = service(storage).consume_since(Uuid::now_v7(), None).await;
+
+        assert!(matches!(result, Err(ChangelogError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn consume_since_ends_its_stream_with_a_later_pages_error() {
+        let first = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(1))
+            .build();
+        let mut storage = MockChangelogStorage::new();
+        let page = first.clone();
+        storage
+            .expect_list_since()
+            .with(always(), eq(None), always())
+            .times(1)
+            .return_once(move |_, _, _| Ok(vec![page]));
+        storage
+            .expect_list_since()
+            .with(always(), eq(Some(first.id())), always())
+            .times(1)
+            .return_once(|_, _, _| Err(ChangelogError::Storage("boom".to_string())));
+
+        let mut stream = service(storage)
+            .consume_since(Uuid::now_v7(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), first);
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Err(ChangelogError::Storage(_))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn consume_since_continues_with_live_entries_after_the_replay() {
         // Init
@@ -855,9 +1049,11 @@ mod tests {
         );
         let mut stream = service.consume_since(user_id, None).await.unwrap();
 
-        for i in 0..EVENTS_CHANNEL_CAPACITY + 1 {
+        // A consumer that stops reading its own entries: once the stream's
+        // buffer is full, the live subscription fills up behind it.
+        for i in 0..EVENTS_CHANNEL_CAPACITY + STREAM_BUFFER + 2 {
             service
-                .record(Uuid::new_v4(), i.to_string().into_bytes())
+                .record(user_id, i.to_string().into_bytes())
                 .await
                 .unwrap();
         }
