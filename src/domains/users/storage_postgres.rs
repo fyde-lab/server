@@ -47,6 +47,9 @@ pub trait UsersStorage: Send + Sync {
     /// Fetches a user by username, or `None` if it doesn't exist.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
+    /// Whether a user's username equals `username` ignoring ASCII case.
+    async fn username_exists_ignoring_case(&self, username: &str) -> Result<bool>;
+
     /// Fetches a user by id, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>>;
 
@@ -188,6 +191,17 @@ impl UsersStorage for PostgresUsersStorage {
         };
 
         Ok(Some(row_to_user(row)?))
+    }
+
+    async fn username_exists_ignoring_case(&self, username: &str) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE lower(username) = lower($1))")
+            .bind(username)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!("failed to look up username {username:?}: {err}"))
+            })
     }
 
     async fn count(&self) -> Result<u64> {
@@ -472,6 +486,27 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
+    }
+
+    #[tokio::test]
+    async fn tells_whether_a_username_exists_ignoring_case() {
+        let (storage, pool) = storage().await;
+        storage.insert(&user(&pool, "Alice").await).await.unwrap();
+
+        for username in ["Alice", "alice", "ALICE"] {
+            assert!(
+                storage
+                    .username_exists_ignoring_case(username)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !storage
+                .username_exists_ignoring_case("alicia")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
