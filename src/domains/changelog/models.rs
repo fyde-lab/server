@@ -1,5 +1,12 @@
 use uuid::Uuid;
 
+/// The largest an entry's `encrypted_content` may be, in bytes: tonic's
+/// default limit on a decoded request (4 MiB), which a `RecordEvent`
+/// carrying more could never reach the service through anyway. Checked
+/// in the service all the same, so the bound doesn't hang on a transport
+/// default.
+pub const MAX_ENCRYPTED_CONTENT_SIZE: usize = 4 * 1024 * 1024;
+
 /// A single logged, opaque write event. The server never reads
 /// `encrypted_content` — only the client that wrote it and clients
 /// consuming the changelog can decrypt it.

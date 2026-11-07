@@ -5,7 +5,9 @@ package changelog.v1;
 // A blind relay for client-encrypted document write events: the server only
 // ever stores and forwards opaque bytes, and cannot read them.
 service ChangelogService {
-  // Submits a new, already-encrypted event. Returns its assigned id.
+  // Submits a new, already-encrypted event. Returns its assigned id. Fails
+  // with INVALID_ARGUMENT if `encrypted_content` is empty or over 4 MiB, and
+  // RESOURCE_EXHAUSTED if it would take the account past its plan's size.
   rpc RecordEvent(RecordEventRequest) returns (RecordEventResponse);
 
   // Streams every entry the signed-in user recorded after `id` (excluding

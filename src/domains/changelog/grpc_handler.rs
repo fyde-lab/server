@@ -51,6 +51,7 @@ impl ChangelogServiceTrait for GrpcService {
                     .unwrap_or_default(),
             })),
             Err(ChangelogError::QuotaExceeded(message)) => Err(Status::resource_exhausted(message)),
+            Err(ChangelogError::InvalidInput(message)) => Err(Status::invalid_argument(message)),
             Err(err) => {
                 tracing::error!(error = %err, "failed to record changelog event");
                 Err(Status::internal("failed to record changelog event"))
@@ -143,6 +144,26 @@ mod tests {
     /// `changelog.user_id` foreign key.
     async fn insert_user(pool: &PgPool, id: Uuid) {
         crate::testing::insert_fixture_user(pool, id).await;
+    }
+
+    #[tokio::test]
+    async fn record_event_rejects_an_empty_event() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut request = Request::new(RecordEventRequest {
+            encrypted_content: Vec::new(),
+        });
+        request.extensions_mut().insert(session);
+        let status = grpc.record_event(request).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM changelog")
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
