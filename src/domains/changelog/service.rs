@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::{pin::Pin, sync::Arc};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
@@ -43,9 +44,42 @@ pub struct DefaultService {
     /// read the same latest id and assign it as `previous_id`, which would
     /// corrupt the per-user chain consumers rely on to detect skipped
     /// entries. Different users' calls never contend with each other.
-    /// Entries are never evicted — a long-lived, unbounded map is a known
-    /// gap here, the same shape as `UsersService`'s `pending_logins`.
-    record_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    /// A user's entry only lives while a `record` of theirs holds or
+    /// waits on its lock (see [`UserRecordLock`]), so the map holds the
+    /// users recording right now, not every user who ever did. A plain
+    /// `std` mutex: it's only held for a lookup, never across an `.await`,
+    /// which also lets [`UserRecordLock`]'s `Drop` take it.
+    record_locks: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+}
+
+/// One `record`'s hold on its user's lock in [`DefaultService::record_locks`]:
+/// releases it when dropped (whether the record succeeded, failed, or was
+/// cancelled along with its request), and removes the user's entry if no
+/// other `record` holds or waits on it.
+struct UserRecordLock<'a> {
+    locks: &'a StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    user_id: Uuid,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for UserRecordLock<'_> {
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        let lock = OwnedMutexGuard::mutex(&guard).clone();
+        drop(guard);
+
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The map's own handle and `lock`: nobody else holds one, and no one
+        // can take a new one while the map is locked here.
+        if Arc::strong_count(&lock) == 2 {
+            locks.remove(&self.user_id);
+        }
+    }
 }
 
 impl DefaultService {
@@ -62,19 +96,26 @@ impl DefaultService {
             users,
             transactor,
             events,
-            record_locks: Mutex::new(HashMap::new()),
+            record_locks: StdMutex::new(HashMap::new()),
         }
     }
 
-    /// The per-user lock [`Self::record`] holds across its latest-id read
-    /// and insert — see [`Self::record_locks`].
-    async fn record_lock_for_user(&self, user_id: Uuid) -> Arc<Mutex<()>> {
-        self.record_locks
+    /// Takes the per-user lock [`Self::record`] holds across its latest-id
+    /// read and insert — see [`Self::record_locks`].
+    async fn lock_user_for_record(&self, user_id: Uuid) -> UserRecordLock<'_> {
+        let lock = self
+            .record_locks
             .lock()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(user_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .clone();
+
+        UserRecordLock {
+            locks: &self.record_locks,
+            user_id,
+            guard: Some(lock.lock_owned().await),
+        }
     }
 
     /// Lists up to `limit` entries with an id strictly greater than `id`,
@@ -117,8 +158,7 @@ impl Service for DefaultService {
         // lock every other transaction waits on (see `PostgresTransactor`),
         // so waiting on this lock from inside it could deadlock against a
         // holder waiting for that one.
-        let lock = self.record_lock_for_user(user_id).await;
-        let guard = lock.lock().await;
+        let guard = self.lock_user_for_record(user_id).await;
 
         // The entry and the user's total size are updated in one
         // transaction, so the total never drifts from the entries actually
@@ -301,6 +341,116 @@ mod tests {
             assert!(matches!(err, ChangelogError::InvalidInput(_)), "{err:?}");
         }
         assert!(subscriber.try_recv().is_err());
+    }
+
+    /// Mocks for one successful `record` of `entry`.
+    fn recording_mocks(
+        entry: &ChangelogEntry,
+    ) -> (MockChangelogStorage, MockUuidProvider, MockUsersService) {
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
+        users
+            .expect_add_to_total_size()
+            .times(1)
+            .return_once(|_| Ok(()));
+        storage
+            .expect_latest_id_for_user()
+            .times(1)
+            .return_once(|_| Ok(None));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(entry.id());
+        storage.expect_insert().times(1).return_once(|_| Ok(()));
+        (storage, uuid_provider, users)
+    }
+
+    fn record_lock_count(service: &DefaultService) -> usize {
+        service.record_locks.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn forgets_a_users_lock_once_its_record_is_done() {
+        let entry = FakeChangelogEntry::new().build();
+        let (storage, uuid_provider, users) = recording_mocks(&entry);
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
+
+        service
+            .record(entry.user_id(), entry.encrypted_content().to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(record_lock_count(&service), 0);
+    }
+
+    #[tokio::test]
+    async fn forgets_a_users_lock_once_its_record_fails() {
+        let mut users = MockUsersService::new();
+        users
+            .expect_add_to_total_size()
+            .times(1)
+            .return_once(|_| Err(UsersError::QuotaExceeded("full".to_string())));
+        let service = DefaultService::new(
+            Arc::new(MockChangelogStorage::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
+
+        service
+            .record(Uuid::now_v7(), b"content".to_vec())
+            .await
+            .unwrap_err();
+
+        assert_eq!(record_lock_count(&service), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_a_users_lock_while_another_record_waits_on_it() {
+        let entry = FakeChangelogEntry::new().build();
+        let (storage, uuid_provider, users) = recording_mocks(&entry);
+        let service = Arc::new(DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        ));
+
+        // Another `record` of the same user, still running.
+        let held = service.lock_user_for_record(entry.user_id()).await;
+        let waiting = tokio::spawn({
+            let service = service.clone();
+            let entry = entry.clone();
+            async move {
+                service
+                    .record(entry.user_id(), entry.encrypted_content().to_vec())
+                    .await
+            }
+        });
+        // Let the spawned record reach the lock and queue on it.
+        while Arc::strong_count(
+            service
+                .record_locks
+                .lock()
+                .unwrap()
+                .get(&entry.user_id())
+                .unwrap(),
+        ) < 3
+        {
+            tokio::task::yield_now().await;
+        }
+
+        drop(held);
+        // The waiting record still needs the entry: it isn't removed under it.
+        assert_eq!(record_lock_count(&service), 1);
+        waiting.await.unwrap().unwrap();
+        assert_eq!(record_lock_count(&service), 0);
     }
 
     #[tokio::test]
