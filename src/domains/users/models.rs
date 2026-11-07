@@ -21,6 +21,32 @@ const MAX_ENCRYPTED_MASTER_KEY_LEN: u64 = 4096;
 /// knowledge of it (see [`SetRecoveryKey::recovery_auth_key`]).
 const RECOVERY_AUTH_KEY_LEN: u64 = 32;
 
+/// Checks a device name holds something visible and nothing that could
+/// disguise it: no control characters, and no zero-width or
+/// bidirectional-formatting characters (U+200B-U+200F, U+202A-U+202E,
+/// U+2066-U+2069, U+061C, U+FEFF), with which "Pierre's iPhone" could be
+/// made to read as another device in the account's session lists. Any
+/// other Unicode (accents, apostrophes, emoji) is fine.
+fn device_name_charset(device_name: &str) -> Result<(), ValidationError> {
+    let disguising = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{061C}'
+                    | '\u{FEFF}'
+            )
+    };
+    if device_name.trim().is_empty() || device_name.chars().any(disguising) {
+        return Err(ValidationError::new("invalid_character").with_message(
+            "must be visible text, without control or bidirectional-formatting characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn username_charset(username: &str) -> Result<(), ValidationError> {
     if !username
         .bytes()
@@ -84,7 +110,10 @@ pub struct FinishLogin {
     pub login_id: String,
     #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_upload: Vec<u8>,
-    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    #[validate(
+        length(min = 1, max = MAX_DEVICE_NAME_LEN),
+        custom(function = "device_name_charset")
+    )]
     pub device_name: String,
     /// One of the account's open sessions to close in favor of the new one,
     /// when it's already at its plan's session limit. Checked against the
@@ -203,7 +232,10 @@ pub struct FinishRecovery {
     /// export key.
     #[validate(length(min = 1, max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
-    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    #[validate(
+        length(min = 1, max = MAX_DEVICE_NAME_LEN),
+        custom(function = "device_name_charset")
+    )]
     pub device_name: String,
 }
 
@@ -423,7 +455,10 @@ pub struct NewUser {
     pub opaque_upload: Vec<u8>,
     /// Name of the device opening the session created for this new user,
     /// chosen by the SDK/caller.
-    #[validate(length(min = 1, max = MAX_DEVICE_NAME_LEN))]
+    #[validate(
+        length(min = 1, max = MAX_DEVICE_NAME_LEN),
+        custom(function = "device_name_charset")
+    )]
     pub device_name: String,
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// persisted as-is alongside the new user.
@@ -638,6 +673,34 @@ impl FakeLoggedInUser {
 mod tests {
     use super::*;
     use crate::domains::sessions::FakeSession;
+
+    #[test]
+    fn accepts_ordinary_device_names() {
+        for name in [
+            "Pierre's iPhone",
+            "Pierre’s MacBook",
+            "Téléphone de Zoé 📱",
+            "laptop",
+        ] {
+            assert!(device_name_charset(name).is_ok(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_blank_or_disguised_device_names() {
+        for name in [
+            " ",
+            "laptop\n",
+            "laptop\u{7}",
+            // "Pierre's enohPi", shown reversed as "Pierre's iPhone".
+            "Pierre's \u{202E}enohPi",
+            "lap\u{200B}top",
+            "\u{2066}laptop\u{2069}",
+            "\u{FEFF}laptop",
+        ] {
+            assert!(device_name_charset(name).is_err(), "{name:?}");
+        }
+    }
 
     #[test]
     fn fake_user_builds_with_plausible_defaults() {
