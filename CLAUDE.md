@@ -115,6 +115,10 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   is the session's user (never caller-supplied), kept from the first creator on a dedup hit.
   `scripts`
   checks an `icon_id` exists (`IconsService::exists`) on create/update.
+- **scripts** — only an admin may set `is_public` (`CreateScript`/`UpdateScript` fail with
+  `PERMISSION_DENIED` otherwise, the role read afresh like `tools::auth`): every user is
+  offered the public scripts and hands them third-party credentials. An update by a non-admin
+  owner therefore always leaves its script private.
 - **usage** — reads each figure from its owning domain; the user always comes from the
   session, never the request.
 

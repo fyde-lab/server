@@ -8,6 +8,9 @@ package scripts.v1;
 // scripts can be marked public and shared between users.
 service ScriptsService {
   // Creates a new script owned by the authenticated user, at version 1.
+  // Fails with PERMISSION_DENIED if `is_public` is set by a user who isn't
+  // an admin: every user is offered the public scripts, and hands them its
+  // credentials for third-party sites.
   rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
 
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
@@ -24,7 +27,9 @@ service ScriptsService {
 
   // Updates a script owned by the authenticated user, incrementing its
   // version. Fails with NOT_FOUND if the script doesn't exist, and
-  // PERMISSION_DENIED if the authenticated user isn't its owner.
+  // PERMISSION_DENIED if the authenticated user isn't its owner, or sets
+  // `is_public` without being an admin (so an update by any other owner
+  // leaves the script private until an admin publishes it again).
   rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
 
   // Lists the scripts currently enabled for the authenticated user, most

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::domains::accounts::{AccountsService, FetchAccountPlan};
 use crate::domains::icons::{CheckIconExists, IconsService};
-use crate::domains::users::{FetchUserById, UsersService};
+use crate::domains::users::{FetchUserById, Role, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
@@ -180,6 +180,29 @@ impl DefaultScriptsService {
 
         Ok(())
     }
+
+    /// Fails with [`ScriptsError::PublishForbidden`] if `is_public` is set
+    /// by a user who isn't an admin (or no longer exists). Every user is
+    /// offered the public scripts and hands them its credentials for
+    /// third-party sites, so only an admin may put one there. The role is
+    /// only read when it matters, and afresh each time, like `tools::auth`.
+    async fn ensure_may_publish(&self, user_id: Uuid, is_public: bool) -> Result<()> {
+        if !is_public {
+            return Ok(());
+        }
+
+        let user = self
+            .users
+            .fetch_by_id(FetchUserById { user_id })
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to fetch user {user_id}: {err}"))
+            })?;
+        match user {
+            Some(user) if user.role() == Role::Admin => Ok(()),
+            _ => Err(ScriptsError::PublishForbidden),
+        }
+    }
 }
 
 #[async_trait]
@@ -198,6 +221,7 @@ impl ScriptsService for DefaultScriptsService {
         } = new_script;
 
         validate_script_type(&r#type)?;
+        self.ensure_may_publish(user_id, is_public).await?;
         self.validate_icon_id(icon_id).await?;
 
         let checksum = compute_checksum(&script);
@@ -315,6 +339,8 @@ impl ScriptsService for DefaultScriptsService {
                 }
 
                 validate_script_type(&update.r#type)?;
+                self.ensure_may_publish(update.user_id, update.is_public)
+                    .await?;
                 self.validate_icon_id(update.icon_id).await?;
 
                 let checksum = compute_checksum(&update.script);
@@ -1101,8 +1127,22 @@ mod tests {
         let existing = FakeScript::new().with_version(1).build();
         let now = crate::testing::random_past_time();
         let icon_id = Uuid::now_v7();
+        let mut users = MockUsersService::new();
 
         // Mocks
+        // Published in the same update, so its owner must be an admin.
+        let owner = FakeUser::new()
+            .with_id(existing.user_id())
+            .with_role(Role::Admin)
+            .build();
+        users
+            .expect_fetch_by_id()
+            .withf({
+                let user_id = existing.user_id();
+                move |input| input.user_id == user_id
+            })
+            .times(1)
+            .return_once(move |_| Ok(Some(owner)));
         let returned_existing = existing.clone();
         storage
             .expect_fetch_by_id()
@@ -1125,7 +1165,7 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
         let updated = DefaultScriptsService::new(
             Arc::new(storage),
-            Arc::new(MockUsersService::new()),
+            Arc::new(users),
             Arc::new(MockAccountsService::new()),
             Arc::new(icons),
             Arc::new(uuid_provider),
@@ -1150,10 +1190,149 @@ mod tests {
         // Asserts
         assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
         assert_eq!(updated.version(), 2);
+        assert!(updated.is_public());
         assert_eq!(updated.name(), "New Name");
         assert_eq!(updated.icon_id(), Some(icon_id));
         assert_eq!(updated.last_updated(), now);
         assert_eq!(updated.checksum(), compute_checksum("echo updated"));
+    }
+
+    /// A service with only `users` and `storage` set up, for the checks
+    /// that run before anything else is looked up.
+    fn service_with(users: MockUsersService, storage: MockScriptsStorage) -> DefaultScriptsService {
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+    }
+
+    fn users_resolving(user: Option<User>) -> MockUsersService {
+        let mut users = MockUsersService::new();
+        users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(user));
+        users
+    }
+
+    fn new_public_script(user_id: Uuid) -> NewScript {
+        NewScript {
+            user_id,
+            name: "Bank".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            is_public: true,
+            icon_id: None,
+            script: "return {}".to_string(),
+            settings: ScriptSettings::default(),
+            r#type: "scraper".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_cant_create_a_public_script() {
+        let user = FakeUser::new().with_role(Role::User).build();
+        let user_id = user.id();
+        // No `expect_insert()`: nothing may be written.
+        let service = service_with(users_resolving(Some(user)), MockScriptsStorage::new());
+
+        let err = service
+            .create(new_public_script(user_id))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ScriptsError::PublishForbidden));
+    }
+
+    #[tokio::test]
+    async fn a_user_that_no_longer_exists_cant_create_a_public_script() {
+        let service = service_with(users_resolving(None), MockScriptsStorage::new());
+
+        let err = service
+            .create(new_public_script(Uuid::now_v7()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ScriptsError::PublishForbidden));
+    }
+
+    #[tokio::test]
+    async fn an_admin_creates_a_public_script() {
+        let admin = FakeUser::new().with_role(Role::Admin).build();
+        let admin_id = admin.id();
+        let mut storage = MockScriptsStorage::new();
+        storage
+            .expect_insert()
+            .withf(|script| script.is_public())
+            .times(1)
+            .return_once(|_| Ok(()));
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::now_v7());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(crate::testing::random_past_time());
+
+        let created = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users_resolving(Some(admin))),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+            Arc::new(FakeTransactor::new()),
+        )
+        .create(new_public_script(admin_id))
+        .await
+        .unwrap();
+
+        assert!(created.is_public());
+    }
+
+    #[tokio::test]
+    async fn a_regular_owner_cant_publish_its_script_through_an_update() {
+        let owner = FakeUser::new().with_role(Role::User).build();
+        let existing = FakeScript::new().with_user_id(owner.id()).build();
+        let mut storage = MockScriptsStorage::new();
+        let returned = existing.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        // No `expect_update()`: nothing may be written.
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users_resolving(Some(owner))),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            transactor.clone(),
+        )
+        .update(UpdateScript {
+            id: existing.id(),
+            user_id: existing.user_id(),
+            name: existing.name().to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            is_public: true,
+            icon_id: None,
+            script: "return { run = steal }".to_string(),
+            settings: ScriptSettings::default(),
+            r#type: "scraper".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, ScriptsError::PublishForbidden));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
     }
 
     #[tokio::test]

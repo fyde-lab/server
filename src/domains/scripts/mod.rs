@@ -29,6 +29,10 @@ pub enum ScriptsError {
     NotFound,
     #[error("user is not the owner of this script")]
     Forbidden,
+    /// Only an admin may make a script public: a public script is offered to
+    /// every user, who hands it their third-party credentials.
+    #[error("only an admin may publish a script")]
+    PublishForbidden,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("quota exceeded: {0}")]
@@ -49,7 +53,8 @@ impl From<TransactorError> for ScriptsError {
 pub trait ScriptsService: Send + Sync {
     /// Creates a new script at version 1. Fails with
     /// [`ScriptsError::InvalidInput`] if `script.icon_id` names no existing
-    /// icon.
+    /// icon, and [`ScriptsError::PublishForbidden`] if `script.is_public` is
+    /// set by a user who isn't an admin.
     async fn create(&self, script: NewScript) -> Result<Script>;
 
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
@@ -69,7 +74,10 @@ pub trait ScriptsService: Send + Sync {
     /// version. Fails with [`ScriptsError::NotFound`] if it doesn't exist,
     /// [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner, and
     /// [`ScriptsError::InvalidInput`] if `update.icon_id` names no existing
-    /// icon.
+    /// icon. Like [`ScriptsService::create`], only an admin may set
+    /// `update.is_public` ([`ScriptsError::PublishForbidden`]), so another
+    /// owner's update always leaves its script private: a published script
+    /// can't be swapped for new code behind the admin's back.
     async fn update(&self, update: UpdateScript) -> Result<Script>;
 
     /// Lists the metadata of the scripts currently enabled for

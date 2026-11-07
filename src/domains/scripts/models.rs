@@ -402,7 +402,9 @@ impl FakeScript {
                 name: crate::testing::random_hex(8),
                 description: crate::testing::random_hex(16),
                 short_description: crate::testing::random_hex(16),
-                is_public: crate::testing::random_bool(),
+                // Private, like a script a regular user creates: only an
+                // admin may publish one (see `ScriptsService::create`).
+                is_public: false,
                 icon_id: Some(Uuid::now_v7()),
                 version: 1,
                 script: crate::testing::random_hex(64),

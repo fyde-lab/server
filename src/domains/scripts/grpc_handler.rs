@@ -65,6 +65,9 @@ impl ScriptsServiceTrait for GrpcService {
             .await
             .map_err(|err| match err {
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
+                ScriptsError::PublishForbidden => {
+                    Status::permission_denied("only an admin may publish a script")
+                }
                 err => {
                     tracing::error!(error = %err, "failed to create script");
                     Status::internal("failed to create script")
@@ -181,6 +184,9 @@ impl ScriptsServiceTrait for GrpcService {
                 ScriptsError::NotFound => Status::not_found("script not found"),
                 ScriptsError::Forbidden => {
                     Status::permission_denied("user is not the owner of this script")
+                }
+                ScriptsError::PublishForbidden => {
+                    Status::permission_denied("only an admin may publish a script")
                 }
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
                 err @ (ScriptsError::Storage(_) | ScriptsError::QuotaExceeded(_)) => {
@@ -387,14 +393,21 @@ mod tests {
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
     use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
-    use crate::domains::sessions::FakeSession;
-    use crate::domains::users::{FakeUser, MockUsersService};
+    use crate::domains::sessions::{FakeSession, Session};
+    use crate::domains::users::{FakeUser, MockUsersService, Role};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::postgres::TestDatabase;
     use crate::tools::transactor::{PostgresTransactor, Transactor};
     use crate::tools::uuid::DefaultUuidProvider;
 
+    /// A service whose every user is an admin, so the tests publishing
+    /// scripts may — see [`grpc_service_as`].
     async fn grpc_service() -> (GrpcService, TestDatabase) {
+        grpc_service_as(Role::Admin).await
+    }
+
+    /// A service resolving every user to one with `role`.
+    async fn grpc_service_as(role: Role) -> (GrpcService, TestDatabase) {
         let pool = TestDatabase::create().await.unwrap();
         let transactor: Arc<dyn Transactor> = Arc::new(PostgresTransactor::new(pool.clone()));
 
@@ -403,11 +416,12 @@ mod tests {
         // drag in OPAQUE setup), resolving every user to the fixture
         // account `insert_user` gives it, sharing its id.
         let mut users = MockUsersService::new();
-        users.expect_fetch_by_id().returning(|input| {
+        users.expect_fetch_by_id().returning(move |input| {
             Ok(Some(
                 FakeUser::new()
                     .with_id(input.user_id)
                     .with_account_id(input.user_id)
+                    .with_role(role)
                     .build(),
             ))
         });
@@ -1035,6 +1049,160 @@ mod tests {
             vec!["updated.example.com".to_string()]
         );
         assert_eq!(updated.version, 2);
+    }
+
+    fn create_request(session: &Session, is_public: bool) -> Request<CreateScriptRequest> {
+        let mut request = Request::new(CreateScriptRequest {
+            name: "My Script".to_string(),
+            is_public,
+            icon_id: String::new(),
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "scraper".to_string(),
+            parameters: Default::default(),
+        });
+        request.extensions_mut().insert(session.clone());
+        request
+    }
+
+    fn update_request(
+        session: &Session,
+        id: &str,
+        is_public: bool,
+        script: &str,
+    ) -> Request<UpdateScriptRequest> {
+        let mut request = Request::new(UpdateScriptRequest {
+            id: id.to_string(),
+            name: "My Script".to_string(),
+            is_public,
+            icon_id: String::new(),
+            script: script.to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "scraper".to_string(),
+            parameters: Default::default(),
+        });
+        request.extensions_mut().insert(session.clone());
+        request
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_cant_create_a_public_script() {
+        let (grpc, pool) = grpc_service_as(Role::User).await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let err = grpc
+            .create_script(create_request(&session, true))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scripts")
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_still_creates_and_updates_private_scripts() {
+        let (grpc, pool) = grpc_service_as(Role::User).await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let created = grpc
+            .create_script(create_request(&session, false))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        let updated = grpc
+            .update_script(update_request(&session, &created.id, false, "echo v2"))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert!(!created.is_public);
+        assert!(!updated.is_public);
+        assert_eq!(updated.version, 2);
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_cant_publish_its_script_through_an_update() {
+        let (grpc, pool) = grpc_service_as(Role::User).await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        let created = grpc
+            .create_script(create_request(&session, false))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        let err = grpc
+            .update_script(update_request(&session, &created.id, true, "echo v2"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        let (is_public, version): (bool, i64) =
+            sqlx::query_as("SELECT is_public, version FROM scripts WHERE id = $1")
+                .bind(Uuid::parse_str(&created.id).unwrap())
+                .fetch_one(&*pool)
+                .await
+                .unwrap();
+        assert_eq!((is_public, version), (false, 1));
+    }
+
+    /// An owner who isn't an admin can still edit a script an admin
+    /// published for it, but only by taking it out of the public listing:
+    /// its new code isn't offered to anyone until an admin publishes it
+    /// again.
+    #[tokio::test]
+    async fn a_regular_users_update_of_a_published_script_leaves_it_private() {
+        let (grpc, pool) = grpc_service_as(Role::User).await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        let created = grpc
+            .create_script(create_request(&session, false))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        // Published by an admin, through `admin::AdminService`.
+        sqlx::query("UPDATE scripts SET is_public = TRUE WHERE id = $1")
+            .bind(Uuid::parse_str(&created.id).unwrap())
+            .execute(&*pool)
+            .await
+            .unwrap();
+
+        let updated = grpc
+            .update_script(update_request(&session, &created.id, false, "echo v2"))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert!(!updated.is_public);
+        let mut list = Request::new(ListPublicScriptsRequest::default());
+        list.extensions_mut().insert(session);
+        let public = grpc
+            .list_public_scripts(list)
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+        assert!(public.is_empty());
     }
 
     #[tokio::test]
