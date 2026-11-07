@@ -4,7 +4,7 @@ mod service;
 mod storage_postgres;
 
 pub use grpc_handler::server;
-pub use models::{ChangelogEntry, DeleteUserEntries};
+pub use models::{ChangelogEntry, ConsumeSince, DeleteUserEntries};
 pub use service::DefaultService;
 pub use storage_postgres::PostgresChangelogStorage;
 
@@ -31,6 +31,8 @@ pub enum ChangelogError {
     QuotaExceeded(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("the stream's session was revoked")]
+    SessionRevoked,
 }
 
 pub type Result<T> = std::result::Result<T, ChangelogError>;
@@ -57,8 +59,8 @@ pub trait Service: Send + Sync {
     /// size limit.
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
 
-    /// Streams every entry `user_id` recorded with an id strictly greater
-    /// than `id`, oldest first — so a client can resume from the id of the
+    /// Streams every entry `input.user_id` recorded with an id strictly
+    /// greater than `input.since`, oldest first — so a client can resume from the id of the
     /// last entry it processed without receiving it again: replays
     /// persisted history first, then continues with entries recorded live.
     /// `user_id` is the authenticated user making the request: each user's
@@ -67,11 +69,12 @@ pub trait Service: Send + Sync {
     /// during the replay is missed, and skips anything already covered by
     /// the replay once the live tail starts. Pass `None` to consume from the
     /// beginning of the changelog — e.g. the first time an app starts and
-    /// has no cursor yet.
+    /// has no cursor yet. The stream ends with
+    /// [`ChangelogError::SessionRevoked`] once `input.session_token` no
+    /// longer names an open session (checked periodically while it runs).
     async fn consume_since(
         &self,
-        user_id: Uuid,
-        id: Option<Uuid>,
+        input: ConsumeSince,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
 
     /// Deletes every entry recorded by `input.user_id`, returning how many

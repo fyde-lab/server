@@ -140,6 +140,7 @@ pub(crate) async fn serve_with_limits(
         Arc::new(changelog_storage),
         uuid_provider.clone(),
         users_service.clone(),
+        sessions_service.clone(),
         transactor.clone(),
     ));
 

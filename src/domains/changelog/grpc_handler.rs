@@ -4,7 +4,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{ChangelogEntry, ChangelogError, Service};
+use super::{ChangelogEntry, ChangelogError, ConsumeSince, Service};
 use crate::tools::auth;
 
 pub mod proto {
@@ -66,7 +66,8 @@ impl ChangelogServiceTrait for GrpcService {
         &self,
         request: Request<ConsumeSinceRequest>,
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
-        let user_id = auth::session(&request)?.user_id();
+        let session = auth::session(&request)?;
+        let (user_id, session_token) = (session.user_id(), session.token().to_string());
         let id = request.into_inner().id;
         let id = if id.is_empty() {
             None
@@ -79,7 +80,11 @@ impl ChangelogServiceTrait for GrpcService {
 
         let stream = self
             .service
-            .consume_since(user_id, id)
+            .consume_since(ConsumeSince {
+                user_id,
+                session_token,
+                since: id,
+            })
             .await
             .map_err(|err| {
                 tracing::error!(error = %err, since = ?id, "failed to consume changelog");
@@ -89,6 +94,11 @@ impl ChangelogServiceTrait for GrpcService {
         let events = stream.map(|entry| match entry {
             Ok(entry) => Ok(ConsumeSinceResponse::from(entry)),
             Err(ChangelogError::Lagged(message)) => Err(Status::data_loss(message)),
+            // The same answer `tools::auth` gives a revoked token, so the
+            // client ends its session locally.
+            Err(ChangelogError::SessionRevoked) => {
+                Err(Status::unauthenticated("invalid authorization token"))
+            }
             Err(err) => {
                 tracing::error!(error = %err, "failed to consume changelog");
                 Err(Status::internal("failed to consume changelog"))
@@ -118,9 +128,13 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
-    use crate::domains::changelog::{DefaultService, PostgresChangelogStorage};
-    use crate::domains::sessions::{FakeSession, Session};
+    use crate::domains::changelog::{DefaultService, MockService, PostgresChangelogStorage};
+    use crate::domains::sessions::{
+        DefaultSessionsService, FakeSession, PostgresSessionsStorage, Session,
+    };
     use crate::domains::users::MockUsersService;
+    use crate::tools::clock::DefaultClockProvider;
+    use crate::tools::token::DefaultTokenProvider;
     use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::DefaultUuidProvider;
 
@@ -130,10 +144,17 @@ mod tests {
         let storage = PostgresChangelogStorage::new(pool.clone());
         let mut users = MockUsersService::new();
         users.expect_add_to_total_size().returning(|_| Ok(()));
+        let sessions = DefaultSessionsService::new(
+            Arc::new(PostgresSessionsStorage::new(pool.clone())),
+            Arc::new(DefaultUuidProvider),
+            Arc::new(DefaultTokenProvider),
+            Arc::new(DefaultClockProvider),
+        );
         let service: Arc<dyn Service> = Arc::new(DefaultService::new(
             Arc::new(storage),
             Arc::new(DefaultUuidProvider),
             Arc::new(users),
+            Arc::new(sessions),
             Arc::new(PostgresTransactor::new(pool.clone())),
         ));
 
@@ -378,6 +399,32 @@ mod tests {
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.previous_id, replayed_second.id);
+    }
+
+    /// The handler's side of a revoked session (see the service's tests for
+    /// the periodic check itself): the stream ends with UNAUTHENTICATED,
+    /// which makes the client end its session locally.
+    #[tokio::test]
+    async fn consume_since_reports_a_revoked_session_as_unauthenticated() {
+        let mut service = MockService::new();
+        service.expect_consume_since().times(1).return_once(|_| {
+            Ok(Box::pin(tokio_stream::iter(vec![Err(
+                ChangelogError::SessionRevoked,
+            )])))
+        });
+        let grpc = GrpcService {
+            service: Arc::new(service),
+        };
+        let session = FakeSession::new().build();
+
+        let mut stream = grpc
+            .consume_since(consume_request(&session, ""))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]

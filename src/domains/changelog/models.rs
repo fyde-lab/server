@@ -63,6 +63,29 @@ impl ChangelogEntry {
     }
 }
 
+/// Input to [`super::Service::consume_since`]. Not validated: `user_id`
+/// and `session_token` come from the caller's authenticated session (see
+/// `tools::auth`), and `since` is parsed from the request by the handler.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsumeSince {
+    pub user_id: Uuid,
+    /// The session the stream was opened under, re-checked while it runs:
+    /// revoking it ends the stream.
+    pub session_token: String,
+    /// Stream the entries after this id, or from the beginning for `None`.
+    pub since: Option<Uuid>,
+}
+
+/// Never prints `session_token`, which authenticates as the user.
+impl std::fmt::Debug for ConsumeSince {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumeSince")
+            .field("user_id", &self.user_id)
+            .field("since", &self.since)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Input to [`super::Service::delete_all_for_user`]. Not validated here:
 /// only reachable through `admin::AdminService::delete_user`, which parses
 /// `user_id` from its request.
