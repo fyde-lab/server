@@ -18,8 +18,102 @@ use super::{
 };
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
-/// before the slowest one starts missing entries.
+/// before the slowest one starts missing entries. Per user: only that
+/// user's own entries count towards it (see [`LiveEntries`]).
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
+
+type Channels = HashMap<Uuid, broadcast::Sender<ChangelogEntry>>;
+
+/// The live tail of every user's changelog: one broadcast channel per user
+/// with a subscriber, so a user's entries are only ever copied to, and
+/// counted against the buffers of, that user's own subscribers. A single
+/// channel for everyone made each subscriber receive (and filter out) every
+/// user's entries, and one busy user could make every other user's stream
+/// lag and fail.
+#[derive(Default)]
+struct LiveEntries {
+    /// Only held for a lookup and a non-blocking `send`/`subscribe`, never
+    /// across an `.await`.
+    channels: Arc<StdMutex<Channels>>,
+}
+
+impl LiveEntries {
+    fn lock(channels: &StdMutex<Channels>) -> std::sync::MutexGuard<'_, Channels> {
+        channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Subscribes to `user_id`'s entries recorded from now on.
+    fn subscribe(&self, user_id: Uuid) -> LiveSubscription {
+        let receiver = Self::lock(&self.channels)
+            .entry(user_id)
+            .or_insert_with(|| broadcast::channel(EVENTS_CHANNEL_CAPACITY).0)
+            .subscribe();
+
+        LiveSubscription {
+            channels: self.channels.clone(),
+            user_id,
+            receiver: Some(receiver),
+        }
+    }
+
+    /// Hands `entry` to its user's subscribers, if any.
+    fn send(&self, entry: &ChangelogEntry) {
+        if let Some(sender) = Self::lock(&self.channels).get(&entry.user_id) {
+            // No subscriber left is not an error: the last one's `Drop`
+            // removes the channel right after.
+            let _ = sender.send(entry.clone());
+        }
+    }
+
+    #[cfg(test)]
+    fn subscriber_count(&self, user_id: Uuid) -> usize {
+        Self::lock(&self.channels)
+            .get(&user_id)
+            .map_or(0, broadcast::Sender::receiver_count)
+    }
+}
+
+/// One subscriber to a user's live entries. Dropping the last one of a
+/// user removes that user's channel.
+struct LiveSubscription {
+    channels: Arc<StdMutex<Channels>>,
+    user_id: Uuid,
+    receiver: Option<broadcast::Receiver<ChangelogEntry>>,
+}
+
+impl LiveSubscription {
+    async fn recv(&mut self) -> std::result::Result<ChangelogEntry, broadcast::error::RecvError> {
+        match self.receiver.as_mut() {
+            Some(receiver) => receiver.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> std::result::Result<ChangelogEntry, broadcast::error::TryRecvError> {
+        match self.receiver.as_mut() {
+            Some(receiver) => receiver.try_recv(),
+            None => Err(broadcast::error::TryRecvError::Closed),
+        }
+    }
+}
+
+impl Drop for LiveSubscription {
+    fn drop(&mut self) {
+        drop(self.receiver.take());
+        let mut channels = LiveEntries::lock(&self.channels);
+        // Checked under the lock `subscribe` takes, so no new subscriber can
+        // appear in between.
+        if channels
+            .get(&self.user_id)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            channels.remove(&self.user_id);
+        }
+    }
+}
 
 /// How many entries a `consume_since` stream holds ready ahead of its
 /// consumer: once full, the next page of history isn't read until the
@@ -43,7 +137,7 @@ pub struct DefaultService {
     uuid_provider: Arc<dyn UuidProvider>,
     users: Arc<dyn UsersService>,
     transactor: Arc<dyn Transactor>,
-    events: broadcast::Sender<ChangelogEntry>,
+    live: LiveEntries,
     /// One lock per user, serializing [`Self::record`]'s read of
     /// [`ChangelogStorage::latest_id_for_user`] against its own insert for
     /// that user, so two concurrent calls for the *same* user can't both
@@ -95,13 +189,12 @@ impl DefaultService {
         users: Arc<dyn UsersService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
-        let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         Self {
             storage,
             uuid_provider,
             users,
             transactor,
-            events,
+            live: LiveEntries::default(),
             record_locks: StdMutex::new(HashMap::new()),
         }
     }
@@ -166,7 +259,7 @@ async fn stream_entries(
     user_id: Uuid,
     since: Option<Uuid>,
     first_page: Vec<ChangelogEntry>,
-    mut live: broadcast::Receiver<ChangelogEntry>,
+    mut live: LiveSubscription,
     tx: mpsc::Sender<Result<ChangelogEntry>>,
 ) {
     // The id of the last entry sent (or the caller's own cursor): a live
@@ -200,8 +293,6 @@ async fn stream_entries(
             () = tx.closed() => return,
         };
         let item = match received {
-            // Every user's entries are broadcast; only the caller's are theirs.
-            Ok(entry) if entry.user_id != user_id => continue,
             Ok(entry) if last.is_some_and(|last| entry.id <= last) => continue,
             Ok(entry) => {
                 last = Some(entry.id);
@@ -293,7 +384,7 @@ impl Service for DefaultService {
         // one, and a live subscriber would see `previous_id` point at an
         // entry it hasn't received yet (a gap, which fails the client's
         // sync pass). `send` never waits, so holding the lock costs nothing.
-        let _ = self.events.send(entry.clone());
+        self.live.send(&entry);
         drop(guard);
 
         Ok(entry)
@@ -306,7 +397,7 @@ impl Service for DefaultService {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
         // Subscribed before reading history, so an entry recorded while the
         // history is being replayed is caught live rather than missed.
-        let live = self.events.subscribe();
+        let live = self.live.subscribe(user_id);
 
         // The first page is read here, so a storage failure up front fails
         // the call itself rather than its stream.
@@ -410,10 +501,11 @@ mod tests {
             Arc::new(MockUsersService::new()),
             Arc::new(FakeTransactor::new()),
         );
-        let mut subscriber = service.events.subscribe();
+        let user_id = Uuid::now_v7();
+        let mut subscriber = service.live.subscribe(user_id);
 
         for content in [Vec::new(), vec![0; MAX_ENCRYPTED_CONTENT_SIZE + 1]] {
-            let err = service.record(Uuid::now_v7(), content).await.unwrap_err();
+            let err = service.record(user_id, content).await.unwrap_err();
             assert!(matches!(err, ChangelogError::InvalidInput(_)), "{err:?}");
         }
         assert!(subscriber.try_recv().is_err());
@@ -555,7 +647,7 @@ mod tests {
             Arc::new(users),
             transactor.clone(),
         );
-        let mut subscriber = service.events.subscribe();
+        let mut subscriber = service.live.subscribe(entry.user_id());
         let err = service
             .record(entry.user_id(), entry.encrypted_content().to_vec())
             .await
@@ -595,7 +687,7 @@ mod tests {
             Arc::new(users),
             transactor.clone(),
         );
-        let mut subscriber = service.events.subscribe();
+        let mut subscriber = service.live.subscribe(entry.user_id());
         let err = service
             .record(entry.user_id(), entry.encrypted_content().to_vec())
             .await
@@ -649,7 +741,7 @@ mod tests {
             Arc::new(users),
             Arc::new(FakeTransactor::new()),
         );
-        let mut subscriber = service.events.subscribe();
+        let mut subscriber = service.live.subscribe(entry.user_id());
         let recorded = service
             .record(entry.user_id(), entry.encrypted_content().to_vec())
             .await
@@ -887,13 +979,14 @@ mod tests {
             .return_once(|_, _, _| Ok(Vec::new()));
         let service = service(storage);
 
-        let stream = service.consume_since(Uuid::now_v7(), None).await.unwrap();
-        eventually(|| service.events.receiver_count() == 1).await;
+        let user_id = Uuid::now_v7();
+        let stream = service.consume_since(user_id, None).await.unwrap();
+        eventually(|| service.live.subscriber_count(user_id) == 1).await;
         drop(stream);
 
         // The live tail let go of its subscription without waiting for an
-        // entry to arrive.
-        eventually(|| service.events.receiver_count() == 0).await;
+        // entry to arrive, and the user's channel went with it.
+        eventually(|| service.live.channels.lock().unwrap().is_empty()).await;
     }
 
     #[tokio::test]
@@ -1067,6 +1160,50 @@ mod tests {
 
         // Asserts
         assert!(matches!(result, ChangelogError::Lagged(_)));
+    }
+
+    #[tokio::test]
+    async fn another_users_busy_changelog_doesnt_make_a_stream_lag() {
+        let (user_id, busy_user_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut storage = MockChangelogStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut users = MockUsersService::new();
+        storage
+            .expect_list_since()
+            .times(1)
+            .return_once(|_, _, _| Ok(Vec::new()));
+        storage.expect_latest_id_for_user().returning(|_| Ok(None));
+        storage.expect_insert().returning(|_| Ok(()));
+        uuid_provider.expect_generate().returning(Uuid::now_v7);
+        users.expect_add_to_total_size().returning(|_| Ok(()));
+        let service = DefaultService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(users),
+            Arc::new(FakeTransactor::new()),
+        );
+        let mut stream = service.consume_since(user_id, None).await.unwrap();
+
+        // More than a whole channel's worth from someone else, unread.
+        for i in 0..EVENTS_CHANNEL_CAPACITY + STREAM_BUFFER + 2 {
+            service
+                .record(busy_user_id, i.to_string().into_bytes())
+                .await
+                .unwrap();
+        }
+        let mine = service.record(user_id, b"mine".to_vec()).await.unwrap();
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), mine);
+        // Nobody streams the busy user's entries: no channel kept for them.
+        assert_eq!(service.live.subscriber_count(busy_user_id), 0);
+        assert!(
+            !service
+                .live
+                .channels
+                .lock()
+                .unwrap()
+                .contains_key(&busy_user_id)
+        );
     }
 
     fn service(storage: MockChangelogStorage) -> DefaultService {
