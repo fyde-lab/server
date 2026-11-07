@@ -12,6 +12,8 @@ pub use models::{
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};
 pub use service::DefaultScriptsService;
+#[cfg(test)]
+pub(crate) use service::MAX_SCRIPTS_PER_USER;
 pub use storage_postgres::PostgresScriptsStorage;
 
 use async_trait::async_trait;

@@ -3,6 +3,82 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use validator::{Validate, ValidationError};
+
+/// Bounds on what a script carries, checked on create and update (see
+/// [`NewScript`]/[`UpdateScript`]). Far above what any published scraper
+/// needs (the largest is ~30 KiB of Lua, with 5 allowed domains and 4
+/// parameters), but small enough that a listing page of
+/// [`ScriptSettings`] stays well under tonic's 4 MiB message limit and a
+/// user can't store unbounded data outside its plan's size quota.
+pub const MAX_NAME_LEN: u64 = 128;
+pub const MAX_DESCRIPTION_LEN: u64 = 4096;
+pub const MAX_SHORT_DESCRIPTION_LEN: u64 = 256;
+/// In bytes.
+pub const MAX_SCRIPT_LEN: usize = 256 * 1024;
+pub const MAX_ALLOWED_DOMAINS: usize = 32;
+/// The longest a DNS name can be.
+pub const MAX_DOMAIN_LEN: usize = 253;
+pub const MAX_PARAMETERS: usize = 32;
+pub const MAX_PARAMETER_KEY_LEN: usize = 64;
+pub const MAX_PARAMETER_TEXT_LEN: usize = 256;
+
+/// Checks a script's source is non-empty and at most [`MAX_SCRIPT_LEN`]
+/// bytes (`length` would count characters).
+fn valid_script(script: &str) -> Result<(), ValidationError> {
+    if script.is_empty() || script.len() > MAX_SCRIPT_LEN {
+        return Err(ValidationError::new("length")
+            .with_message(format!("must be 1 to {MAX_SCRIPT_LEN} bytes").into()));
+    }
+    Ok(())
+}
+
+/// Checks `settings` stays within the bounds above: at most
+/// [`MAX_ALLOWED_DOMAINS`] host names (letters, digits, `.`, `-`, and
+/// `:`/`[`/`]` for an IP literal), and at most [`MAX_PARAMETERS`]
+/// parameters keyed by an identifier (letters, digits, `_`, `-`), with
+/// bounded labels and placeholders.
+fn valid_settings(settings: &ScriptSettings) -> Result<(), ValidationError> {
+    let invalid =
+        |message: String| Err(ValidationError::new("invalid").with_message(message.into()));
+
+    if settings.allowed_domains.len() > MAX_ALLOWED_DOMAINS {
+        return invalid(format!("at most {MAX_ALLOWED_DOMAINS} allowed domains"));
+    }
+    for domain in &settings.allowed_domains {
+        let charset_ok = domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+        if domain.is_empty() || domain.len() > MAX_DOMAIN_LEN || !charset_ok {
+            return invalid(format!(
+                "allowed domain {domain:?} must be a host name of 1 to {MAX_DOMAIN_LEN} characters"
+            ));
+        }
+    }
+
+    if settings.parameters.len() > MAX_PARAMETERS {
+        return invalid(format!("at most {MAX_PARAMETERS} parameters"));
+    }
+    for (key, parameter) in &settings.parameters {
+        let charset_ok = key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if key.is_empty() || key.len() > MAX_PARAMETER_KEY_LEN || !charset_ok {
+            return invalid(format!(
+                "parameter key {key:?} must be 1 to {MAX_PARAMETER_KEY_LEN} letters, digits, '_' or '-'"
+            ));
+        }
+        if parameter.label.chars().count() > MAX_PARAMETER_TEXT_LEN
+            || parameter.placeholder.chars().count() > MAX_PARAMETER_TEXT_LEN
+        {
+            return invalid(format!(
+                "parameter {key:?}'s label and placeholder must be at most {MAX_PARAMETER_TEXT_LEN} characters"
+            ));
+        }
+    }
+
+    Ok(())
+}
 
 /// The kind of value a [`ScriptParameter`] expects, so a client can render
 /// the right form control (text field, number field, toggle) and coerce
@@ -296,35 +372,47 @@ pub struct ScriptMetadataPage {
     pub next_page_token: Option<String>,
 }
 
-/// A new script to be created by the scripts service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A new script to be created by the scripts service. Validated (see the
+/// `MAX_*` bounds above) before anything else.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct NewScript {
     pub user_id: Uuid,
+    #[validate(length(min = 1, max = MAX_NAME_LEN))]
     pub name: String,
+    #[validate(length(max = MAX_DESCRIPTION_LEN))]
     pub description: String,
+    #[validate(length(max = MAX_SHORT_DESCRIPTION_LEN))]
     pub short_description: String,
     pub is_public: bool,
     /// An icon created beforehand through the `icons` domain, which the
     /// service checks exists.
     pub icon_id: Option<Uuid>,
+    #[validate(custom(function = "valid_script"))]
     pub script: String,
+    #[validate(custom(function = "valid_settings"))]
     pub settings: ScriptSettings,
     pub r#type: String,
 }
 
-/// A request to update an existing script, made by `user_id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A request to update an existing script, made by `user_id`. Validated
+/// like [`NewScript`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct UpdateScript {
     pub id: Uuid,
     pub user_id: Uuid,
+    #[validate(length(min = 1, max = MAX_NAME_LEN))]
     pub name: String,
+    #[validate(length(max = MAX_DESCRIPTION_LEN))]
     pub description: String,
+    #[validate(length(max = MAX_SHORT_DESCRIPTION_LEN))]
     pub short_description: String,
     pub is_public: bool,
     /// An icon created beforehand through the `icons` domain, which the
     /// service checks exists.
     pub icon_id: Option<Uuid>,
+    #[validate(custom(function = "valid_script"))]
     pub script: String,
+    #[validate(custom(function = "valid_settings"))]
     pub settings: ScriptSettings,
     pub r#type: String,
 }

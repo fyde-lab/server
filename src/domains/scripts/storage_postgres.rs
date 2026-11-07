@@ -51,6 +51,9 @@ pub trait ScriptsStorage: Send + Sync {
     /// Fetches the script matching `id`, or `None` if it doesn't exist.
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
 
+    /// Counts the scripts `user_id` owns, public or not.
+    async fn count_for_user(&self, user_id: Uuid) -> Result<u64>;
+
     /// Records that `user_id` has enabled `script_id` as of `enabled_at`.
     /// Idempotent: enabling an already-enabled script leaves the existing
     /// row untouched.
@@ -206,6 +209,21 @@ impl ScriptsStorage for PostgresScriptsStorage {
             .map_err(storage_err)?;
 
         Ok(row.is_some())
+    }
+
+    async fn count_for_user(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scripts WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!(
+                    "failed to count the scripts of user {user_id}: {err}"
+                ))
+            })?;
+
+        Ok(count as u64)
     }
 
     async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64> {
@@ -688,6 +706,21 @@ mod tests {
             .unwrap();
 
         assert!(storage.is_enabled(user_id, script_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn counts_the_scripts_a_user_owns() {
+        let (storage, pool) = storage().await;
+        let (user_id, other_id) = (Uuid::now_v7(), Uuid::now_v7());
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_id).await;
+        for owner in [user_id, user_id, other_id] {
+            insert_script(&pool, Uuid::now_v7(), owner).await;
+        }
+
+        assert_eq!(storage.count_for_user(user_id).await.unwrap(), 2);
+        assert_eq!(storage.count_for_user(other_id).await.unwrap(), 1);
+        assert_eq!(storage.count_for_user(Uuid::now_v7()).await.unwrap(), 0);
     }
 
     #[tokio::test]

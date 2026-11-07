@@ -4,10 +4,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use validator::{Validate, ValidationErrors};
 
 use crate::domains::accounts::{AccountsService, FetchAccountPlan};
 use crate::domains::icons::{CheckIconExists, IconsService};
-use crate::domains::users::{FetchUserById, UsersService};
+use crate::domains::users::{FetchUserById, Role, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
@@ -25,6 +26,17 @@ fn compute_checksum(script: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// How many scripts a user who isn't an admin may own, public or not.
+/// Scripts aren't counted against the plan's size quota, so this bounds
+/// what an account can store through them (at most
+/// [`super::models::MAX_SCRIPT_LEN`] each). Admins aren't bound by it: the
+/// one publishing `fyde-scripts` owns every scraper it ships.
+pub const MAX_SCRIPTS_PER_USER: u64 = 50;
+
+fn invalid_input(errors: ValidationErrors) -> ScriptsError {
+    ScriptsError::InvalidInput(errors.to_string())
 }
 
 /// Every [`Script::type`] value accepted: `"scraper"` (logs into a third-party
@@ -180,11 +192,25 @@ impl DefaultScriptsService {
 
         Ok(())
     }
+
+    /// Whether `user_id` is an admin: read afresh, like `tools::auth`, and
+    /// `false` for a user that no longer exists.
+    async fn is_admin(&self, user_id: Uuid) -> Result<bool> {
+        let user = self
+            .users
+            .fetch_by_id(FetchUserById { user_id })
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to fetch user {user_id}: {err}"))
+            })?;
+        Ok(user.is_some_and(|user| user.role() == Role::Admin))
+    }
 }
 
 #[async_trait]
 impl ScriptsService for DefaultScriptsService {
     async fn create(&self, new_script: NewScript) -> Result<Script> {
+        new_script.validate().map_err(invalid_input)?;
         let NewScript {
             user_id,
             name,
@@ -217,9 +243,21 @@ impl ScriptsService for DefaultScriptsService {
             r#type,
         };
 
-        self.storage.insert(&script).await?;
+        // Count-check-insert in one unit of work, so two concurrent creates
+        // can't both pass the check against the same count.
+        self.transactor
+            .transaction(async {
+                let owned = self.storage.count_for_user(user_id).await?;
+                if owned >= MAX_SCRIPTS_PER_USER && !self.is_admin(user_id).await? {
+                    return Err(ScriptsError::QuotaExceeded(format!(
+                        "user {user_id} already owns {owned} scripts, the most a user may"
+                    )));
+                }
 
-        Ok(script)
+                self.storage.insert(&script).await?;
+                Ok(script)
+            })
+            .await
     }
 
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
@@ -300,6 +338,8 @@ impl ScriptsService for DefaultScriptsService {
     }
 
     async fn update(&self, update: UpdateScript) -> Result<Script> {
+        update.validate().map_err(invalid_input)?;
+
         // Read-modify-write in one transaction, so two concurrent updates
         // can't both read the same version and assign the same next one.
         self.transactor
@@ -400,6 +440,7 @@ mod tests {
     use crate::domains::accounts::MockAccountsService;
     use crate::domains::icons::{IconsError, MockIconsService};
     use crate::domains::plans::FakePlan;
+    use crate::domains::scripts::models::{ScriptParameter, ScriptParameterType};
     use crate::domains::scripts::storage_postgres::MockScriptsStorage;
     use crate::domains::scripts::{FakeScript, FakeScriptMetadata, ScriptSettings};
     use crate::domains::users::{FakeUser, MockUsersService, User};
@@ -407,6 +448,7 @@ mod tests {
     use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn creates_a_script_successfully() {
@@ -437,6 +479,11 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(script.last_updated());
+        storage
+            .expect_count_for_user()
+            .with(eq(script.user_id()))
+            .times(1)
+            .return_once(|_| Ok(0));
         storage
             .expect_insert()
             .with(eq(script.clone()))
@@ -496,6 +543,11 @@ mod tests {
             .times(1)
             .return_const(script.last_updated());
         storage
+            .expect_count_for_user()
+            .with(eq(script.user_id()))
+            .times(1)
+            .return_once(|_| Ok(0));
+        storage
             .expect_insert()
             .with(eq(script.clone()))
             .times(1)
@@ -527,6 +579,193 @@ mod tests {
 
         // Asserts
         assert_eq!(created, script);
+    }
+
+    /// A valid scraper for `user_id`, with no icon to look up.
+    fn new_scraper(user_id: Uuid) -> NewScript {
+        NewScript {
+            user_id,
+            name: "Bank".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            is_public: false,
+            icon_id: None,
+            script: "return { run = function() end }".to_string(),
+            settings: ScriptSettings {
+                parameters: Default::default(),
+                allowed_domains: vec!["bank.example".to_string()],
+            },
+            r#type: "scraper".to_string(),
+        }
+    }
+
+    /// A service that may only be used for checks failing before any
+    /// dependency is called.
+    fn untouched_service() -> DefaultScriptsService {
+        DefaultScriptsService::new(
+            Arc::new(MockScriptsStorage::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            Arc::new(FakeTransactor::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn creating_or_updating_an_out_of_bounds_script_fails_with_invalid_input() {
+        let user_id = Uuid::now_v7();
+        let parameter = |key: &str| {
+            HashMap::from([(
+                key.to_string(),
+                ScriptParameter {
+                    label: "Login".to_string(),
+                    placeholder: String::new(),
+                    parameter_type: ScriptParameterType::String,
+                    required: true,
+                    secret: false,
+                },
+            )])
+        };
+        type Mutation = Box<dyn Fn(&mut NewScript)>;
+        let cases: Vec<(&str, Mutation)> = vec![
+            ("empty name", Box::new(|s| s.name.clear())),
+            ("long name", Box::new(|s| s.name = "a".repeat(129))),
+            (
+                "long description",
+                Box::new(|s| s.description = "a".repeat(4097)),
+            ),
+            (
+                "long short description",
+                Box::new(|s| s.short_description = "a".repeat(257)),
+            ),
+            ("empty source", Box::new(|s| s.script.clear())),
+            (
+                "huge source",
+                Box::new(|s| s.script = "-".repeat(super::super::models::MAX_SCRIPT_LEN + 1)),
+            ),
+            (
+                "too many domains",
+                Box::new(|s| s.settings.allowed_domains = vec!["a.example".to_string(); 33]),
+            ),
+            (
+                "malformed domain",
+                Box::new(|s| s.settings.allowed_domains = vec!["evil.example/path".to_string()]),
+            ),
+            (
+                "malformed parameter key",
+                Box::new(move |s| s.settings.parameters = parameter("user name")),
+            ),
+        ];
+
+        for (case, mutate) in cases {
+            let mut script = new_scraper(user_id);
+            mutate(&mut script);
+            let update = UpdateScript {
+                id: Uuid::now_v7(),
+                user_id,
+                name: script.name.clone(),
+                description: script.description.clone(),
+                short_description: script.short_description.clone(),
+                is_public: false,
+                icon_id: None,
+                script: script.script.clone(),
+                settings: script.settings.clone(),
+                r#type: script.r#type.clone(),
+            };
+
+            let created = untouched_service().create(script).await;
+            let updated = untouched_service().update(update).await;
+
+            assert!(
+                matches!(created, Err(ScriptsError::InvalidInput(_))),
+                "create: {case}"
+            );
+            assert!(
+                matches!(updated, Err(ScriptsError::InvalidInput(_))),
+                "update: {case}"
+            );
+        }
+    }
+
+    /// A service creating a script for a user already owning `owned`, whose
+    /// role reads as `role` if it's looked up at all.
+    fn creating_service_at(
+        owned: u64,
+        role: Option<Role>,
+        inserts: bool,
+    ) -> (DefaultScriptsService, Arc<FakeTransactor>) {
+        let mut storage = MockScriptsStorage::new();
+        storage
+            .expect_count_for_user()
+            .times(1)
+            .return_once(move |_| Ok(owned));
+        if inserts {
+            storage.expect_insert().times(1).return_once(|_| Ok(()));
+        }
+        let mut users = MockUsersService::new();
+        if let Some(role) = role {
+            users
+                .expect_fetch_by_id()
+                .times(1)
+                .return_once(move |input| {
+                    Ok(Some(
+                        FakeUser::new()
+                            .with_id(input.user_id)
+                            .with_role(role)
+                            .build(),
+                    ))
+                });
+        }
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider.expect_generate().return_const(Uuid::now_v7());
+        let mut clock_provider = MockClockProvider::new();
+        clock_provider
+            .expect_now()
+            .return_const(crate::testing::random_past_time());
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let service = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(users),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+            transactor.clone(),
+        );
+        (service, transactor)
+    }
+
+    #[tokio::test]
+    async fn a_user_below_the_script_limit_creates_one_without_its_role_being_read() {
+        let (service, transactor) = creating_service_at(MAX_SCRIPTS_PER_USER - 1, None, true);
+
+        service.create(new_scraper(Uuid::now_v7())).await.unwrap();
+
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_at_the_script_limit_fails_with_quota_exceeded() {
+        let (service, transactor) =
+            creating_service_at(MAX_SCRIPTS_PER_USER, Some(Role::User), false);
+
+        let err = service
+            .create(new_scraper(Uuid::now_v7()))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ScriptsError::QuotaExceeded(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_admin_isnt_bound_by_the_script_limit() {
+        let (service, _) = creating_service_at(MAX_SCRIPTS_PER_USER + 40, Some(Role::Admin), true);
+
+        service.create(new_scraper(Uuid::now_v7())).await.unwrap();
     }
 
     #[tokio::test]

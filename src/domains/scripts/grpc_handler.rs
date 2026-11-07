@@ -65,6 +65,7 @@ impl ScriptsServiceTrait for GrpcService {
             .await
             .map_err(|err| match err {
                 ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
+                ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
                 err => {
                     tracing::error!(error = %err, "failed to create script");
                     Status::internal("failed to create script")
@@ -658,6 +659,65 @@ mod tests {
 
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].icon_id, icon_id);
+    }
+
+    #[tokio::test]
+    async fn creating_an_oversized_script_is_invalid_argument() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let mut request = Request::new(CreateScriptRequest {
+            name: "Huge".to_string(),
+            is_public: false,
+            icon_id: String::new(),
+            script: "-".repeat(256 * 1024 + 1),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: Default::default(),
+        });
+        request.extensions_mut().insert(session);
+
+        let status = grpc.create_script(request).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn creating_more_scripts_than_a_user_may_own_is_resource_exhausted() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        // Already at the limit, inserted directly to keep the test quick.
+        for _ in 0..crate::domains::scripts::MAX_SCRIPTS_PER_USER {
+            sqlx::query(
+                "INSERT INTO scripts (id, user_id, version, script, last_updated) VALUES ($1, $2, 1, 'echo', 1700000000)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(session.user_id())
+            .execute(&*pool)
+            .await
+            .unwrap();
+        }
+
+        let mut request = Request::new(CreateScriptRequest {
+            name: "One too many".to_string(),
+            is_public: false,
+            icon_id: String::new(),
+            script: "echo hello".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "parser".to_string(),
+            parameters: Default::default(),
+        });
+        request.extensions_mut().insert(session);
+
+        let status = grpc.create_script(request).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
     }
 
     #[tokio::test]

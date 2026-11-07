@@ -8,6 +8,11 @@ package scripts.v1;
 // scripts can be marked public and shared between users.
 service ScriptsService {
   // Creates a new script owned by the authenticated user, at version 1.
+  // Fails with INVALID_ARGUMENT if a field is out of bounds (name 1-128
+  // characters, description up to 4096, short description up to 256, source
+  // 1 byte to 256 KiB, up to 32 allowed host names and 32 parameters keyed by
+  // letters, digits, '_' or '-'), and RESOURCE_EXHAUSTED if a user who isn't
+  // an admin already owns 50 scripts. UpdateScript checks the same bounds.
   rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
 
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
