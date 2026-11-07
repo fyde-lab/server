@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -64,7 +65,25 @@ fn recovery_verifier(recovery_auth_key: &[u8]) -> Vec<u8> {
 struct PendingLogin {
     username: String,
     opaque_state: Vec<u8>,
+    /// When `start_login` created it: a monotonic instant rather than the
+    /// injected clock, since the entry only ever lives in this process's
+    /// memory and must not outlive [`PENDING_LOGIN_TTL`] when the wall
+    /// clock jumps.
+    started_at: Instant,
 }
+
+/// How long a `start_login` waits for its `finish_login`. The client only
+/// runs its key stretching (Argon2id, 64 MiB) in between, so a few seconds
+/// on a slow phone; anything older is abandoned.
+const PENDING_LOGIN_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// The most logins waiting for their `finish_login` at once. `start_login`
+/// is unauthenticated, so without a bound a client looping on it grows the
+/// map until the process runs out of memory. At the bound the oldest is
+/// evicted rather than the new one refused, so a flood can't lock every
+/// user out for a whole [`PENDING_LOGIN_TTL`]: it would have to outpace a
+/// real user's few seconds between their two calls.
+const MAX_PENDING_LOGINS: usize = 10_000;
 
 /// The default [`UsersService`] implementation: drives the server side of
 /// the OPAQUE registration/login exchange through an injected
@@ -82,6 +101,10 @@ pub struct DefaultUsersService {
     errors_service: Arc<dyn ErrorsService>,
     transactor: Arc<dyn Transactor>,
     pending_logins: Mutex<HashMap<String, PendingLogin>>,
+    /// [`PENDING_LOGIN_TTL`] and [`MAX_PENDING_LOGINS`], overridable by
+    /// tests.
+    pending_login_ttl: Duration,
+    max_pending_logins: usize,
 }
 
 impl DefaultUsersService {
@@ -107,7 +130,42 @@ impl DefaultUsersService {
             errors_service,
             transactor,
             pending_logins: Mutex::new(HashMap::new()),
+            pending_login_ttl: PENDING_LOGIN_TTL,
+            max_pending_logins: MAX_PENDING_LOGINS,
         }
+    }
+
+    /// Overrides [`PENDING_LOGIN_TTL`] and [`MAX_PENDING_LOGINS`].
+    #[cfg(test)]
+    fn with_pending_login_limits(mut self, ttl: Duration, max: usize) -> Self {
+        self.pending_login_ttl = ttl;
+        self.max_pending_logins = max;
+        self
+    }
+
+    /// Stores `login` under `login_id`, first dropping every expired
+    /// pending login, then the oldest ones while the map is still full.
+    fn add_pending_login(&self, login_id: String, login: PendingLogin) {
+        let mut pending = self.pending_logins.lock().unwrap();
+        let ttl = self.pending_login_ttl;
+        pending.retain(|_, login| login.started_at.elapsed() < ttl);
+        while pending.len() >= self.max_pending_logins {
+            let oldest = pending
+                .iter()
+                .min_by_key(|(_, login)| login.started_at)
+                .map(|(id, _)| id.clone());
+            let Some(oldest) = oldest else { break };
+            pending.remove(&oldest);
+        }
+        pending.insert(login_id, login);
+    }
+
+    /// Takes the pending login stored under `login_id` (single-use: it's
+    /// gone whatever happens next), or `None` if there's none or it has
+    /// expired.
+    fn take_pending_login(&self, login_id: &str) -> Option<PendingLogin> {
+        let login = self.pending_logins.lock().unwrap().remove(login_id)?;
+        (login.started_at.elapsed() < self.pending_login_ttl).then_some(login)
     }
 
     /// Checks `recovery_auth_key` against `username`'s recovery key,
@@ -280,11 +338,12 @@ impl UsersService for DefaultUsersService {
             .map_err(|err| UsersError::Storage(format!("failed to start login: {err}")))?;
 
         let login_id = self.uuid_provider.generate().to_string();
-        self.pending_logins.lock().unwrap().insert(
+        self.add_pending_login(
             login_id.clone(),
             PendingLogin {
                 username,
                 opaque_state,
+                started_at: Instant::now(),
             },
         );
 
@@ -301,10 +360,7 @@ impl UsersService for DefaultUsersService {
         } = input;
 
         let pending = self
-            .pending_logins
-            .lock()
-            .unwrap()
-            .remove(&login_id)
+            .take_pending_login(&login_id)
             .ok_or(UsersError::InvalidCredentials)?;
 
         self.opaque
@@ -1385,6 +1441,93 @@ mod tests {
         .await
         .unwrap_err();
 
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    /// A service whose `start_login` answers for an unknown username, with
+    /// a fresh `login_id` each time.
+    fn starting_service(ttl: Duration, max: usize) -> DefaultUsersService {
+        let mut storage = MockUsersStorage::new();
+        storage.expect_fetch_by_username().returning(|_| Ok(None));
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider
+            .expect_generate()
+            .returning(uuid::Uuid::now_v7);
+        let mut opaque = MockOpaqueServer::new();
+        opaque
+            .expect_login_start()
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        // No `expect_login_finish()`: an expired or evicted login must never
+        // reach the OPAQUE server.
+
+        service(
+            storage,
+            uuid_provider,
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        )
+        .with_pending_login_limits(ttl, max)
+    }
+
+    async fn start(service: &DefaultUsersService) -> String {
+        service
+            .start_login(StartLogin {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn finish(service: &DefaultUsersService, login_id: String) -> Result<LoginOutcome> {
+        service
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: b"the-upload".to_vec(),
+                device_name: "device".to_string(),
+                replace_session_id: None,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn finish_login_rejects_an_expired_login_id() {
+        let service = starting_service(Duration::ZERO, MAX_PENDING_LOGINS);
+        let login_id = start(&service).await;
+
+        let err = finish(&service, login_id).await.unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+        assert!(service.pending_logins.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_login_drops_expired_pending_logins() {
+        let service = starting_service(Duration::ZERO, MAX_PENDING_LOGINS);
+        for _ in 0..3 {
+            start(&service).await;
+        }
+
+        // Only the one just started is left.
+        assert_eq!(service.pending_logins.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_login_evicts_the_oldest_pending_login_once_full() {
+        let service = starting_service(PENDING_LOGIN_TTL, 2);
+        let first = start(&service).await;
+        let second = start(&service).await;
+        let third = start(&service).await;
+
+        {
+            let pending = service.pending_logins.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            assert!(pending.contains_key(&second) && pending.contains_key(&third));
+        }
+        let err = finish(&service, first).await.unwrap_err();
         assert!(matches!(err, UsersError::InvalidCredentials));
     }
 
