@@ -28,7 +28,7 @@ pub enum ErrorType {
     /// `UsersError::InvalidCredentials`, `OpaqueError::InvalidLogin`.
     Unauthorized,
     /// The caller is authenticated but not allowed to perform this
-    /// operation, e.g. `ScriptsError::Forbidden`.
+    /// operation.
     Forbidden,
     /// The request conflicts with existing state, e.g.
     /// `UsersError::UsernameTaken`.

@@ -11,6 +11,9 @@ pub struct Session {
     pub(super) user_id: Uuid,
     /// A user-facing label for the device, e.g. "Pierre's iPhone".
     pub(super) name: String,
+    /// The token itself for a session just created or fetched by its token;
+    /// for one listed (`list_*`), the digest the database keeps in its place
+    /// (see [`super::token_digest`]), which authenticates nothing.
     pub(super) token: String,
     pub(super) created_at: SystemTime,
 }
