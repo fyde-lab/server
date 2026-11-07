@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use uuid::Uuid;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
+use crate::domains::scripts::ScriptParameter;
 use crate::domains::sessions::Session;
 use crate::domains::users::{Role, User};
 
@@ -18,6 +21,88 @@ const MAX_OFFSET: u64 = i64::MAX as u64;
 const MAX_USERNAME_FILTER_LEN: u64 = 32;
 
 const MAX_PLAN_ID_LEN: u64 = 64;
+
+const MAX_SCRIPT_NAME_LEN: u64 = 128;
+const MAX_SCRIPT_DESCRIPTION_LEN: u64 = 4096;
+const MAX_SCRIPT_SHORT_DESCRIPTION_LEN: u64 = 256;
+/// The largest a script's source can be, in bytes (1 MiB).
+const MAX_SCRIPT_SOURCE_SIZE: usize = 1024 * 1024;
+/// `scripts` checks the type is a known one; this only bounds its length.
+const MAX_SCRIPT_TYPE_LEN: u64 = 32;
+const MAX_ALLOWED_DOMAINS: usize = 64;
+/// The longest a DNS name can be.
+const MAX_DOMAIN_LEN: usize = 253;
+const MAX_PARAMETERS: usize = 64;
+const MAX_PARAMETER_KEY_LEN: usize = 64;
+const MAX_PARAMETER_LABEL_LEN: usize = 128;
+const MAX_PARAMETER_PLACEHOLDER_LEN: usize = 256;
+
+fn invalid(code: &'static str, message: String) -> ValidationError {
+    ValidationError::new(code).with_message(message.into())
+}
+
+fn script_source_size(script: &str) -> Result<(), ValidationError> {
+    if script.is_empty() || script.len() > MAX_SCRIPT_SOURCE_SIZE {
+        return Err(invalid(
+            "length",
+            format!("must be from 1 to {MAX_SCRIPT_SOURCE_SIZE} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn allowed_domains_bounds(domains: &[String]) -> Result<(), ValidationError> {
+    if domains.len() > MAX_ALLOWED_DOMAINS {
+        return Err(invalid(
+            "length",
+            format!("must hold at most {MAX_ALLOWED_DOMAINS} domains"),
+        ));
+    }
+    if domains
+        .iter()
+        .any(|domain| domain.is_empty() || domain.chars().count() > MAX_DOMAIN_LEN)
+    {
+        return Err(invalid(
+            "length",
+            format!("each domain must be from 1 to {MAX_DOMAIN_LEN} characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn parameters_bounds(parameters: &HashMap<String, ScriptParameter>) -> Result<(), ValidationError> {
+    if parameters.len() > MAX_PARAMETERS {
+        return Err(invalid(
+            "length",
+            format!("must hold at most {MAX_PARAMETERS} parameters"),
+        ));
+    }
+    for (key, parameter) in parameters {
+        if key.is_empty() || key.chars().count() > MAX_PARAMETER_KEY_LEN {
+            return Err(invalid(
+                "length",
+                format!("each name must be from 1 to {MAX_PARAMETER_KEY_LEN} characters"),
+            ));
+        }
+        if parameter.label.is_empty() || parameter.label.chars().count() > MAX_PARAMETER_LABEL_LEN {
+            return Err(invalid(
+                "length",
+                format!(
+                    "the label of {key:?} must be from 1 to {MAX_PARAMETER_LABEL_LEN} characters"
+                ),
+            ));
+        }
+        if parameter.placeholder.chars().count() > MAX_PARAMETER_PLACEHOLDER_LEN {
+            return Err(invalid(
+                "length",
+                format!(
+                    "the placeholder of {key:?} must be at most {MAX_PARAMETER_PLACEHOLDER_LEN} characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Input to [`super::AdminService::list_users`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
@@ -97,6 +182,60 @@ pub struct SetScriptVisibility {
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct DeleteScript {
     pub script_id: Uuid,
+}
+
+/// A script's content and metadata, as [`super::AdminService::create_script`]
+/// and [`super::AdminService::update_script`] write them.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ScriptContent {
+    #[validate(length(min = 1, max = MAX_SCRIPT_NAME_LEN))]
+    pub name: String,
+    #[validate(length(max = MAX_SCRIPT_DESCRIPTION_LEN))]
+    pub description: String,
+    #[validate(length(max = MAX_SCRIPT_SHORT_DESCRIPTION_LEN))]
+    pub short_description: String,
+    pub is_public: bool,
+    /// An icon created beforehand, which `scripts` checks exists.
+    pub icon_id: Option<Uuid>,
+    /// The script's source.
+    #[validate(custom(function = "script_source_size"))]
+    pub script: String,
+    #[validate(custom(function = "allowed_domains_bounds"))]
+    pub allowed_domains: Vec<String>,
+    /// Keyed by the parameter's machine name.
+    #[validate(custom(function = "parameters_bounds"))]
+    pub parameters: HashMap<String, ScriptParameter>,
+    /// `"scraper"` or `"parser"`, which `scripts` checks.
+    #[validate(length(min = 1, max = MAX_SCRIPT_TYPE_LEN))]
+    pub script_type: String,
+}
+
+/// Input to [`super::AdminService::create_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct CreateScript {
+    /// The admin creating the script, its owner, from its authenticated
+    /// session — never a request field.
+    pub actor_id: Uuid,
+    #[validate(nested)]
+    pub content: ScriptContent,
+}
+
+/// Input to [`super::AdminService::update_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct UpdateScript {
+    pub script_id: Uuid,
+    #[validate(nested)]
+    pub content: ScriptContent,
+}
+
+/// Input to [`super::AdminService::create_icon`]. `icons` bounds the
+/// content's size itself.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct CreateIcon {
+    /// The admin creating the icon, from its authenticated session — never
+    /// a request field.
+    pub actor_id: Uuid,
+    pub content: Vec<u8>,
 }
 
 /// Server-wide counters, returned by [`super::AdminService::stats`].

@@ -187,6 +187,7 @@ pub(crate) async fn serve_with_limits(
         plans_service,
         sessions_service.clone(),
         scripts_service.clone(),
+        icons_service.clone(),
         changelog_service.clone(),
         attributes_service.clone(),
         transactor,

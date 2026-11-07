@@ -7,9 +7,10 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
 /// The most connections a pool from [`connect`] opens at once. Units of
-/// work are serialized against each other regardless of this (see
-/// `PostgresTransactor`), so it only bounds how many plain, out-of-
-/// transaction storage calls run concurrently.
+/// work are serialized against each other regardless of this, and only the
+/// one running holds a connection (see `PostgresTransactor`), so it only
+/// bounds how many plain, out-of-transaction storage calls run
+/// concurrently.
 const MAX_CONNECTIONS: u32 = 10;
 
 /// The environment variable [`TestDatabase::create`] reads the server to

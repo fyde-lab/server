@@ -310,10 +310,6 @@ impl ScriptsService for DefaultScriptsService {
                     .await?
                     .ok_or(ScriptsError::NotFound)?;
 
-                if existing.user_id != update.user_id {
-                    return Err(ScriptsError::Forbidden);
-                }
-
                 validate_script_type(&update.r#type)?;
                 self.validate_icon_id(update.icon_id).await?;
 
@@ -1134,7 +1130,6 @@ mod tests {
         )
         .update(UpdateScript {
             id: existing.id(),
-            user_id: existing.user_id(),
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
@@ -1183,7 +1178,6 @@ mod tests {
         )
         .update(UpdateScript {
             id,
-            user_id: Uuid::now_v7(),
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),
@@ -1198,56 +1192,6 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, ScriptsError::NotFound));
-    }
-
-    #[tokio::test]
-    async fn updating_a_script_owned_by_another_user_fails_with_forbidden() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
-        let existing = FakeScript::new().build();
-        let other_user_id = Uuid::now_v7();
-
-        // Mocks
-        let returned_existing = existing.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(existing.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_existing)));
-
-        // Run
-        let transactor = Arc::new(FakeTransactor::new());
-        let err = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            transactor.clone(),
-        )
-        .update(UpdateScript {
-            id: existing.id(),
-            user_id: other_user_id,
-            name: "New Name".to_string(),
-            description: "New description".to_string(),
-            short_description: "New short description".to_string(),
-            is_public: false,
-            icon_id: None,
-            script: "echo updated".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: "parser".to_string(),
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
-        assert!(matches!(err, ScriptsError::Forbidden));
     }
 
     #[tokio::test]
@@ -1350,7 +1294,6 @@ mod tests {
         )
         .update(UpdateScript {
             id: existing.id(),
-            user_id: existing.user_id(),
             name: "New Name".to_string(),
             description: "New description".to_string(),
             short_description: "New short description".to_string(),

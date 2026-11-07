@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{CreateIcon, FetchIcon, Icon, IconsError, IconsService};
+use super::{FetchIcon, Icon, IconsError, IconsService};
 use crate::tools::auth;
 
 pub mod proto {
@@ -11,11 +11,12 @@ pub mod proto {
 }
 
 use proto::{
-    CreateIconRequest, CreateIconResponse, FetchIconRequest, FetchIconResponse,
+    FetchIconRequest, FetchIconResponse,
     icons_service_server::{IconsService as IconsServiceTrait, IconsServiceServer},
 };
 
-/// Builds the gRPC server for the icons API. `service` is the sole
+/// Builds the gRPC server for the icons API, which only reads icons: admins
+/// create them, through `admin.v1.AdminService`. `service` is the sole
 /// dependency: authentication is handled once for every RPC, in every
 /// domain, by the `tools::auth::AuthLayer` middleware wired into the
 /// transport server in `lib.rs` — not here.
@@ -29,35 +30,6 @@ struct GrpcService {
 
 #[tonic::async_trait]
 impl IconsServiceTrait for GrpcService {
-    /// Stores an icon created by the authenticated user, or returns the
-    /// existing one with the same content.
-    async fn create_icon(
-        &self,
-        request: Request<CreateIconRequest>,
-    ) -> Result<Response<CreateIconResponse>, Status> {
-        let user_id = auth::session(&request)?.user_id();
-        let request = request.into_inner();
-
-        let icon = self
-            .service
-            .create(CreateIcon {
-                content: request.content,
-                created_by: user_id,
-            })
-            .await
-            .map_err(|err| match err {
-                IconsError::InvalidInput(message) => Status::invalid_argument(message),
-                err => {
-                    tracing::error!(error = %err, %user_id, "failed to create icon");
-                    Status::internal("failed to create icon")
-                }
-            })?;
-
-        Ok(Response::new(CreateIconResponse {
-            icon: Some(icon.into()),
-        }))
-    }
-
     /// Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
     /// exist.
     async fn fetch_icon(
@@ -101,8 +73,8 @@ impl From<Icon> for proto::Icon {
 
 #[cfg(test)]
 mod tests {
-    use super::super::models::MAX_ICON_SIZE;
     use super::*;
+    use crate::domains::icons::CreateIcon;
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::sessions::{FakeSession, Session};
     use crate::tools::clock::DefaultClockProvider;
@@ -130,12 +102,6 @@ mod tests {
         session
     }
 
-    fn create_request(session: &Session, content: Vec<u8>) -> Request<CreateIconRequest> {
-        let mut request = Request::new(CreateIconRequest { content });
-        request.extensions_mut().insert(session.clone());
-        request
-    }
-
     fn fetch_request(session: &Session, id: &str) -> Request<FetchIconRequest> {
         let mut request = Request::new(FetchIconRequest { id: id.to_string() });
         request.extensions_mut().insert(session.clone());
@@ -147,13 +113,15 @@ mod tests {
         let (grpc, pool) = grpc_service().await;
         let session = session(&pool).await;
 
-        let created = grpc
-            .create_icon(create_request(&session, vec![1, 2, 3]))
+        let created: proto::Icon = grpc
+            .service
+            .create(CreateIcon {
+                content: vec![1, 2, 3],
+                created_by: session.user_id(),
+            })
             .await
             .unwrap()
-            .into_inner()
-            .icon
-            .unwrap();
+            .into();
         let fetched = grpc
             .fetch_icon(fetch_request(&session, &created.id))
             .await
@@ -165,79 +133,6 @@ mod tests {
         assert!(Uuid::parse_str(&created.id).is_ok());
         assert_eq!(created.content, vec![1, 2, 3]);
         assert_eq!(fetched, created);
-    }
-
-    #[tokio::test]
-    async fn records_the_authenticated_user_as_the_icons_creator() {
-        let (grpc, pool) = grpc_service().await;
-        let session = session(&pool).await;
-
-        let created = grpc
-            .create_icon(create_request(&session, vec![1, 2, 3]))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon
-            .unwrap();
-        // Storing the same content again from another user keeps the
-        // original creator.
-        grpc.create_icon(create_request(&self::session(&pool).await, vec![1, 2, 3]))
-            .await
-            .unwrap();
-
-        let created_by: Uuid = sqlx::query_scalar("SELECT created_by FROM icons WHERE id = $1")
-            .bind(Uuid::parse_str(&created.id).unwrap())
-            .fetch_one(&*pool)
-            .await
-            .unwrap();
-        assert_eq!(created_by, session.user_id());
-    }
-
-    #[tokio::test]
-    async fn creating_the_same_icon_twice_returns_the_same_id() {
-        let (grpc, pool) = grpc_service().await;
-        let session = session(&pool).await;
-        let other_session = self::session(&pool).await;
-
-        let first = grpc
-            .create_icon(create_request(&session, vec![1, 2, 3]))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon
-            .unwrap();
-        let second = grpc
-            .create_icon(create_request(&other_session, vec![1, 2, 3]))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon
-            .unwrap();
-        let other = grpc
-            .create_icon(create_request(&session, vec![4, 5, 6]))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon
-            .unwrap();
-
-        assert_eq!(second.id, first.id);
-        assert_ne!(other.id, first.id);
-    }
-
-    #[tokio::test]
-    async fn creating_an_empty_or_too_large_icon_fails_with_invalid_argument() {
-        let (grpc, pool) = grpc_service().await;
-        let session = session(&pool).await;
-
-        for content in [vec![], vec![0; MAX_ICON_SIZE as usize + 1]] {
-            let status = grpc
-                .create_icon(create_request(&session, content))
-                .await
-                .unwrap_err();
-
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        }
     }
 
     #[tokio::test]
@@ -267,12 +162,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn creating_an_icon_without_a_session_fails_with_unauthenticated() {
+    async fn fetching_an_icon_without_a_session_fails_with_unauthenticated() {
         let (grpc, _pool) = grpc_service().await;
 
         let status = grpc
-            .create_icon(Request::new(CreateIconRequest {
-                content: vec![1, 2, 3],
+            .fetch_icon(Request::new(FetchIconRequest {
+                id: Uuid::now_v7().to_string(),
             }))
             .await
             .unwrap_err();

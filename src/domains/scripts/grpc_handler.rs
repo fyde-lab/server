@@ -6,8 +6,7 @@ use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
 use super::{
-    ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptSettings,
-    ScriptsError, ScriptsService, UpdateScript,
+    ListPublicScripts, ListUserScripts, Script, ScriptMetadata, ScriptsError, ScriptsService,
 };
 use crate::tools::auth;
 
@@ -16,10 +15,9 @@ pub mod proto {
 }
 
 use proto::{
-    CreateScriptRequest, CreateScriptResponse, DisableScriptRequest, DisableScriptResponse,
-    EnableScriptRequest, EnableScriptResponse, FetchScriptRequest, FetchScriptResponse,
-    ListPublicScriptsRequest, ListPublicScriptsResponse, ListUserScriptsRequest,
-    ListUserScriptsResponse, UpdateScriptRequest, UpdateScriptResponse,
+    DisableScriptRequest, DisableScriptResponse, EnableScriptRequest, EnableScriptResponse,
+    FetchScriptRequest, FetchScriptResponse, ListPublicScriptsRequest, ListPublicScriptsResponse,
+    ListUserScriptsRequest, ListUserScriptsResponse,
     scripts_service_server::{ScriptsService as ScriptsServiceTrait, ScriptsServiceServer},
 };
 
@@ -37,45 +35,6 @@ struct GrpcService {
 
 #[tonic::async_trait]
 impl ScriptsServiceTrait for GrpcService {
-    /// Creates a new script owned by the authenticated user, at version 1.
-    async fn create_script(
-        &self,
-        request: Request<CreateScriptRequest>,
-    ) -> Result<Response<CreateScriptResponse>, Status> {
-        let user_id = auth::session(&request)?.user_id();
-        let request = request.into_inner();
-        let icon_id = parse_optional_uuid("icon_id", &request.icon_id)?;
-
-        let script = self
-            .service
-            .create(NewScript {
-                user_id,
-                name: request.name,
-                description: request.description,
-                short_description: request.short_description,
-                is_public: request.is_public,
-                icon_id,
-                script: request.script,
-                settings: ScriptSettings {
-                    parameters: parameters_into_domain(request.parameters),
-                    allowed_domains: request.allowed_domains,
-                },
-                r#type: request.r#type,
-            })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
-                err => {
-                    tracing::error!(error = %err, "failed to create script");
-                    Status::internal("failed to create script")
-                }
-            })?;
-
-        Ok(Response::new(CreateScriptResponse {
-            script: Some(script.into()),
-        }))
-    }
-
     /// Fetches the script matching `id`. Fails with NOT_FOUND if it
     /// doesn't exist.
     async fn fetch_script(
@@ -147,53 +106,6 @@ impl ScriptsServiceTrait for GrpcService {
         Ok(Response::new(DisableScriptResponse {}))
     }
 
-    /// Updates a script owned by the authenticated user, incrementing its
-    /// version. Fails with NOT_FOUND if it doesn't exist, and
-    /// PERMISSION_DENIED if the authenticated user isn't its owner.
-    async fn update_script(
-        &self,
-        request: Request<UpdateScriptRequest>,
-    ) -> Result<Response<UpdateScriptResponse>, Status> {
-        let user_id = auth::session(&request)?.user_id();
-        let request = request.into_inner();
-        let id = parse_uuid("id", &request.id)?;
-        let icon_id = parse_optional_uuid("icon_id", &request.icon_id)?;
-
-        let script = self
-            .service
-            .update(UpdateScript {
-                id,
-                user_id,
-                name: request.name,
-                description: request.description,
-                short_description: request.short_description,
-                is_public: request.is_public,
-                icon_id,
-                script: request.script,
-                settings: ScriptSettings {
-                    parameters: parameters_into_domain(request.parameters),
-                    allowed_domains: request.allowed_domains,
-                },
-                r#type: request.r#type,
-            })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::NotFound => Status::not_found("script not found"),
-                ScriptsError::Forbidden => {
-                    Status::permission_denied("user is not the owner of this script")
-                }
-                ScriptsError::InvalidInput(message) => Status::invalid_argument(message),
-                err @ (ScriptsError::Storage(_) | ScriptsError::QuotaExceeded(_)) => {
-                    tracing::error!(error = %err, script_id = %id, "failed to update script");
-                    Status::internal("failed to update script")
-                }
-            })?;
-
-        Ok(Response::new(UpdateScriptResponse {
-            script: Some(script.into()),
-        }))
-    }
-
     /// Lists the metadata of the scripts currently enabled for the
     /// authenticated user, a page at a time.
     async fn list_user_scripts(
@@ -262,16 +174,6 @@ fn parse_uuid(field: &str, value: &str) -> Result<Uuid, Status> {
         .map_err(|err| Status::invalid_argument(format!("invalid {field}: {err}")))
 }
 
-/// Like [`parse_uuid`], but an empty `value` (an unset optional field)
-/// reads as `None`.
-fn parse_optional_uuid(field: &str, value: &str) -> Result<Option<Uuid>, Status> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-
-    parse_uuid(field, value).map(Some)
-}
-
 impl From<Script> for proto::Script {
     fn from(script: Script) -> Self {
         let last_updated = script
@@ -327,34 +229,6 @@ impl From<ScriptMetadata> for proto::ScriptMetadata {
     }
 }
 
-/// Converts a request's proto parameters into the domain's. An unspecified
-/// (or unknown) type reads as a string, the most permissive form control,
-/// rather than failing the whole request.
-fn parameters_into_domain(
-    parameters: HashMap<String, proto::ScriptParameter>,
-) -> HashMap<String, ScriptParameter> {
-    parameters
-        .into_iter()
-        .map(|(key, parameter)| {
-            let parameter_type = match proto::script_parameter::Type::try_from(parameter.r#type) {
-                Ok(proto::script_parameter::Type::Number) => ScriptParameterType::Number,
-                Ok(proto::script_parameter::Type::Boolean) => ScriptParameterType::Boolean,
-                _ => ScriptParameterType::String,
-            };
-            (
-                key,
-                ScriptParameter {
-                    label: parameter.label,
-                    placeholder: parameter.placeholder,
-                    parameter_type,
-                    required: parameter.required,
-                    secret: parameter.secret,
-                },
-            )
-        })
-        .collect()
-}
-
 fn parameters_into_proto(
     parameters: &HashMap<String, ScriptParameter>,
 ) -> HashMap<String, proto::ScriptParameter> {
@@ -386,7 +260,9 @@ mod tests {
     use crate::domains::accounts::{DefaultAccountsService, PostgresAccountsStorage};
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
-    use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
+    use crate::domains::scripts::{
+        DefaultScriptsService, NewScript, PostgresScriptsStorage, ScriptSettings,
+    };
     use crate::domains::sessions::FakeSession;
     use crate::domains::users::{FakeUser, MockUsersService};
     use crate::tools::clock::DefaultClockProvider;
@@ -446,8 +322,8 @@ mod tests {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 
-    /// Inserts a fixture icon, returning its id as a request carries it.
-    async fn insert_icon(pool: &sqlx::PgPool) -> String {
+    /// Inserts a fixture icon, returning its id.
+    async fn insert_icon(pool: &sqlx::PgPool) -> Uuid {
         let id = Uuid::now_v7();
         let created_by = Uuid::now_v7();
         crate::testing::insert_fixture_user(pool, created_by).await;
@@ -461,149 +337,91 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        id.to_string()
+        id
     }
 
-    #[tokio::test]
-    async fn creates_a_script_for_the_authenticated_user() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let icon_id = insert_icon(&pool).await;
+    /// Creates a script owned by `owner` straight through the domain
+    /// service — this API has no RPC writing scripts (admins write them,
+    /// through `admin.v1.AdminService`) — returning it as `FetchScript`
+    /// would.
+    async fn create_script(
+        grpc: &GrpcService,
+        owner: Uuid,
+        name: &str,
+        is_public: bool,
+        icon_id: Option<Uuid>,
+        parameters: HashMap<String, ScriptParameter>,
+    ) -> proto::Script {
+        grpc.service
+            .create(NewScript {
+                user_id: owner,
+                name: name.to_string(),
+                description: String::new(),
+                short_description: String::new(),
+                is_public,
+                icon_id,
+                script: "echo hello".to_string(),
+                settings: ScriptSettings {
+                    parameters,
+                    allowed_domains: vec!["example.com".to_string()],
+                },
+                r#type: "parser".to_string(),
+            })
+            .await
+            .unwrap()
+            .into()
+    }
 
-        let mut request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: true,
-            icon_id: icon_id.clone(),
-            script: "echo hello".to_string(),
-            description: "Does something useful".to_string(),
-            short_description: "Does something".to_string(),
-            allowed_domains: vec!["example.com".to_string()],
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
+    fn authorized<T>(message: T, session: &crate::domains::sessions::Session) -> Request<T> {
+        let mut request = Request::new(message);
         request.extensions_mut().insert(session.clone());
-
-        let response = grpc.create_script(request).await.unwrap().into_inner();
-        let script = response.script.unwrap();
-
-        assert_eq!(script.name, "My Script");
-        assert!(script.is_public);
-        assert_eq!(script.icon_id, icon_id);
-        assert_eq!(script.version, 1);
-        assert!(Uuid::parse_str(&script.id).is_ok());
-        assert_eq!(script.description, "Does something useful");
-        assert_eq!(script.short_description, "Does something");
-        assert_eq!(script.allowed_domains, vec!["example.com".to_string()]);
+        request
     }
 
     #[tokio::test]
-    async fn keeps_a_scripts_parameters_through_create_and_fetch() {
+    async fn fetches_a_script_with_its_parameters() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
         let parameters = HashMap::from([
             (
                 "username".to_string(),
-                proto::ScriptParameter {
+                ScriptParameter {
                     label: "Identifiant".to_string(),
                     placeholder: "email@example.com".to_string(),
-                    r#type: proto::script_parameter::Type::String as i32,
+                    parameter_type: ScriptParameterType::String,
                     required: true,
                     secret: false,
-                },
-            ),
-            (
-                "password".to_string(),
-                proto::ScriptParameter {
-                    label: "Mot de passe".to_string(),
-                    placeholder: String::new(),
-                    r#type: proto::script_parameter::Type::String as i32,
-                    required: true,
-                    secret: true,
                 },
             ),
             (
                 "retries".to_string(),
-                proto::ScriptParameter {
+                ScriptParameter {
                     label: "Retries".to_string(),
                     placeholder: String::new(),
-                    r#type: proto::script_parameter::Type::Number as i32,
+                    parameter_type: ScriptParameterType::Number,
                     required: false,
-                    secret: false,
+                    secret: true,
                 },
             ),
         ]);
-
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Scraper".to_string(),
-            is_public: true,
-            icon_id: String::new(),
-            script: "return { run = function(parameters) end }".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: vec!["example.com".to_string()],
-            r#type: "scraper".to_string(),
-            parameters: parameters.clone(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        let created = grpc
-            .create_script(create_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        let mut fetch_request = Request::new(FetchScriptRequest {
-            id: created.id.clone(),
-        });
-        fetch_request.extensions_mut().insert(session);
-        let fetched = grpc
-            .fetch_script(fetch_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        assert_eq!(created.parameters, parameters);
-        assert_eq!(fetched.parameters, parameters);
-    }
-
-    #[tokio::test]
-    async fn fetches_an_existing_script() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        let created = grpc
-            .create_script(create_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        let mut fetch_request = Request::new(FetchScriptRequest {
-            id: created.id.clone(),
-        });
-        fetch_request.extensions_mut().insert(session);
+        let created = create_script(
+            &grpc,
+            session.user_id(),
+            "My Script",
+            false,
+            None,
+            parameters,
+        )
+        .await;
 
         let fetched = grpc
-            .fetch_script(fetch_request)
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: created.id.clone(),
+                },
+                &session,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -611,19 +429,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(fetched, created);
+        assert_eq!(
+            fetched.parameters["retries"],
+            proto::ScriptParameter {
+                label: "Retries".to_string(),
+                placeholder: String::new(),
+                r#type: proto::script_parameter::Type::Number as i32,
+                required: false,
+                secret: true,
+            }
+        );
+        assert_eq!(fetched.allowed_domains, vec!["example.com".to_string()]);
     }
 
     #[tokio::test]
     async fn fetching_an_unknown_script_returns_not_found() {
         let (grpc, _pool) = grpc_service().await;
-        let mut request = Request::new(FetchScriptRequest {
-            id: Uuid::now_v7().to_string(),
-        });
-        request.extensions_mut().insert(FakeSession::new().build());
+        let request = authorized(
+            FetchScriptRequest {
+                id: Uuid::now_v7().to_string(),
+            },
+            &FakeSession::new().build(),
+        );
 
         let err = grpc.fetch_script(request).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn fetching_with_a_malformed_id_is_rejected() {
+        let (grpc, _pool) = grpc_service().await;
+        let request = authorized(
+            FetchScriptRequest {
+                id: "not-a-uuid".to_string(),
+            },
+            &FakeSession::new().build(),
+        );
+
+        let err = grpc.fetch_script(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
@@ -632,71 +478,25 @@ mod tests {
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
         let icon_id = insert_icon(&pool).await;
+        create_script(
+            &grpc,
+            session.user_id(),
+            "My Script",
+            true,
+            Some(icon_id),
+            HashMap::new(),
+        )
+        .await;
 
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: true,
-            icon_id: icon_id.clone(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        grpc.create_script(create_request).await.unwrap();
-
-        let mut list_request = Request::new(ListPublicScriptsRequest::default());
-        list_request.extensions_mut().insert(session);
         let scripts = grpc
-            .list_public_scripts(list_request)
+            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
             .await
             .unwrap()
             .into_inner()
             .scripts;
 
         assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0].icon_id, icon_id);
-    }
-
-    #[tokio::test]
-    async fn creating_a_script_with_an_unknown_or_malformed_icon_id_is_rejected() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        for icon_id in [Uuid::now_v7().to_string(), "not-a-uuid".to_string()] {
-            let mut request = Request::new(CreateScriptRequest {
-                name: "My Script".to_string(),
-                is_public: true,
-                icon_id,
-                script: "echo hello".to_string(),
-                description: String::new(),
-                short_description: String::new(),
-                allowed_domains: Vec::new(),
-                r#type: "parser".to_string(),
-                parameters: Default::default(),
-            });
-            request.extensions_mut().insert(session.clone());
-
-            let err = grpc.create_script(request).await.unwrap_err();
-
-            assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        }
-    }
-
-    #[tokio::test]
-    async fn fetching_with_a_malformed_id_is_rejected() {
-        let (grpc, _pool) = grpc_service().await;
-        let mut request = Request::new(FetchScriptRequest {
-            id: "not-a-uuid".to_string(),
-        });
-        request.extensions_mut().insert(FakeSession::new().build());
-
-        let err = grpc.fetch_script(request).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(scripts[0].icon_id, icon_id.to_string());
     }
 
     #[tokio::test]
@@ -704,39 +504,28 @@ mod tests {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
+        let script_id = create_script(
+            &grpc,
+            session.user_id(),
+            "My Script",
+            true,
+            None,
+            HashMap::new(),
+        )
+        .await
+        .id;
 
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        let script_id = grpc
-            .create_script(create_request)
+        grpc.enable_script(authorized(
+            EnableScriptRequest {
+                script_id: script_id.clone(),
+            },
+            &session,
+        ))
+        .await
+        .unwrap();
+        grpc.disable_script(authorized(DisableScriptRequest { script_id }, &session))
             .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap()
-            .id;
-
-        let mut enable_request = Request::new(EnableScriptRequest {
-            script_id: script_id.clone(),
-        });
-        enable_request.extensions_mut().insert(session.clone());
-        grpc.enable_script(enable_request).await.unwrap();
-
-        let mut disable_request = Request::new(DisableScriptRequest {
-            script_id: script_id.clone(),
-        });
-        disable_request.extensions_mut().insert(session);
-        grpc.disable_script(disable_request).await.unwrap();
+            .unwrap();
     }
 
     #[tokio::test]
@@ -747,34 +536,21 @@ mod tests {
 
         let mut script_ids = Vec::new();
         for _ in 0..6 {
-            let mut create_request = Request::new(CreateScriptRequest {
-                name: "My Script".to_string(),
-                is_public: false,
-                icon_id: String::new(),
-                script: "echo hello".to_string(),
-                description: String::new(),
-                short_description: String::new(),
-                allowed_domains: Vec::new(),
-                r#type: "parser".to_string(),
-                parameters: Default::default(),
-            });
-            create_request.extensions_mut().insert(session.clone());
             script_ids.push(
-                grpc.create_script(create_request)
-                    .await
-                    .unwrap()
-                    .into_inner()
-                    .script
-                    .unwrap()
-                    .id,
+                create_script(
+                    &grpc,
+                    session.user_id(),
+                    "My Script",
+                    true,
+                    None,
+                    HashMap::new(),
+                )
+                .await
+                .id,
             );
         }
 
-        let enable = |script_id: String| {
-            let mut request = Request::new(EnableScriptRequest { script_id });
-            request.extensions_mut().insert(session.clone());
-            request
-        };
+        let enable = |script_id: String| authorized(EnableScriptRequest { script_id }, &session);
 
         // The free plan allows 5 enabled scripts.
         for script_id in &script_ids[..5] {
@@ -797,38 +573,27 @@ mod tests {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
+        let script_id = create_script(
+            &grpc,
+            session.user_id(),
+            "My Script",
+            true,
+            None,
+            HashMap::new(),
+        )
+        .await
+        .id;
 
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        let script_id = grpc
-            .create_script(create_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap()
-            .id;
-
-        let mut enable_request = Request::new(EnableScriptRequest {
-            script_id: script_id.clone(),
-        });
-        enable_request.extensions_mut().insert(session.clone());
-        grpc.enable_script(enable_request).await.unwrap();
-
-        let mut list_request = Request::new(ListUserScriptsRequest::default());
-        list_request.extensions_mut().insert(session);
+        grpc.enable_script(authorized(
+            EnableScriptRequest {
+                script_id: script_id.clone(),
+            },
+            &session,
+        ))
+        .await
+        .unwrap();
         let listed = grpc
-            .list_user_scripts(list_request)
+            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
             .await
             .unwrap()
             .into_inner()
@@ -839,49 +604,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_only_the_public_scripts() {
+    async fn listing_scripts_for_a_user_with_none_enabled_returns_empty() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
 
-        let mut public_request = Request::new(CreateScriptRequest {
-            name: "Public Script".to_string(),
-            is_public: true,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        public_request.extensions_mut().insert(session.clone());
-        let public_script = grpc
-            .create_script(public_request)
+        let listed = grpc
+            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
             .await
             .unwrap()
             .into_inner()
-            .script
-            .unwrap();
+            .scripts;
 
-        let mut private_request = Request::new(CreateScriptRequest {
-            name: "Private Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        private_request.extensions_mut().insert(session.clone());
-        grpc.create_script(private_request).await.unwrap();
+        assert!(listed.is_empty());
+    }
 
-        let mut list_request = Request::new(ListPublicScriptsRequest::default());
-        list_request.extensions_mut().insert(session);
+    #[tokio::test]
+    async fn lists_only_the_public_scripts() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        let public_script = create_script(
+            &grpc,
+            session.user_id(),
+            "Public Script",
+            true,
+            None,
+            HashMap::new(),
+        )
+        .await;
+        create_script(
+            &grpc,
+            session.user_id(),
+            "Private Script",
+            false,
+            None,
+            HashMap::new(),
+        )
+        .await;
+
         let listed = grpc
-            .list_public_scripts(list_request)
+            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
             .await
             .unwrap()
             .into_inner()
@@ -896,34 +659,22 @@ mod tests {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
-
         for name in ["First", "Second", "Third"] {
-            let mut create_request = Request::new(CreateScriptRequest {
-                name: name.to_string(),
-                is_public: true,
-                icon_id: String::new(),
-                script: "echo hello".to_string(),
-                description: String::new(),
-                short_description: String::new(),
-                allowed_domains: Vec::new(),
-                r#type: "parser".to_string(),
-                parameters: Default::default(),
-            });
-            create_request.extensions_mut().insert(session.clone());
-            grpc.create_script(create_request).await.unwrap();
+            create_script(&grpc, session.user_id(), name, true, None, HashMap::new()).await;
         }
 
         let mut listed = Vec::new();
         let mut page_token = String::new();
         let mut pages = 0;
         loop {
-            let mut list_request = Request::new(ListPublicScriptsRequest {
-                page_size: 2,
-                page_token,
-            });
-            list_request.extensions_mut().insert(session.clone());
             let page = grpc
-                .list_public_scripts(list_request)
+                .list_public_scripts(authorized(
+                    ListPublicScriptsRequest {
+                        page_size: 2,
+                        page_token,
+                    },
+                    &session,
+                ))
                 .await
                 .unwrap()
                 .into_inner();
@@ -946,12 +697,16 @@ mod tests {
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
 
-        let mut list_request = Request::new(ListPublicScriptsRequest {
-            page_size: 0,
-            page_token: "not-a-token".to_string(),
-        });
-        list_request.extensions_mut().insert(session);
-        let err = grpc.list_public_scripts(list_request).await.unwrap_err();
+        let err = grpc
+            .list_public_scripts(authorized(
+                ListPublicScriptsRequest {
+                    page_size: 0,
+                    page_token: "not-a-token".to_string(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
@@ -962,160 +717,8 @@ mod tests {
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
 
-        let mut list_request = Request::new(ListPublicScriptsRequest::default());
-        list_request.extensions_mut().insert(session);
         let listed = grpc
-            .list_public_scripts(list_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-
-        assert!(listed.is_empty());
-    }
-
-    #[tokio::test]
-    async fn updates_a_script_and_increments_its_version() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let icon_id = insert_icon(&pool).await;
-
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(session.clone());
-        let created = grpc
-            .create_script(create_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        let mut update_request = Request::new(UpdateScriptRequest {
-            id: created.id.clone(),
-            name: "New Name".to_string(),
-            is_public: true,
-            icon_id: icon_id.clone(),
-            script: "echo updated".to_string(),
-            description: "New description".to_string(),
-            short_description: "New short description".to_string(),
-            allowed_domains: vec!["updated.example.com".to_string()],
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        update_request.extensions_mut().insert(session);
-
-        let updated = grpc
-            .update_script(update_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        assert_eq!(updated.id, created.id);
-        assert_eq!(updated.name, "New Name");
-        assert!(updated.is_public);
-        assert_eq!(updated.icon_id, icon_id);
-        assert_eq!(updated.script, "echo updated");
-        assert_eq!(updated.description, "New description");
-        assert_eq!(updated.short_description, "New short description");
-        assert_eq!(
-            updated.allowed_domains,
-            vec!["updated.example.com".to_string()]
-        );
-        assert_eq!(updated.version, 2);
-    }
-
-    #[tokio::test]
-    async fn updating_an_unknown_script_returns_not_found() {
-        let (grpc, _pool) = grpc_service().await;
-        let mut request = Request::new(UpdateScriptRequest {
-            id: Uuid::now_v7().to_string(),
-            name: "New Name".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo updated".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        request.extensions_mut().insert(FakeSession::new().build());
-
-        let err = grpc.update_script(request).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::NotFound);
-    }
-
-    #[tokio::test]
-    async fn updating_a_script_owned_by_another_user_is_forbidden() {
-        let (grpc, pool) = grpc_service().await;
-        let owner = FakeSession::new().build();
-        let other_user = FakeSession::new().build();
-        insert_user(&pool, owner.user_id()).await;
-        insert_user(&pool, other_user.user_id()).await;
-
-        let mut create_request = Request::new(CreateScriptRequest {
-            name: "My Script".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo hello".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        create_request.extensions_mut().insert(owner);
-        let created = grpc
-            .create_script(create_request)
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        let mut update_request = Request::new(UpdateScriptRequest {
-            id: created.id.clone(),
-            name: "New Name".to_string(),
-            is_public: false,
-            icon_id: String::new(),
-            script: "echo updated".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            allowed_domains: Vec::new(),
-            r#type: "parser".to_string(),
-            parameters: Default::default(),
-        });
-        update_request.extensions_mut().insert(other_user);
-
-        let err = grpc.update_script(update_request).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-    }
-
-    #[tokio::test]
-    async fn listing_scripts_for_a_user_with_none_enabled_returns_empty() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let mut list_request = Request::new(ListUserScriptsRequest::default());
-        list_request.extensions_mut().insert(session);
-        let listed = grpc
-            .list_user_scripts(list_request)
+            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
             .await
             .unwrap()
             .into_inner()

@@ -10,6 +10,7 @@ use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
+use super::models::MAX_ENCRYPTED_CONTENT_SIZE;
 use super::{
     ChangelogEntry, ChangelogError, DeleteUserEntries, Result, Service,
     storage_postgres::ChangelogStorage,
@@ -99,6 +100,17 @@ impl DefaultService {
 #[async_trait]
 impl Service for DefaultService {
     async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
+        // Every entry costs a row whatever its size, and only its content
+        // counts against the plan's size quota: an empty one would let a
+        // user store unbounded rows for free. Checked before any lock or
+        // storage call.
+        if encrypted_content.is_empty() || encrypted_content.len() > MAX_ENCRYPTED_CONTENT_SIZE {
+            return Err(ChangelogError::InvalidInput(format!(
+                "encrypted_content must be 1 to {MAX_ENCRYPTED_CONTENT_SIZE} bytes, got {}",
+                encrypted_content.len()
+            )));
+        }
+
         // Held across the latest-id read and the insert — see
         // `record_locks`. Taken before the transaction begins, and released
         // only once it's committed: the transaction holds the unit-of-work
@@ -150,12 +162,18 @@ impl Service for DefaultService {
                 Ok::<_, ChangelogError>(entry)
             })
             .await?;
-        drop(guard);
 
         // Only broadcast once committed, so no subscriber ever sees an
         // entry that was rolled back. No subscriber is not an error: it just
         // means nobody is watching.
+        //
+        // Still under the user's lock: released first, the next `record` of
+        // the same user could commit and broadcast its entry before this
+        // one, and a live subscriber would see `previous_id` point at an
+        // entry it hasn't received yet (a gap, which fails the client's
+        // sync pass). `send` never waits, so holding the lock costs nothing.
         let _ = self.events.send(entry.clone());
+        drop(guard);
 
         Ok(entry)
     }
@@ -265,6 +283,24 @@ mod tests {
 
         // Asserts
         assert_eq!(recorded, entry);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_empty_or_oversized_entry_before_anything_else() {
+        // No expectations: nothing may be counted, locked or written.
+        let service = DefaultService::new(
+            Arc::new(MockChangelogStorage::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(FakeTransactor::new()),
+        );
+        let mut subscriber = service.events.subscribe();
+
+        for content in [Vec::new(), vec![0; MAX_ENCRYPTED_CONTENT_SIZE + 1]] {
+            let err = service.record(Uuid::now_v7(), content).await.unwrap_err();
+            assert!(matches!(err, ChangelogError::InvalidInput(_)), "{err:?}");
+        }
+        assert!(subscriber.try_recv().is_err());
     }
 
     #[tokio::test]
