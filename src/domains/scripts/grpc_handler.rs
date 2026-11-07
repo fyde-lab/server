@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
 use super::{
-    ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptSettings,
-    ScriptsError, ScriptsService, UpdateScript,
+    FetchScript, ListPublicScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
+    ScriptSettings, ScriptsError, ScriptsService, UpdateScript,
 };
 use crate::tools::auth;
 
@@ -77,18 +77,26 @@ impl ScriptsServiceTrait for GrpcService {
     }
 
     /// Fetches the script matching `id`. Fails with NOT_FOUND if it
-    /// doesn't exist.
+    /// doesn't exist, or is another user's private script and the
+    /// authenticated user isn't an admin (see [`ScriptsService::fetch`]).
     async fn fetch_script(
         &self,
         request: Request<FetchScriptRequest>,
     ) -> Result<Response<FetchScriptResponse>, Status> {
-        auth::session(&request)?;
+        let user_id = auth::session(&request)?.user_id();
         let id = parse_uuid("id", &request.into_inner().id)?;
 
-        let script = self.service.fetch_by_id(id).await.map_err(|err| {
-            tracing::error!(error = %err, script_id = %id, "failed to fetch script");
-            Status::internal("failed to fetch script")
-        })?;
+        let script = self
+            .service
+            .fetch(FetchScript {
+                user_id,
+                script_id: id,
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, script_id = %id, "failed to fetch script");
+                Status::internal("failed to fetch script")
+            })?;
 
         let script = script.ok_or_else(|| Status::not_found("script not found"))?;
 
@@ -1035,6 +1043,48 @@ mod tests {
             vec!["updated.example.com".to_string()]
         );
         assert_eq!(updated.version, 2);
+    }
+
+    #[tokio::test]
+    async fn another_user_cant_fetch_a_private_script() {
+        let (grpc, pool) = grpc_service().await;
+        let owner = FakeSession::new().build();
+        let other = FakeSession::new().build();
+        insert_user(&pool, owner.user_id()).await;
+        insert_user(&pool, other.user_id()).await;
+
+        let mut create = Request::new(CreateScriptRequest {
+            name: "Private".to_string(),
+            is_public: false,
+            icon_id: String::new(),
+            script: "return { run = function() end }".to_string(),
+            description: String::new(),
+            short_description: String::new(),
+            allowed_domains: Vec::new(),
+            r#type: "scraper".to_string(),
+            parameters: Default::default(),
+        });
+        create.extensions_mut().insert(owner.clone());
+        let id = grpc
+            .create_script(create)
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap()
+            .id;
+
+        let fetch_as = |session: &crate::domains::sessions::Session| {
+            let mut request = Request::new(FetchScriptRequest { id: id.clone() });
+            request.extensions_mut().insert(session.clone());
+            request
+        };
+        let err = grpc.fetch_script(fetch_as(&other)).await.unwrap_err();
+        let own = grpc.fetch_script(fetch_as(&owner)).await.unwrap();
+
+        // The same answer as for an id that doesn't exist.
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(own.into_inner().script.unwrap().id, id);
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ service ScriptsService {
   rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
 
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
-  // exist.
+  // exist, or is another user's private script and the caller isn't an
+  // admin: only public scripts are readable by everyone.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
   // Enables `script_id` for the authenticated user. Enabling an

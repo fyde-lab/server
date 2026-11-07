@@ -5,9 +5,9 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptSettings,
-    ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, FetchScript, ListPublicScripts,
+    ListScripts, ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage,
+    ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};
@@ -52,8 +52,11 @@ pub trait ScriptsService: Send + Sync {
     /// icon.
     async fn create(&self, script: NewScript) -> Result<Script>;
 
-    /// Fetches the script matching `id`, or `None` if it doesn't exist.
-    async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>>;
+    /// Fetches `input.script_id` for `input.user_id`: only its owner, an
+    /// admin, or anyone for a public script may read it. `None` if it
+    /// doesn't exist or `input.user_id` may not read it, so a caller can't
+    /// tell another user's private script from a missing one.
+    async fn fetch(&self, input: FetchScript) -> Result<Option<Script>>;
 
     /// Enables `script_id` for `user_id`. Enabling an already-enabled
     /// script is a no-op. Otherwise, fails with

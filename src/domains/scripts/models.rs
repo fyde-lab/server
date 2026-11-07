@@ -296,6 +296,15 @@ pub struct ScriptMetadataPage {
     pub next_page_token: Option<String>,
 }
 
+/// Input to [`super::ScriptsService::fetch`]. Not validated: `user_id`
+/// comes from the caller's session, and `script_id` is parsed from the
+/// request by the handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchScript {
+    pub user_id: Uuid,
+    pub script_id: Uuid,
+}
+
 /// A new script to be created by the scripts service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScript {

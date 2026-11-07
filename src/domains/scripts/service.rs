@@ -7,14 +7,14 @@ use uuid::Uuid;
 
 use crate::domains::accounts::{AccountsService, FetchAccountPlan};
 use crate::domains::icons::{CheckIconExists, IconsService};
-use crate::domains::users::{FetchUserById, UsersService};
+use crate::domains::users::{FetchUserById, Role, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
-    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
-    storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, FetchScript, ListPublicScripts,
+    ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage,
+    ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility,
+    UpdateScript, storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -222,8 +222,30 @@ impl ScriptsService for DefaultScriptsService {
         Ok(script)
     }
 
-    async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
-        self.storage.fetch_by_id(id).await
+    async fn fetch(&self, input: FetchScript) -> Result<Option<Script>> {
+        let FetchScript { user_id, script_id } = input;
+
+        let Some(script) = self.storage.fetch_by_id(script_id).await? else {
+            return Ok(None);
+        };
+        if script.is_public || script.user_id == user_id {
+            return Ok(Some(script));
+        }
+
+        // Someone else's private script: only an admin may read it (to
+        // review it before publishing it). The role is read only then, and
+        // afresh, like `tools::auth`.
+        let user = self
+            .users
+            .fetch_by_id(FetchUserById { user_id })
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!("failed to fetch user {user_id}: {err}"))
+            })?;
+        match user {
+            Some(user) if user.role() == Role::Admin => Ok(Some(script)),
+            _ => Ok(None),
+        }
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
@@ -611,72 +633,124 @@ mod tests {
         assert!(matches!(err, ScriptsError::Storage(_)), "{err:?}");
     }
 
-    #[tokio::test]
-    async fn fetches_a_script_by_id() {
-        // Init
+    /// A service whose storage returns `script` for its id, and whose
+    /// users resolve to `user` (or nothing is expected of them, for `None`).
+    fn fetching_service(
+        script: Option<Script>,
+        id: Uuid,
+        user: Option<User>,
+    ) -> DefaultScriptsService {
         let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
-        let script = FakeScript::new().build();
-
-        // Mocks
-        let returned_script = script.clone();
         storage
             .expect_fetch_by_id()
-            .with(eq(script.id()))
+            .with(eq(id))
             .times(1)
-            .return_once(move |_| Ok(Some(returned_script)));
+            .return_once(move |_| Ok(script));
+        let mut users = MockUsersService::new();
+        if let Some(user) = user {
+            users
+                .expect_fetch_by_id()
+                .withf({
+                    let user_id = user.id();
+                    move |input| input.user_id == user_id
+                })
+                .times(1)
+                .return_once(move |_| Ok(Some(user)));
+        }
 
-        // Run
-        let fetched = DefaultScriptsService::new(
+        DefaultScriptsService::new(
             Arc::new(storage),
-            Arc::new(MockUsersService::new()),
+            Arc::new(users),
             Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .fetch_by_id(script.id())
-        .await
-        .unwrap();
+    }
 
-        // Asserts
+    #[tokio::test]
+    async fn the_owner_fetches_its_private_script() {
+        let script = FakeScript::new().with_is_public(false).build();
+        // No users expectation: the owner's role isn't even read.
+        let service = fetching_service(Some(script.clone()), script.id(), None);
+
+        let fetched = service
+            .fetch(FetchScript {
+                user_id: script.user_id(),
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
+    async fn anyone_fetches_a_public_script() {
+        let script = FakeScript::new().with_is_public(true).build();
+        let service = fetching_service(Some(script.clone()), script.id(), None);
+
+        let fetched = service
+            .fetch(FetchScript {
+                user_id: Uuid::now_v7(),
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
+    async fn another_user_cant_fetch_a_private_script() {
+        let script = FakeScript::new().with_is_public(false).build();
+        let other = FakeUser::new().with_role(Role::User).build();
+        let other_id = other.id();
+        let service = fetching_service(Some(script.clone()), script.id(), Some(other));
+
+        let fetched = service
+            .fetch(FetchScript {
+                user_id: other_id,
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn an_admin_fetches_another_users_private_script() {
+        let script = FakeScript::new().with_is_public(false).build();
+        let admin = FakeUser::new().with_role(Role::Admin).build();
+        let admin_id = admin.id();
+        let service = fetching_service(Some(script.clone()), script.id(), Some(admin));
+
+        let fetched = service
+            .fetch(FetchScript {
+                user_id: admin_id,
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
         assert_eq!(fetched, Some(script));
     }
 
     #[tokio::test]
     async fn fetching_an_unknown_id_returns_none() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
         let id = Uuid::now_v7();
+        let service = fetching_service(None, id, None);
 
-        // Mocks
-        storage
-            .expect_fetch_by_id()
-            .with(eq(id))
-            .times(1)
-            .return_once(|_| Ok(None));
+        let fetched = service
+            .fetch(FetchScript {
+                user_id: Uuid::now_v7(),
+                script_id: id,
+            })
+            .await
+            .unwrap();
 
-        // Run
-        let fetched = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .fetch_by_id(id)
-        .await
-        .unwrap();
-
-        // Asserts
         assert_eq!(fetched, None);
     }
 
