@@ -66,6 +66,22 @@ service AdminService {
   // Deletes a script, whoever owns it, disabling it for every user that had
   // it enabled. Fails with NOT_FOUND if it doesn't exist.
   rpc DeleteScript(DeleteScriptRequest) returns (DeleteScriptResponse);
+
+  // Creates a script owned by the calling admin, at version 1. Fails with
+  // INVALID_ARGUMENT if a field is malformed or out of bounds, or if
+  // `icon_id` names no existing icon.
+  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
+
+  // Replaces a script's content and metadata, whoever owns it, incrementing
+  // its version. Fails with NOT_FOUND if it doesn't exist, and
+  // INVALID_ARGUMENT like CreateScript.
+  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
+
+  // Stores `content` as an icon created by the calling admin, for a script
+  // to point at, and returns its id. Storing an image that already exists,
+  // byte for byte, returns the existing icon's id rather than a copy. Fails
+  // with INVALID_ARGUMENT if `content` is empty or larger than 1 MiB.
+  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
 }
 
 // A user's privilege level. Mirrors `users.v1.Role`, redeclared here so
@@ -267,3 +283,81 @@ message DeleteScriptRequest {
 }
 
 message DeleteScriptResponse {}
+
+// A parameter a script needs from the user before it can run. Mirrors
+// `scripts.v1.ScriptParameter`, redeclared here so this package stands on
+// its own.
+message ScriptParameter {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_STRING = 1;
+    TYPE_NUMBER = 2;
+    TYPE_BOOLEAN = 3;
+  }
+
+  // Human-readable label for the form control, e.g. "Mot de passe". From 1
+  // to 128 characters.
+  string label = 1;
+  // Example value shown in the empty form control. At most 256 characters.
+  string placeholder = 2;
+  // TYPE_UNSPECIFIED reads as TYPE_STRING.
+  Type type = 3;
+  bool required = 4;
+  // Whether the value is sensitive (e.g. a password) and should be masked
+  // by the client.
+  bool secret = 5;
+}
+
+// The content and metadata of a script, as written by CreateScript and
+// UpdateScript.
+message ScriptContent {
+  // From 1 to 128 characters.
+  string name = 1;
+  bool is_public = 2;
+  // The script's source. From 1 byte to 1 MiB.
+  string script = 3;
+  // At most 4096 characters.
+  string description = 4;
+  // At most 256 characters.
+  string short_description = 5;
+  // The only hosts (or subdomains of them) the script's HTTP/browser calls
+  // may reach. At most 64, each from 1 to 253 characters.
+  repeated string allowed_domains = 6;
+  // "scraper" or "parser".
+  string type = 7;
+  // Keyed by the parameter's machine name (e.g. "username"), from 1 to 64
+  // characters. At most 64 parameters.
+  map<string, ScriptParameter> parameters = 8;
+  // Optional. The id of an icon created beforehand with CreateIcon,
+  // canonical string form of a UUID. Empty for none.
+  string icon_id = 9;
+}
+
+message CreateScriptRequest {
+  ScriptContent content = 1;
+}
+
+message CreateScriptResponse {
+  Script script = 1;
+}
+
+message UpdateScriptRequest {
+  // Canonical string form of a UUID.
+  string script_id = 1;
+  ScriptContent content = 2;
+}
+
+message UpdateScriptResponse {
+  Script script = 1;
+}
+
+message CreateIconRequest {
+  // The encoded image (e.g. a PNG), opaque to the server. From 1 byte to
+  // 1 MiB.
+  bytes content = 1;
+}
+
+message CreateIconResponse {
+  // Canonical string form of the icon's UUID.
+  string icon_id = 1;
+}

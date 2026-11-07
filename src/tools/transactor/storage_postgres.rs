@@ -42,13 +42,24 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct PostgresTransactor {
     pool: PgPool,
+    /// Taken before a unit of work borrows a connection: units waiting
+    /// their turn queue here, in this process, rather than each holding one
+    /// of the pool's connections while blocked on [`UNIT_OF_WORK_LOCK`].
+    /// Otherwise as many queued units as the pool has connections starve
+    /// every other query, `tools::auth`'s session lookup included, until
+    /// the queue drains. The advisory lock is still taken, for other
+    /// processes on the same database.
+    queue: Arc<Mutex<()>>,
 }
 
 impl PostgresTransactor {
     /// `pool` must be the same pool the storages taking part in its
     /// transactions were built with.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            queue: Arc::new(Mutex::new(())),
+        }
     }
 }
 
@@ -58,6 +69,9 @@ impl Transactor for PostgresTransactor {
         if let Ok(current) = CURRENT.try_with(Arc::clone) {
             return run_nested(&current, work).await;
         }
+
+        // Held until the transaction is committed or rolled back below.
+        let _turn = self.queue.lock().await;
 
         let tx = self
             .pool
@@ -349,5 +363,44 @@ mod tests {
         }
 
         assert_eq!(values(&pool).await, Vec::<i64>::new());
+    }
+
+    /// Units of work are serialized; while they queue up, the pool's
+    /// connections must stay free for everything else (every RPC's session
+    /// lookup in `tools::auth` among them).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_units_of_work_leave_the_pools_connections_free() {
+        let (transactor, db) = setup().await;
+        let max_connections = db.pool().options().get_max_connections() as usize;
+
+        // More units than the pool has connections, each holding the lock
+        // for a while.
+        let units: Vec<_> = (0..max_connections * 2)
+            .map(|_| {
+                let transactor = transactor.clone();
+                tokio::spawn(async move {
+                    transactor
+                        .transaction(async {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            Ok::<_, TestError>(())
+                        })
+                        .await
+                })
+            })
+            .collect();
+        // Let them all queue up.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        sqlx::query("SELECT 1").execute(db.pool()).await.unwrap();
+        let waited = started.elapsed();
+
+        assert!(
+            waited < std::time::Duration::from_millis(200),
+            "a plain query waited {waited:?} for a connection"
+        );
+        for unit in units {
+            unit.await.unwrap().unwrap();
+        }
     }
 }

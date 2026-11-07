@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
@@ -8,6 +9,18 @@ use super::{
     ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeSessionById,
     RevokeUserSessions, Session, SessionsError, SessionsService, storage_postgres::SessionsStorage,
 };
+
+/// What the database keeps in place of a session's `token`: its SHA-256,
+/// hex-encoded. Whoever reads the `sessions` table (a backup, a leaked
+/// dump, an injection elsewhere) mustn't be able to act as every signed-in
+/// user. A plain, fast hash is enough: tokens are 256 random bits (see
+/// `tools::token`), not passwords, so there's nothing to brute-force.
+pub(crate) fn token_digest(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 /// The default [`SessionsService`] implementation: generates session ids and
 /// authentication tokens, delegating persistence to an injected
@@ -40,25 +53,42 @@ impl SessionsService for DefaultSessionsService {
     async fn create(&self, session: NewSession) -> Result<Session> {
         let NewSession { user_id, name } = session;
 
-        let session = Session {
+        let token = self.token_provider.generate();
+        let stored = Session {
             id: self.uuid_provider.generate(),
             user_id,
             name,
-            token: self.token_provider.generate(),
+            token: token_digest(&token),
             created_at: self.clock_provider.now(),
         };
 
-        self.storage.insert(&session).await?;
+        self.storage.insert(&stored).await?;
 
-        Ok(session)
+        // The token itself only ever leaves through this return value, for
+        // the caller to hand to the device.
+        Ok(Session { token, ..stored })
     }
 
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>> {
-        self.storage.fetch_by_token(token).await
+        let session = self
+            .storage
+            .fetch_by_token_digest(&token_digest(token))
+            .await?;
+
+        // The caller presented the token, so it may have it back (e.g. to
+        // revoke it at logout).
+        Ok(session.map(|session| Session {
+            token: token.to_string(),
+            ..session
+        }))
     }
 
     async fn revoke(&self, token: &str) -> Result<()> {
-        if self.storage.delete_by_token(token).await? {
+        if self
+            .storage
+            .delete_by_token_digest(&token_digest(token))
+            .await?
+        {
             Ok(())
         } else {
             Err(SessionsError::NotFound)
@@ -125,9 +155,17 @@ mod tests {
             .expect_now()
             .times(1)
             .return_const(session.created_at());
+        // Only the token's digest is stored...
+        let stored = FakeSession::new()
+            .with_id(session.id())
+            .with_user_id(session.user_id())
+            .with_name(session.name())
+            .with_token(token_digest(session.token()))
+            .with_created_at(session.created_at())
+            .build();
         storage
             .expect_insert()
-            .with(eq(session.clone()))
+            .with(eq(stored))
             .times(1)
             .return_once(|_| Ok(()));
 
@@ -145,8 +183,16 @@ mod tests {
         .await
         .unwrap();
 
-        // Asserts
+        // Asserts: ...and the token itself handed back.
         assert_eq!(created, session);
+    }
+
+    #[test]
+    fn a_token_digest_is_its_hex_sha256() {
+        assert_eq!(
+            token_digest("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
     }
 
     #[tokio::test]
@@ -161,12 +207,18 @@ mod tests {
         let session = FakeSession::new().build();
 
         // Mocks
-        let returned_session = session.clone();
+        let stored = FakeSession::new()
+            .with_id(session.id())
+            .with_user_id(session.user_id())
+            .with_name(session.name())
+            .with_token(token_digest(session.token()))
+            .with_created_at(session.created_at())
+            .build();
         storage
-            .expect_fetch_by_token()
-            .with(eq(session.token().to_string()))
+            .expect_fetch_by_token_digest()
+            .with(eq(token_digest(session.token())))
             .times(1)
-            .return_once(move |_| Ok(Some(returned_session)));
+            .return_once(move |_| Ok(Some(stored)));
 
         // Run
         let fetched = DefaultSessionsService::new(
@@ -193,8 +245,8 @@ mod tests {
 
         // Mocks
         storage
-            .expect_fetch_by_token()
-            .with(eq("nope"))
+            .expect_fetch_by_token_digest()
+            .with(eq(token_digest("nope")))
             .times(1)
             .return_once(|_| Ok(None));
 
@@ -226,8 +278,8 @@ mod tests {
 
         // Mocks
         storage
-            .expect_delete_by_token()
-            .with(eq(session.token().to_string()))
+            .expect_delete_by_token_digest()
+            .with(eq(token_digest(session.token())))
             .times(1)
             .return_once(|_| Ok(true));
 
@@ -253,8 +305,8 @@ mod tests {
 
         // Mocks
         storage
-            .expect_delete_by_token()
-            .with(eq("nope"))
+            .expect_delete_by_token_digest()
+            .with(eq(token_digest("nope")))
             .times(1)
             .return_once(|_| Ok(false));
 

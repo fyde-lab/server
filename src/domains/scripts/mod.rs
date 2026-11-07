@@ -6,8 +6,9 @@ mod storage_postgres;
 pub use grpc_handler::server;
 pub use models::{
     CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptSettings,
-    ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
+    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptParameter,
+    ScriptParameterType, ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats,
+    SetScriptVisibility, UpdateScript,
 };
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};
@@ -27,8 +28,6 @@ pub enum ScriptsError {
     Storage(String),
     #[error("script not found")]
     NotFound,
-    #[error("user is not the owner of this script")]
-    Forbidden,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("quota exceeded: {0}")]
@@ -43,7 +42,8 @@ impl From<TransactorError> for ScriptsError {
     }
 }
 
-/// Manages user-authored scripts.
+/// Manages scripts. Only admins write them (through `admin::AdminService`);
+/// every signed-in user reads and enables them.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ScriptsService: Send + Sync {
@@ -65,11 +65,10 @@ pub trait ScriptsService: Send + Sync {
     /// enabled is a no-op.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
-    /// Updates the script identified by `update`'s id, incrementing its
-    /// version. Fails with [`ScriptsError::NotFound`] if it doesn't exist,
-    /// [`ScriptsError::Forbidden`] if `update.user_id` isn't its owner, and
-    /// [`ScriptsError::InvalidInput`] if `update.icon_id` names no existing
-    /// icon.
+    /// Updates the script identified by `update`'s id, whoever owns it,
+    /// incrementing its version. Fails with [`ScriptsError::NotFound`] if it
+    /// doesn't exist, and [`ScriptsError::InvalidInput`] if `update.icon_id`
+    /// names no existing icon or `update.type` isn't a known type.
     async fn update(&self, update: UpdateScript) -> Result<Script>;
 
     /// Lists the metadata of the scripts currently enabled for

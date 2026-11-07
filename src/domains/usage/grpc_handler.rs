@@ -122,10 +122,11 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO sessions (id, user_id, name, token, created_at) VALUES ($1, $2, 'laptop', 'token', 1700000000)",
+            "INSERT INTO sessions (id, user_id, name, token_digest, created_at) VALUES ($1, $2, 'laptop', $3, 1700000000)",
         )
         .bind(Uuid::now_v7())
         .bind(user_id)
+        .bind(crate::domains::sessions::token_digest("token"))
         .execute(database.pool())
         .await
         .unwrap();
