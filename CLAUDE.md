@@ -116,7 +116,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
   Scoped per user: `consume_since` takes the session's user (never caller-supplied) and
   streams only that user's entries, from history (`list_since` filters on `user_id`) and the
-  live broadcast alike — another user's are both a leak and undecryptable to the caller.
+  live tail alike — another user's are both a leak and undecryptable to the caller. The live
+  tail is one broadcast channel per streaming user (`LiveEntries`), so a busy user never makes
+  another's stream lag; history is streamed a page at a time behind a bounded channel.
   `previous_id` is user-scoped too: `record` sets it to the same user's latest entry
   (`latest_id_for_user`, under that user's `record_locks` lock), never another user's, so
   each user's entries form one chain clients check for gaps.
