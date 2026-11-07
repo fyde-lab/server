@@ -97,6 +97,7 @@ async fn serve(
         Arc::new(changelog_storage),
         uuid_provider.clone(),
         users_service.clone(),
+        sessions_service.clone(),
         transactor.clone(),
     ));
 

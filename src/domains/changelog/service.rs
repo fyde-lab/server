@@ -2,18 +2,22 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
+use tokio::time::Instant;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use uuid::Uuid;
 
+use crate::domains::sessions::SessionsService;
 use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::models::MAX_ENCRYPTED_CONTENT_SIZE;
 use super::{
-    ChangelogEntry, ChangelogError, DeleteUserEntries, Result, Service,
+    ChangelogEntry, ChangelogError, ConsumeSince, DeleteUserEntries, Result, Service,
     storage_postgres::ChangelogStorage,
 };
 
@@ -121,6 +125,14 @@ impl Drop for LiveSubscription {
 /// in memory.
 const STREAM_BUFFER: usize = 32;
 
+/// How often a `consume_since` stream re-checks that its session is still
+/// open. `tools::auth` only authenticates the call that opens the stream,
+/// which then lasts as long as the client stays connected: without this, a
+/// session revoked meanwhile (a logout, a stolen device revoked from
+/// another one, a password change, an admin deleting the user) kept
+/// receiving every new entry.
+const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 /// The page size [`DefaultService::list_since`] uses when given a `limit`
 /// of `0`.
 const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -150,6 +162,9 @@ pub struct DefaultService {
     /// `std` mutex: it's only held for a lookup, never across an `.await`,
     /// which also lets [`UserRecordLock`]'s `Drop` take it.
     record_locks: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    sessions: Arc<dyn SessionsService>,
+    /// [`SESSION_CHECK_INTERVAL`], overridable by tests.
+    session_check_interval: Duration,
 }
 
 /// One `record`'s hold on its user's lock in [`DefaultService::record_locks`]:
@@ -187,6 +202,7 @@ impl DefaultService {
         storage: Arc<dyn ChangelogStorage>,
         uuid_provider: Arc<dyn UuidProvider>,
         users: Arc<dyn UsersService>,
+        sessions: Arc<dyn SessionsService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -196,7 +212,16 @@ impl DefaultService {
             transactor,
             live: LiveEntries::default(),
             record_locks: StdMutex::new(HashMap::new()),
+            sessions,
+            session_check_interval: SESSION_CHECK_INTERVAL,
         }
+    }
+
+    /// Overrides [`SESSION_CHECK_INTERVAL`].
+    #[cfg(test)]
+    fn with_session_check_interval(mut self, interval: Duration) -> Self {
+        self.session_check_interval = interval;
+        self
     }
 
     /// Takes the per-user lock [`Self::record`] holds across its latest-id
@@ -249,17 +274,63 @@ async fn list_page(
     storage.list_since(user_id, id, limit).await
 }
 
+/// Re-checks, at most every `interval`, that the session a stream was
+/// opened under is still open.
+struct SessionCheck {
+    sessions: Arc<dyn SessionsService>,
+    token: String,
+    interval: Duration,
+    next: Instant,
+}
+
+impl SessionCheck {
+    fn new(sessions: Arc<dyn SessionsService>, token: String, interval: Duration) -> Self {
+        Self {
+            sessions,
+            token,
+            interval,
+            // The call opening the stream was just authenticated.
+            next: Instant::now() + interval,
+        }
+    }
+
+    /// When the next check is due.
+    fn next(&self) -> Instant {
+        self.next
+    }
+
+    /// Checks the session if a check is due: fails with
+    /// [`ChangelogError::SessionRevoked`] if it's gone, or
+    /// [`ChangelogError::Storage`] if it can't be looked up (the client
+    /// reconnects, and `tools::auth` decides then).
+    async fn check_if_due(&mut self) -> Result<()> {
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        self.next = Instant::now() + self.interval;
+
+        match self.sessions.fetch_by_token(&self.token).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(ChangelogError::SessionRevoked),
+            Err(err) => Err(ChangelogError::Storage(format!(
+                "failed to check a changelog stream's session: {err}"
+            ))),
+        }
+    }
+}
+
 /// Feeds `tx` with `user_id`'s entries after `since`: `first_page`, then
 /// each following page of history fetched only once the previous one has
 /// been taken off the bounded channel, then every live entry `live`
 /// receives for that user. Ends on the first error (after sending it), or
-/// as soon as the stream's consumer is gone.
+/// as soon as the stream's consumer is gone, or its session (`session`) is.
 async fn stream_entries(
     storage: Arc<dyn ChangelogStorage>,
     user_id: Uuid,
     since: Option<Uuid>,
     first_page: Vec<ChangelogEntry>,
     mut live: LiveSubscription,
+    mut session: SessionCheck,
     tx: mpsc::Sender<Result<ChangelogEntry>>,
 ) {
     // The id of the last entry sent (or the caller's own cursor): a live
@@ -276,6 +347,10 @@ async fn stream_entries(
         // `list_since` is exclusive, so the next page starts right after
         // `page_last`.
         last = Some(page_last);
+        if let Err(err) = session.check_if_due().await {
+            let _ = tx.send(Err(err)).await;
+            return;
+        }
         page = match list_page(storage.as_ref(), user_id, last, 0).await {
             Ok(page) => page,
             Err(err) => {
@@ -291,6 +366,13 @@ async fn stream_entries(
             // Nobody to forward to anymore: don't wait for the next entry
             // to find out.
             () = tx.closed() => return,
+            () = tokio::time::sleep_until(session.next()) => {
+                if let Err(err) = session.check_if_due().await {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+                continue;
+            }
         };
         let item = match received {
             Ok(entry) if last.is_some_and(|last| entry.id <= last) => continue,
@@ -392,9 +474,14 @@ impl Service for DefaultService {
 
     async fn consume_since(
         &self,
-        user_id: Uuid,
-        id: Option<Uuid>,
+        input: ConsumeSince,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>> {
+        let ConsumeSince {
+            user_id,
+            session_token,
+            since: id,
+        } = input;
+
         // Subscribed before reading history, so an entry recorded while the
         // history is being replayed is caught live rather than missed.
         let live = self.live.subscribe(user_id);
@@ -415,6 +502,11 @@ impl Service for DefaultService {
             id,
             first_page,
             live,
+            SessionCheck::new(
+                self.sessions.clone(),
+                session_token,
+                self.session_check_interval,
+            ),
             tx,
         ));
 
@@ -441,6 +533,19 @@ mod tests {
     use mockall::predicate::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_stream::StreamExt;
+
+    use crate::domains::sessions::{FakeSession, MockSessionsService};
+
+    /// A `consume_since` input for `user_id` from `since`, under a session
+    /// the tests' `MockSessionsService` is never asked about (the check
+    /// interval outlasts them).
+    fn consume(user_id: Uuid, since: Option<Uuid>) -> ConsumeSince {
+        ConsumeSince {
+            user_id,
+            session_token: "the-session-token".to_string(),
+            since,
+        }
+    }
 
     #[tokio::test]
     async fn records_an_entry_successfully() {
@@ -482,6 +587,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
         .record(entry.user_id(), entry.encrypted_content().to_vec())
@@ -499,6 +605,7 @@ mod tests {
             Arc::new(MockChangelogStorage::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
         let user_id = Uuid::now_v7();
@@ -546,6 +653,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
 
@@ -568,6 +676,7 @@ mod tests {
             Arc::new(MockChangelogStorage::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
 
@@ -587,6 +696,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         ));
 
@@ -645,6 +755,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             transactor.clone(),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
@@ -685,6 +796,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUuidProvider::new()),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             transactor.clone(),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
@@ -739,6 +851,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
@@ -779,6 +892,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
         .list_since(user_id, Some(id), 10)
@@ -811,6 +925,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
         .list_since(user_id, Some(id), 0)
@@ -840,6 +955,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
         .list_since(user_id, Some(id), MAX_PAGE_SIZE + 500)
@@ -899,9 +1015,10 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .consume_since(user_id, None)
+        .consume_since(consume(user_id, None))
         .await
         .unwrap();
         let replayed_first = stream.next().await.unwrap().unwrap();
@@ -950,7 +1067,7 @@ mod tests {
         });
         let service = service(storage);
 
-        let mut stream = service.consume_since(user_id, None).await.unwrap();
+        let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
         stream.next().await.unwrap().unwrap();
         // However long the consumer dawdles, only the first page (larger than
         // the stream's buffer) has been read.
@@ -980,13 +1097,94 @@ mod tests {
         let service = service(storage);
 
         let user_id = Uuid::now_v7();
-        let stream = service.consume_since(user_id, None).await.unwrap();
+        let stream = service.consume_since(consume(user_id, None)).await.unwrap();
         eventually(|| service.live.subscriber_count(user_id) == 1).await;
         drop(stream);
 
         // The live tail let go of its subscription without waiting for an
         // entry to arrive, and the user's channel went with it.
         eventually(|| service.live.channels.lock().unwrap().is_empty()).await;
+    }
+
+    /// A service checking its streams' session every few milliseconds,
+    /// against `sessions`.
+    fn checking_service(
+        storage: MockChangelogStorage,
+        sessions: MockSessionsService,
+    ) -> DefaultService {
+        DefaultService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockUsersService::new()),
+            Arc::new(sessions),
+            Arc::new(FakeTransactor::new()),
+        )
+        .with_session_check_interval(Duration::from_millis(5))
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_ends_once_its_session_is_revoked() {
+        let mut storage = MockChangelogStorage::new();
+        storage
+            .expect_list_since()
+            .times(1)
+            .return_once(|_, _, _| Ok(Vec::new()));
+        let mut sessions = MockSessionsService::new();
+        // Open for the first check, revoked by the second.
+        let mut checks = 0;
+        sessions
+            .expect_fetch_by_token()
+            .withf(|token| token == "the-session-token")
+            .times(2)
+            .returning(move |_| {
+                checks += 1;
+                Ok((checks == 1).then(|| FakeSession::new().build()))
+            });
+        let service = checking_service(storage, sessions);
+        let user_id = Uuid::now_v7();
+
+        let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
+
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Err(ChangelogError::SessionRevoked)
+        ));
+        assert!(stream.next().await.is_none());
+        eventually(|| service.live.subscriber_count(user_id) == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_history_replay_ends_once_its_session_is_revoked() {
+        let first = FakeChangelogEntry::new()
+            .with_id(Uuid::from_u128(1))
+            .build();
+        let mut storage = MockChangelogStorage::new();
+        let page = first.clone();
+        // Only the first page: the session is checked before the next one.
+        storage
+            .expect_list_since()
+            .times(1)
+            .return_once(move |_, _, _| Ok(vec![page]));
+        let mut sessions = MockSessionsService::new();
+        sessions
+            .expect_fetch_by_token()
+            .times(1)
+            .returning(|_| Ok(None));
+        // Every check due at once: the one before the second page runs.
+        let service =
+            checking_service(storage, sessions).with_session_check_interval(Duration::ZERO);
+
+        let mut stream = service
+            .consume_since(consume(Uuid::now_v7(), None))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), first);
+
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Err(ChangelogError::SessionRevoked)
+        ));
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
@@ -997,7 +1195,9 @@ mod tests {
             .times(1)
             .return_once(|_, _, _| Err(ChangelogError::Storage("boom".to_string())));
 
-        let result = service(storage).consume_since(Uuid::now_v7(), None).await;
+        let result = service(storage)
+            .consume_since(consume(Uuid::now_v7(), None))
+            .await;
 
         assert!(matches!(result, Err(ChangelogError::Storage(_))));
     }
@@ -1021,7 +1221,7 @@ mod tests {
             .return_once(|_, _, _| Err(ChangelogError::Storage("boom".to_string())));
 
         let mut stream = service(storage)
-            .consume_since(Uuid::now_v7(), None)
+            .consume_since(consume(Uuid::now_v7(), None))
             .await
             .unwrap();
 
@@ -1094,9 +1294,10 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
-        let mut stream = service.consume_since(user_id, None).await.unwrap();
+        let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
         service
             .record(
@@ -1138,9 +1339,10 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
-        let mut stream = service.consume_since(user_id, None).await.unwrap();
+        let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
 
         // A consumer that stops reading its own entries: once the stream's
         // buffer is full, the live subscription fills up behind it.
@@ -1180,9 +1382,10 @@ mod tests {
             Arc::new(storage),
             Arc::new(uuid_provider),
             Arc::new(users),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         );
-        let mut stream = service.consume_since(user_id, None).await.unwrap();
+        let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
 
         // More than a whole channel's worth from someone else, unread.
         for i in 0..EVENTS_CHANNEL_CAPACITY + STREAM_BUFFER + 2 {
@@ -1211,6 +1414,7 @@ mod tests {
             Arc::new(storage),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockUsersService::new()),
+            Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
     }

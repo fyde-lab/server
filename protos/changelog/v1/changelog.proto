@@ -15,7 +15,8 @@ service ChangelogService {
   // processed), oldest first, replaying persisted history before continuing
   // with new entries as they're recorded (a single call covers both catch-up
   // and live tail). Other users' entries are never streamed. An empty `id`
-  // means "from the beginning of the changelog".
+  // means "from the beginning of the changelog". The stream ends with
+  // UNAUTHENTICATED within about 15 seconds of its session being revoked.
   rpc ConsumeSince(ConsumeSinceRequest) returns (stream ConsumeSinceResponse);
 }
 
