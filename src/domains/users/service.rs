@@ -193,6 +193,19 @@ impl UsersService for DefaultUsersService {
         // interleave between the two.
         self.transactor
             .transaction(async {
+                // "Alice" next to "alice" would pass for the same person
+                // wherever usernames are shown. Checked here rather than by
+                // a unique index, which accounts registered before this
+                // check could violate; units of work are serialized, so no
+                // other registration can slip in between.
+                if self
+                    .storage
+                    .username_exists_ignoring_case(&username)
+                    .await?
+                {
+                    return Err(UsersError::UsernameTaken);
+                }
+
                 // The very first account ever registered is promoted to
                 // admin, and its account put on the admin plan.
                 let existing_users = self.storage.count().await?;
@@ -820,6 +833,10 @@ mod tests {
     #[tokio::test]
     async fn finish_registration_creates_a_user_successfully() {
         let mut storage = MockUsersStorage::new();
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
         let mut accounts = MockAccountsService::new();
@@ -898,6 +915,10 @@ mod tests {
     #[tokio::test]
     async fn finish_registration_promotes_the_first_user_to_admin() {
         let mut storage = MockUsersStorage::new();
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
         let mut accounts = MockAccountsService::new();
@@ -973,8 +994,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_registration_rejects_a_username_differing_only_by_case() {
+        let mut storage = MockUsersStorage::new();
+        let mut opaque = MockOpaqueServer::new();
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .return_once(|_| Ok(b"the-record".to_vec()));
+        storage
+            .expect_username_exists_ignoring_case()
+            .with(eq("Alice"))
+            .times(1)
+            .return_once(|_| Ok(true));
+        // No account, user or session expectations: nothing may be created.
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        )
+        .finish_registration(NewUser {
+            username: "Alice".to_string(),
+            opaque_upload: b"the-upload".to_vec(),
+            device_name: "device".to_string(),
+            encrypted_master_key: b"the-key".to_vec(),
+            language: "en".to_string(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::UsernameTaken));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+    }
+
+    #[tokio::test]
     async fn finish_registration_rejects_a_duplicate_username() {
         let mut storage = MockUsersStorage::new();
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
         let mut accounts = MockAccountsService::new();
@@ -1042,6 +1106,10 @@ mod tests {
     #[tokio::test]
     async fn finish_registration_fails_without_creating_a_user_if_the_account_cant_be_created() {
         let mut storage = MockUsersStorage::new();
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
         let mut uuid_provider = MockUuidProvider::new();
         let sessions = MockSessionsService::new();
         let mut accounts = MockAccountsService::new();
@@ -1091,6 +1159,10 @@ mod tests {
     #[tokio::test]
     async fn finish_registration_rolls_back_the_account_and_user_if_the_session_cant_be_opened() {
         let mut storage = MockUsersStorage::new();
+        storage
+            .expect_username_exists_ignoring_case()
+            .times(1)
+            .return_once(|_| Ok(false));
         let mut uuid_provider = MockUuidProvider::new();
         let mut sessions = MockSessionsService::new();
         let mut accounts = MockAccountsService::new();
