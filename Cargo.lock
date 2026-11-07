@@ -1966,6 +1966,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unic-langid",
+ "unicode-properties",
  "uuid",
  "validator",
 ]

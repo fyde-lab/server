@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use unic_langid::LanguageIdentifier;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
@@ -21,27 +22,29 @@ const MAX_ENCRYPTED_MASTER_KEY_LEN: u64 = 4096;
 /// knowledge of it (see [`SetRecoveryKey::recovery_auth_key`]).
 const RECOVERY_AUTH_KEY_LEN: u64 = 32;
 
-/// Checks a device name holds something visible and nothing that could
-/// disguise it: no control characters, and no zero-width or
-/// bidirectional-formatting characters (U+200B-U+200F, U+202A-U+202E,
-/// U+2066-U+2069, U+061C, U+FEFF), with which "Pierre's iPhone" could be
-/// made to read as another device in the account's session lists. Any
-/// other Unicode (accents, apostrophes, emoji) is fine.
+/// Checks a device name is visible text made only of allowed characters:
+/// letters, combining marks, digits, punctuation, symbols (emoji included)
+/// and the plain space (U+0020). Everything else is refused: control
+/// characters, other separators (line/paragraph separators, non-breaking or
+/// other exotic spaces), format characters such as the zero-width and
+/// bidirectional-formatting ones (U+200B-U+200F, U+202A-U+202E, ...),
+/// private-use and unassigned code points. With those, "Pierre's iPhone"
+/// could be made to read as another device in the account's session lists.
 fn device_name_charset(device_name: &str) -> Result<(), ValidationError> {
-    let disguising = |c: char| {
-        c.is_control()
+    let allowed = |c: char| {
+        c == ' '
             || matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{061C}'
-                    | '\u{FEFF}'
+                c.general_category_group(),
+                GeneralCategoryGroup::Letter
+                    | GeneralCategoryGroup::Mark
+                    | GeneralCategoryGroup::Number
+                    | GeneralCategoryGroup::Punctuation
+                    | GeneralCategoryGroup::Symbol
             )
     };
-    if device_name.trim().is_empty() || device_name.chars().any(disguising) {
+    if device_name.trim().is_empty() || !device_name.chars().all(allowed) {
         return Err(ValidationError::new("invalid_character").with_message(
-            "must be visible text, without control or bidirectional-formatting characters".into(),
+            "must be visible text: letters, digits, punctuation, symbols and spaces only".into(),
         ));
     }
     Ok(())
@@ -681,6 +684,9 @@ mod tests {
             "Pierre’s MacBook",
             "Téléphone de Zoé 📱",
             "laptop",
+            "Pixel 8 Pro (work) #2",
+            "Ноутбук 💻",
+            "📱\u{FE0F} phone \u{1F44D}\u{1F3FD}",
         ] {
             assert!(device_name_charset(name).is_ok(), "{name:?}");
         }
@@ -697,6 +703,12 @@ mod tests {
             "lap\u{200B}top",
             "\u{2066}laptop\u{2069}",
             "\u{FEFF}laptop",
+            // Exotic spaces, line separators, private-use and unassigned
+            // code points aren't on the allowlist either.
+            "lap\u{00A0}top",
+            "lap\u{2028}top",
+            "lap\u{E000}top",
+            "lap\u{0378}top",
         ] {
             assert!(device_name_charset(name).is_err(), "{name:?}");
         }
