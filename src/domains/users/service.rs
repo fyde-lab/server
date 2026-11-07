@@ -15,8 +15,8 @@ use crate::domains::accounts::{
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
 use crate::domains::sessions::{
-    ListMyAccountSessions, NewSession, RevokeSessionById, RevokeUserSessions, Session,
-    SessionsError, SessionsService,
+    ListMyAccountSessions, ListUserSessions, NewSession, RevokeSessionById, RevokeUserSessions,
+    Session, SessionsError, SessionsService,
 };
 use crate::tools::clock::ClockProvider;
 use crate::tools::opaque::OpaqueServer;
@@ -542,6 +542,7 @@ impl UsersService for DefaultUsersService {
         validate(self.errors_service.as_ref(), &input)?;
         let FinishChangePassword {
             user_id,
+            session_id,
             opaque_upload,
             encrypted_master_key,
         } = input;
@@ -551,8 +552,47 @@ impl UsersService for DefaultUsersService {
             .registration_finish(&opaque_upload)
             .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
 
-        self.storage
-            .update_password(user_id, opaque_record, encrypted_master_key)
+        // One unit of work: the password only changes if every other
+        // session is closed with it, like `finish_recovery`. Whoever knew
+        // the old password (or holds a device's stolen token) is logged
+        // out; the device making the change stays signed in.
+        self.transactor
+            .transaction(async {
+                self.storage
+                    .update_password(user_id, opaque_record, encrypted_master_key)
+                    .await?;
+
+                let sessions = self
+                    .sessions
+                    .list_by_user(ListUserSessions { user_id })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to list the sessions of user {user_id}: {err}"
+                        ))
+                    })?;
+                for other in sessions.iter().filter(|session| session.id() != session_id) {
+                    let other_id = other.id();
+                    match self
+                        .sessions
+                        .revoke_by_id(RevokeSessionById {
+                            session_id: other_id,
+                        })
+                        .await
+                    {
+                        // Closed in between by a logout, which doesn't run
+                        // in a unit of work: already what we want.
+                        Ok(()) | Err(SessionsError::NotFound) => {}
+                        Err(err) => {
+                            return Err(UsersError::Storage(format!(
+                                "failed to close session {other_id}: {err}"
+                            )));
+                        }
+                    }
+                }
+
+                Ok(())
+            })
             .await
     }
 
@@ -2464,7 +2504,7 @@ mod tests {
     async fn finish_change_password_replaces_the_opaque_record_and_master_key() {
         let mut storage = MockUsersStorage::new();
         let uuid_provider = MockUuidProvider::new();
-        let sessions = MockSessionsService::new();
+        let mut sessions = MockSessionsService::new();
         let accounts = MockAccountsService::new();
         let clock_provider = MockClockProvider::new();
         let mut opaque = MockOpaqueServer::new();
@@ -2482,22 +2522,119 @@ mod tests {
             })
             .times(1)
             .return_once(|_, _, _| Ok(()));
+        let current = FakeSession::new().with_user_id(user_id).build();
+        let others = [
+            FakeSession::new().with_user_id(user_id).build(),
+            FakeSession::new().with_user_id(user_id).build(),
+        ];
+        let listed = vec![others[0].clone(), current.clone(), others[1].clone()];
+        sessions
+            .expect_list_by_user()
+            .with(eq(ListUserSessions { user_id }))
+            .times(1)
+            .return_once(move |_| Ok(listed));
+        for other in &others {
+            sessions
+                .expect_revoke_by_id()
+                .with(eq(RevokeSessionById {
+                    session_id: other.id(),
+                }))
+                .times(1)
+                .return_once(|_| Ok(()));
+        }
+        // The current session is never revoked: no expectation matches it.
+        let transactor = Arc::new(FakeTransactor::new());
 
-        service(
+        service_with_transactor(
             storage,
             uuid_provider,
             sessions,
             accounts,
             clock_provider,
             opaque,
+            transactor.clone(),
         )
         .finish_change_password(FinishChangePassword {
             user_id,
+            session_id: current.id(),
             opaque_upload: b"the-upload".to_vec(),
             encrypted_master_key: b"the-new-key".to_vec(),
         })
         .await
         .unwrap();
+
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn finish_change_password_rolls_back_if_another_session_cant_be_closed() {
+        let mut storage = MockUsersStorage::new();
+        let mut sessions = MockSessionsService::new();
+        let mut opaque = MockOpaqueServer::new();
+        let user_id = Uuid::now_v7();
+        opaque
+            .expect_registration_finish()
+            .times(1)
+            .returning(|_| Ok(b"the-new-record".to_vec()));
+        storage
+            .expect_update_password()
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+        let other = FakeSession::new().with_user_id(user_id).build();
+        sessions
+            .expect_list_by_user()
+            .times(1)
+            .return_once(move |_| Ok(vec![other]));
+        sessions
+            .expect_revoke_by_id()
+            .times(1)
+            .return_once(|_| Err(SessionsError::Storage("boom".to_string())));
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            sessions,
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+            transactor.clone(),
+        )
+        .finish_change_password(FinishChangePassword {
+            user_id,
+            session_id: Uuid::now_v7(),
+            opaque_upload: b"the-upload".to_vec(),
+            encrypted_master_key: b"the-new-key".to_vec(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn finish_change_password_rejects_an_empty_encrypted_master_key() {
+        // No expectations at all: invalid input is rejected before the
+        // OPAQUE server or storage is reached.
+        let err = service(
+            MockUsersStorage::new(),
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .finish_change_password(FinishChangePassword {
+            user_id: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
+            opaque_upload: b"the-upload".to_vec(),
+            encrypted_master_key: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::Validation(_)));
     }
 
     const RECOVERY_AUTH_KEY: [u8; 32] = [7; 32];
@@ -3432,6 +3569,7 @@ mod tests {
         )
         .finish_change_password(FinishChangePassword {
             user_id: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
             opaque_upload: b"the-upload".to_vec(),
             encrypted_master_key: vec![0u8; 4097],
         })

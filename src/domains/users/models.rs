@@ -158,15 +158,19 @@ pub struct StartChangePassword {
     pub opaque_request: Vec<u8>,
 }
 
-/// Input to [`super::UsersService::finish_change_password`]. `user_id` comes
-/// from the caller's already-authenticated session (see `tools::auth`), not
-/// a request field, so it isn't validated here.
+/// Input to [`super::UsersService::finish_change_password`]. `user_id` and
+/// `session_id` come from the caller's already-authenticated session (see
+/// `tools::auth`), not request fields, so they aren't validated here.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct FinishChangePassword {
     pub user_id: Uuid,
+    /// The session making the change, the only one kept open.
+    pub session_id: Uuid,
     #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
     pub opaque_upload: Vec<u8>,
-    #[validate(length(max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
+    /// Required: an empty one would leave the account's data undecryptable
+    /// by every device that logs in afterwards.
+    #[validate(length(min = 1, max = MAX_ENCRYPTED_MASTER_KEY_LEN))]
     pub encrypted_master_key: Vec<u8>,
 }
 

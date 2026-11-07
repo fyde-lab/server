@@ -369,18 +369,21 @@ impl UsersServiceTrait for UsersGrpcService {
 
     /// Second and final step of changing password: persists the client's
     /// finalized OPAQUE registration record and re-encrypted master key in
-    /// place of the account's previous ones.
+    /// place of the account's previous ones, and closes every other session
+    /// of the user.
     async fn finish_change_password(
         &self,
         request: Request<FinishChangePasswordRequest>,
     ) -> Result<Response<FinishChangePasswordResponse>, Status> {
-        let user_id = auth::session(&request)?.user_id();
+        let session = auth::session(&request)?;
+        let (user_id, session_id) = (session.user_id(), session.id());
         let request = request.into_inner();
 
         match self
             .service
             .finish_change_password(FinishChangePassword {
                 user_id,
+                session_id,
                 opaque_upload: request.opaque_upload,
                 encrypted_master_key: request.encrypted_master_key,
             })
@@ -1364,7 +1367,7 @@ mod tests {
         let opaque_upload = opaque_change_password(&grpc, user_id, "new password").await;
         let mut finish_request = Request::new(FinishChangePasswordRequest {
             opaque_upload,
-            encrypted_master_key: Vec::new(),
+            encrypted_master_key: b"new-encrypted-master-key".to_vec(),
         });
         finish_request
             .extensions_mut()
@@ -1376,6 +1379,78 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn change_password_closes_every_other_session_of_the_user() {
+        let (grpc, pool) = grpc_service().await;
+        let registered = create_user(&grpc, "alice", "old password", "laptop").await;
+        let user_id = user_id_for(&grpc, "alice").await;
+        // A second device, e.g. a stolen phone still holding its token.
+        let phone = grpc
+            .sessions
+            .create(crate::domains::sessions::NewSession {
+                user_id,
+                name: "phone".to_string(),
+                admin: false,
+            })
+            .await
+            .unwrap();
+        let laptop = grpc
+            .sessions
+            .fetch_by_token(&registered.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let opaque_upload = opaque_change_password(&grpc, user_id, "new password").await;
+        let mut finish_request = Request::new(FinishChangePasswordRequest {
+            opaque_upload,
+            encrypted_master_key: b"new-encrypted-master-key".to_vec(),
+        });
+        finish_request.extensions_mut().insert(laptop.clone());
+        grpc.finish_change_password(finish_request).await.unwrap();
+
+        let remaining: Vec<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_all(&*pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec![laptop.id()]);
+        assert!(
+            grpc.sessions
+                .fetch_by_token(phone.token())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn change_password_rejects_an_empty_encrypted_master_key() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "alice", "old password", "device").await;
+        let user_id = user_id_for(&grpc, "alice").await;
+
+        let opaque_upload = opaque_change_password(&grpc, user_id, "new password").await;
+        let mut finish_request = Request::new(FinishChangePasswordRequest {
+            opaque_upload,
+            encrypted_master_key: Vec::new(),
+        });
+        finish_request
+            .extensions_mut()
+            .insert(FakeSession::new().with_user_id(user_id).build());
+        let err = grpc
+            .finish_change_password(finish_request)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        // The old password still works.
+        try_opaque_login(&grpc, "alice", "old password", "device")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

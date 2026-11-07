@@ -105,6 +105,10 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
   don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
   demotes an admin.
+- **users / password change** — `FinishChangePassword` replaces the OPAQUE record + master
+  key (required, non-empty) and closes every other session of the user, in one unit of work;
+  the calling session stays open. It only needs a session: the old password is checked
+  client-side, not proven to the server.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded reference
   data. Quotas are enforced in `service.rs` inside the caller's unit of work: size

@@ -85,7 +85,9 @@ service UsersService {
   // server persists in place of the account's previous record, alongside
   // the master key re-encrypted client-side under a key derived from the
   // new password's OPAQUE export key. Requires an active session, same as
-  // StartChangePassword.
+  // StartChangePassword, and a non-empty `encrypted_master_key`
+  // (INVALID_ARGUMENT otherwise). Closes every other session of the user in
+  // the same step: only the calling device stays signed in.
   rpc FinishChangePassword(FinishChangePasswordRequest) returns (FinishChangePasswordResponse);
 
   // Sets up the recovery key of the account behind the current session
