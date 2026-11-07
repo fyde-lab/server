@@ -146,6 +146,7 @@ async fn serve(
         scripts_service.clone(),
         changelog_service.clone(),
         attributes_service.clone(),
+        icons_service.clone(),
         transactor,
     ));
 

@@ -31,6 +31,15 @@ pub trait IconsStorage: Send + Sync {
 
     /// Whether an icon matching `id` exists.
     async fn exists(&self, id: Uuid) -> Result<bool>;
+
+    /// Deletes every icon `user_id` created that no script points at,
+    /// returning how many were deleted.
+    async fn delete_unused_created_by(&self, user_id: Uuid) -> Result<u64>;
+
+    /// Makes the owner of a script pointing at it (the earliest such
+    /// script, by id) the creator of every icon `user_id` created that a
+    /// script points at.
+    async fn transfer_used_created_by(&self, user_id: Uuid) -> Result<()>;
 }
 
 /// An [`IconsStorage`] backed by a Postgres database.
@@ -116,6 +125,48 @@ impl IconsStorage for PostgresIconsStorage {
 
         Ok(row.is_some())
     }
+
+    async fn delete_unused_created_by(&self, user_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query(
+            "DELETE FROM icons WHERE created_by = $1 \
+             AND NOT EXISTS (SELECT 1 FROM scripts WHERE scripts.icon_id = icons.id)",
+        )
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            storage_err(
+                &format!("failed to delete the unused icons of user {user_id}"),
+                err,
+            )
+        })?;
+
+        Ok(result.rows_affected())
+    }
+
+    async fn transfer_used_created_by(&self, user_id: Uuid) -> Result<()> {
+        let mut conn = self.connection().await?;
+        sqlx::query(
+            "UPDATE icons SET created_by = ( \
+                 SELECT scripts.user_id FROM scripts WHERE scripts.icon_id = icons.id \
+                 ORDER BY scripts.id LIMIT 1 \
+             ) \
+             WHERE created_by = $1 \
+             AND EXISTS (SELECT 1 FROM scripts WHERE scripts.icon_id = icons.id)",
+        )
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            storage_err(
+                &format!("failed to transfer the used icons of user {user_id}"),
+                err,
+            )
+        })?;
+
+        Ok(())
+    }
 }
 
 fn row_to_icon(row: sqlx::postgres::PgRow) -> Result<Icon> {
@@ -196,6 +247,58 @@ mod tests {
 
         assert!(storage.exists(icon.id()).await.unwrap());
         assert!(!storage.exists(Uuid::now_v7()).await.unwrap());
+    }
+
+    /// Inserts a script owned by `user_id` showing `icon_id`.
+    async fn insert_script_with_icon(pool: &PgPool, script_id: Uuid, user_id: Uuid, icon_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated, icon_id) VALUES ($1, $2, 1, 'return {}', 1700000000, $3)",
+        )
+        .bind(script_id)
+        .bind(user_id)
+        .bind(icon_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletes_only_the_unused_icons_a_user_created() {
+        let (storage, pool) = storage().await;
+        let (user_id, other_id) = (Uuid::now_v7(), Uuid::now_v7());
+        crate::testing::insert_fixture_user(&pool, user_id).await;
+        crate::testing::insert_fixture_user(&pool, other_id).await;
+        let unused = FakeIcon::new().with_created_by(user_id).build();
+        let used = FakeIcon::new().with_created_by(user_id).build();
+        let someone_elses = FakeIcon::new().with_created_by(other_id).build();
+        for icon in [&unused, &used, &someone_elses] {
+            storage.insert(icon).await.unwrap();
+        }
+        insert_script_with_icon(&pool, Uuid::now_v7(), other_id, used.id).await;
+
+        assert_eq!(storage.delete_unused_created_by(user_id).await.unwrap(), 1);
+        assert!(!storage.exists(unused.id).await.unwrap());
+        assert!(storage.exists(used.id).await.unwrap());
+        assert!(storage.exists(someone_elses.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn transfers_a_used_icon_to_its_earliest_scripts_owner() {
+        let (storage, pool) = storage().await;
+        let (user_id, first_id, second_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for id in [user_id, first_id, second_id] {
+            crate::testing::insert_fixture_user(&pool, id).await;
+        }
+        let used = FakeIcon::new().with_created_by(user_id).build();
+        storage.insert(&used).await.unwrap();
+        let earliest_script = Uuid::now_v7();
+        insert_script_with_icon(&pool, earliest_script, first_id, used.id).await;
+        insert_script_with_icon(&pool, Uuid::now_v7(), second_id, used.id).await;
+
+        storage.transfer_used_created_by(user_id).await.unwrap();
+
+        let icon = storage.fetch_by_id(used.id).await.unwrap().unwrap();
+        assert_eq!(icon.created_by, first_id);
     }
 
     #[tokio::test]

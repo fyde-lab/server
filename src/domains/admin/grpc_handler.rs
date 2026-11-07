@@ -719,4 +719,60 @@ mod tests {
 
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
+
+    /// Inserts an icon created by `created_by`, returning its id.
+    async fn insert_icon(pool: &PgPool, created_by: Uuid) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO icons (id, content, checksum, created_at, created_by) VALUES ($1, $2, $3, 1700000000, $4)",
+        )
+        .bind(id)
+        .bind(id.as_bytes().to_vec())
+        .bind(id.to_string())
+        .bind(created_by)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_who_created_icons_keeps_the_ones_still_in_use() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, _) = insert_user(&database, "alice", "user").await;
+        let (bob_id, _) = insert_user(&database, "bob", "user").await;
+        // Alice uploaded both; Bob's script uses one (icons are deduplicated
+        // across users, so the first uploader stays their creator).
+        let unused_icon = insert_icon(&database, user_id).await;
+        let shared_icon = insert_icon(&database, user_id).await;
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated, icon_id) VALUES ($1, $2, 1, 'return {}', 1700000000, $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(bob_id)
+        .bind(shared_icon)
+        .execute(&*database)
+        .await
+        .unwrap();
+        let mut client = client(&url).await;
+
+        client
+            .delete_user(authorized(
+                DeleteUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        let icons: Vec<(Uuid, Uuid)> = sqlx::query_as("SELECT id, created_by FROM icons")
+            .fetch_all(&*database)
+            .await
+            .unwrap();
+        // The unused one is gone; the shared one now counts as Bob's.
+        assert_eq!(icons, vec![(shared_icon, bob_id)]);
+        assert!(!icons.iter().any(|(id, _)| *id == unused_icon));
+    }
 }

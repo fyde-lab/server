@@ -7,7 +7,10 @@ use validator::{Validate, ValidationErrors};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::storage_postgres::IconsStorage;
-use super::{CheckIconExists, CreateIcon, FetchIcon, Icon, IconsError, IconsService, Result};
+use super::{
+    CheckIconExists, CreateIcon, FetchIcon, Icon, IconsError, IconsService, ReleaseUserIcons,
+    Result,
+};
 
 fn invalid_input(errors: ValidationErrors) -> IconsError {
     IconsError::InvalidInput(errors.to_string())
@@ -94,6 +97,19 @@ impl IconsService for DefaultIconsService {
         let CheckIconExists { icon_id } = input;
 
         self.storage.exists(icon_id).await
+    }
+
+    async fn release_all_for_user(&self, input: ReleaseUserIcons) -> Result<u64> {
+        let ReleaseUserIcons { user_id } = input;
+
+        // Both or neither: a half-released user still can't be deleted.
+        self.transactor
+            .transaction(async {
+                let deleted = self.storage.delete_unused_created_by(user_id).await?;
+                self.storage.transfer_used_created_by(user_id).await?;
+                Ok(deleted)
+            })
+            .await
     }
 }
 
@@ -207,6 +223,39 @@ mod tests {
 
         // Asserts
         assert_eq!(icon, existing);
+    }
+
+    #[tokio::test]
+    async fn releases_a_users_icons_in_one_unit_of_work() {
+        let mut storage = MockIconsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        let user_id = Uuid::now_v7();
+        let mut sequence = mockall::Sequence::new();
+        storage
+            .expect_delete_unused_created_by()
+            .with(eq(user_id))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .return_once(|_| Ok(2));
+        storage
+            .expect_transfer_used_created_by()
+            .with(eq(user_id))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .return_once(|_| Ok(()));
+
+        let deleted = service(
+            storage,
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+            transactor.clone(),
+        )
+        .release_all_for_user(ReleaseUserIcons { user_id })
+        .await
+        .unwrap();
+
+        assert_eq!(deleted, 2);
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
     }
 
     #[tokio::test]

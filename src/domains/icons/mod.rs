@@ -6,7 +6,7 @@ mod storage_postgres;
 pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeIcon;
-pub use models::{CheckIconExists, CreateIcon, FetchIcon, Icon};
+pub use models::{CheckIconExists, CreateIcon, FetchIcon, Icon, ReleaseUserIcons};
 pub use service::DefaultIconsService;
 pub use storage_postgres::PostgresIconsStorage;
 
@@ -54,4 +54,13 @@ pub trait IconsService: Send + Sync {
     /// Whether an icon matching `input.icon_id` exists, without loading its
     /// content.
     async fn exists(&self, input: CheckIconExists) -> Result<bool>;
+
+    /// Lets go of every icon `input.user_id` created, so the user can be
+    /// deleted: deletes those no script shows anymore, and makes the owner
+    /// of a script showing each other one its creator instead (icons are
+    /// shared by content, so another user's script can show one this user
+    /// uploaded first). Returns how many were deleted. Call it once the
+    /// user's own scripts are gone, in the same unit of work as the rest of
+    /// the deletion.
+    async fn release_all_for_user(&self, input: ReleaseUserIcons) -> Result<u64>;
 }

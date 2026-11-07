@@ -113,6 +113,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   readable by any signed-in user. Immutable once created, so clients cache them by id for good;
   `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `created_by`
   is the session's user (never caller-supplied), kept from the first creator on a dedup hit.
+  Deleting a user (`admin::delete_user`, after its scripts) deletes the icons it created that no
+  script shows and makes a showing script's owner the creator of the others
+  (`release_all_for_user`): `created_by` is a NOT NULL foreign key.
   `scripts`
   checks an `icon_id` exists (`IconsService::exists`) on create/update.
 - **usage** — reads each figure from its owning domain; the user always comes from the

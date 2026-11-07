@@ -7,6 +7,7 @@ use validator::{Validate, ValidationErrors};
 use crate::domains::accounts::{self, AccountsError, AccountsService};
 use crate::domains::attributes::{self, AttributesService};
 use crate::domains::changelog;
+use crate::domains::icons::{self, IconsService};
 use crate::domains::plans::{Plan, PlansService};
 use crate::domains::scripts::{self, ScriptsError, ScriptsPage, ScriptsService};
 use crate::domains::sessions::{self, SessionsError, SessionsService};
@@ -48,6 +49,7 @@ pub struct DefaultAdminService {
     scripts: Arc<dyn ScriptsService>,
     changelog: Arc<dyn changelog::Service>,
     attributes: Arc<dyn AttributesService>,
+    icons: Arc<dyn IconsService>,
     transactor: Arc<dyn Transactor>,
 }
 
@@ -61,6 +63,7 @@ impl DefaultAdminService {
         scripts: Arc<dyn ScriptsService>,
         changelog: Arc<dyn changelog::Service>,
         attributes: Arc<dyn AttributesService>,
+        icons: Arc<dyn IconsService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -71,6 +74,7 @@ impl DefaultAdminService {
             scripts,
             changelog,
             attributes,
+            icons,
             transactor,
         }
     }
@@ -277,6 +281,14 @@ impl AdminService for DefaultAdminService {
                     .map_err(storage_err(format!(
                         "failed to delete the scripts of user {user_id}"
                     )))?;
+                // After the user's own scripts are gone, so the icons only
+                // they showed count as unused.
+                self.icons
+                    .release_all_for_user(icons::ReleaseUserIcons { user_id })
+                    .await
+                    .map_err(storage_err(format!(
+                        "failed to release the icons of user {user_id}"
+                    )))?;
                 self.changelog
                     .delete_all_for_user(changelog::DeleteUserEntries { user_id })
                     .await
@@ -442,6 +454,7 @@ mod tests {
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::attributes::MockAttributesService;
     use crate::domains::changelog::MockService as MockChangelogService;
+    use crate::domains::icons::MockIconsService;
     use crate::domains::plans::{FakePlan, MockPlansService};
     use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
@@ -460,6 +473,7 @@ mod tests {
         scripts: MockScriptsService,
         changelog: MockChangelogService,
         attributes: MockAttributesService,
+        icons: MockIconsService,
     }
 
     impl Mocks {
@@ -472,6 +486,7 @@ mod tests {
                 scripts: MockScriptsService::new(),
                 changelog: MockChangelogService::new(),
                 attributes: MockAttributesService::new(),
+                icons: MockIconsService::new(),
             }
         }
 
@@ -484,6 +499,7 @@ mod tests {
                 Arc::new(self.scripts),
                 Arc::new(self.changelog),
                 Arc::new(self.attributes),
+                Arc::new(self.icons),
                 transactor,
             )
         }
@@ -843,6 +859,12 @@ mod tests {
             .scripts
             .expect_delete_all_for_user()
             .with(eq(scripts::DeleteUserScripts { user_id }))
+            .times(1)
+            .return_once(|_| Ok(1));
+        mocks
+            .icons
+            .expect_release_all_for_user()
+            .with(eq(icons::ReleaseUserIcons { user_id }))
             .times(1)
             .return_once(|_| Ok(1));
         mocks

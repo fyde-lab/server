@@ -63,6 +63,14 @@ pub struct CheckIconExists {
     pub icon_id: Uuid,
 }
 
+/// Input to [`super::IconsService::release_all_for_user`]. Not validated:
+/// only `admin::AdminService::delete_user` calls it, with a user id it
+/// looked up itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseUserIcons {
+    pub user_id: Uuid,
+}
+
 /// Builds an [`Icon`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]
