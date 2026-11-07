@@ -296,7 +296,10 @@ pub struct ScriptMetadataPage {
     pub next_page_token: Option<String>,
 }
 
-/// A new script to be created by the scripts service.
+/// A new script to be created by the scripts service, owned by `user_id`.
+/// Not validated here beyond its type and icon: only reachable through
+/// `admin::AdminService::create_script`, which validates its own input
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScript {
     pub user_id: Uuid,
@@ -312,11 +315,12 @@ pub struct NewScript {
     pub r#type: String,
 }
 
-/// A request to update an existing script, made by `user_id`.
+/// A request to update an existing script, whoever owns it. Not validated
+/// here beyond its type and icon: only reachable through
+/// `admin::AdminService::update_script`, which validates its own input first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateScript {
     pub id: Uuid,
-    pub user_id: Uuid,
     pub name: String,
     pub description: String,
     pub short_description: String,

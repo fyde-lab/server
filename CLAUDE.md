@@ -107,6 +107,10 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
   itself.
+  Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
+  enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
+  them through the `scripts`/`icons` services, after validating every field in
+  `admin/models.rs` (`ScriptContent`). An admin updates any script, whoever owns it.
 - **attributes** — definitions only (values stay in client-encrypted metadata). Defaults
   have `user_id NULL`; a user can't redefine a default's name; max 100 per user.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
@@ -117,11 +121,11 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   (`latest_id_for_user`, under that user's `record_locks` lock), never another user's, so
   each user's entries form one chain clients check for gaps.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
-  readable by any signed-in user. Immutable once created, so clients cache them by id for good;
-  `create` dedups by SHA-256 of the content (same image → same id). Max 1 MiB. `created_by`
-  is the session's user (never caller-supplied), kept from the first creator on a dedup hit.
-  `scripts`
-  checks an `icon_id` exists (`IconsService::exists`) on create/update.
+  readable by any signed-in user, created only by admins (`admin.v1`'s `CreateIcon`).
+  Immutable once created, so clients cache them by id for good; `create` dedups by SHA-256 of
+  the content (same image → same id). Max 1 MiB. `created_by` is the session's admin (never
+  caller-supplied), kept from the first creator on a dedup hit. `scripts` checks an `icon_id`
+  exists (`IconsService::exists`) on create/update.
 - **usage** — reads each figure from its owning domain; the user always comes from the
   session, never the request.
 

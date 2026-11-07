@@ -4,8 +4,9 @@ mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers, RevokeSession, RevokeUserSessions,
-    SetAccountPlan, SetScriptVisibility, SetUserRole, Stats, UserDetails, UserSummary, UsersPage,
+    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers,
+    RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan, SetScriptVisibility,
+    SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -13,8 +14,9 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 
+use crate::domains::icons::Icon;
 use crate::domains::plans::Plan;
-use crate::domains::scripts::ScriptsPage;
+use crate::domains::scripts::{Script, ScriptsPage};
 use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error)]
@@ -103,4 +105,20 @@ pub trait AdminService: Send + Sync {
     /// Deletes `input.script_id`, whoever owns it. Fails with
     /// [`AdminError::NotFound`] if it doesn't exist.
     async fn delete_script(&self, input: DeleteScript) -> Result<()>;
+
+    /// Creates a script owned by `input.actor_id`, at version 1. Fails with
+    /// [`AdminError::InvalidInput`] if a field is out of bounds, its type
+    /// unknown, or its icon doesn't exist.
+    async fn create_script(&self, input: CreateScript) -> Result<Script>;
+
+    /// Replaces `input.script_id`'s content and metadata, whoever owns it,
+    /// incrementing its version. Fails with [`AdminError::NotFound`] if it
+    /// doesn't exist, and [`AdminError::InvalidInput`] like
+    /// [`Self::create_script`].
+    async fn update_script(&self, input: UpdateScript) -> Result<Script>;
+
+    /// Stores `input.content` as an icon created by `input.actor_id`, or
+    /// returns the existing icon with the very same content. Fails with
+    /// [`AdminError::InvalidInput`] if the content is empty or too large.
+    async fn create_icon(&self, input: CreateIcon) -> Result<Icon>;
 }
