@@ -138,6 +138,28 @@ mod tests {
     use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::DefaultUuidProvider;
 
+    /// Every default attribute the migrations seed, with its type.
+    const DEFAULTS: [(&str, ProtoType); 18] = [
+        ("issued_on", ProtoType::Date),
+        ("issuer", ProtoType::String),
+        ("reference", ProtoType::String),
+        ("period_start", ProtoType::Date),
+        ("period_end", ProtoType::Date),
+        ("total_amount", ProtoType::Amount),
+        ("due_on", ProtoType::Date),
+        ("gross_pay", ProtoType::Amount),
+        ("net_pay", ProtoType::Amount),
+        ("tax_year", ProtoType::Integer),
+        ("tax_amount", ProtoType::Amount),
+        ("reimbursed_amount", ProtoType::Amount),
+        ("care_date", ProtoType::Date),
+        ("reference_tax_income", ProtoType::Amount),
+        ("balance", ProtoType::Amount),
+        ("rent_amount", ProtoType::Amount),
+        ("benefit_amount", ProtoType::Amount),
+        ("donation_amount", ProtoType::Amount),
+    ];
+
     async fn grpc_service() -> (GrpcService, TestDatabase) {
         let pool = TestDatabase::create().await.unwrap();
         let service: Arc<dyn AttributesService> = Arc::new(DefaultAttributesService::new(
@@ -197,18 +219,26 @@ mod tests {
         assert_eq!(set.name, "warranty_end");
         assert_eq!(set.r#type, ProtoType::Date as i32);
         assert!(!set.is_default);
-        assert_eq!(attributes.len(), 11 + 1);
+        assert_eq!(attributes.len(), DEFAULTS.len() + 1);
+        let (defaults, own) = attributes.split_at(DEFAULTS.len());
+        assert!(defaults.iter().all(|attribute| attribute.is_default));
         assert!(
-            attributes[..11]
+            defaults
                 .iter()
-                .all(|attribute| attribute.is_default)
+                .all(|attribute| !attribute.description.is_empty())
         );
-        assert_eq!(attributes[11], set);
-        let net_pay = attributes
+        let mut listed: Vec<(&str, i32)> = defaults
             .iter()
-            .find(|attribute| attribute.name == "net_pay")
-            .unwrap();
-        assert_eq!(net_pay.r#type, ProtoType::Amount as i32);
+            .map(|attribute| (attribute.name.as_str(), attribute.r#type))
+            .collect();
+        listed.sort();
+        let mut expected: Vec<(&str, i32)> = DEFAULTS
+            .iter()
+            .map(|(name, r#type)| (*name, *r#type as i32))
+            .collect();
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert_eq!(own, [set]);
     }
 
     #[tokio::test]
@@ -240,7 +270,7 @@ mod tests {
 
         assert_eq!(second.id, first.id);
         assert_eq!(second.r#type, ProtoType::Date as i32);
-        assert_eq!(attributes.len(), 11 + 1);
+        assert_eq!(attributes.len(), DEFAULTS.len() + 1);
     }
 
     #[tokio::test]
@@ -249,12 +279,14 @@ mod tests {
         let session = FakeSession::new().build();
         crate::testing::insert_fixture_user(&pool, session.user_id()).await;
 
-        let status = grpc
-            .set_attribute(set_request(&session, "net_pay", ProtoType::Amount))
-            .await
-            .unwrap_err();
+        for (name, r#type) in DEFAULTS {
+            let status = grpc
+                .set_attribute(set_request(&session, name, r#type))
+                .await
+                .unwrap_err();
 
-        assert_eq!(status.code(), tonic::Code::AlreadyExists);
+            assert_eq!(status.code(), tonic::Code::AlreadyExists, "{name}");
+        }
     }
 
     #[tokio::test]

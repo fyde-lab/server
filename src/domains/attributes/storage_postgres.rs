@@ -211,6 +211,10 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "balance",
+                "benefit_amount",
+                "care_date",
+                "donation_amount",
                 "due_on",
                 "gross_pay",
                 "issued_on",
@@ -219,6 +223,9 @@ mod tests {
                 "period_end",
                 "period_start",
                 "reference",
+                "reference_tax_income",
+                "reimbursed_amount",
+                "rent_amount",
                 "tax_amount",
                 "tax_year",
                 "total_amount",
@@ -248,9 +255,10 @@ mod tests {
 
         let attributes = storage.list_for_user(user_id).await.unwrap();
 
-        assert_eq!(attributes.len(), 11 + 2);
-        assert!(attributes[..11].iter().all(Attribute::is_default));
-        assert_eq!(attributes[11..], [apple, zebra]);
+        // 18 defaults: 0012's, then 0019's.
+        assert_eq!(attributes.len(), 18 + 2);
+        assert!(attributes[..18].iter().all(Attribute::is_default));
+        assert_eq!(attributes[18..], [apple, zebra]);
     }
 
     #[tokio::test]
