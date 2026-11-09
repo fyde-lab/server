@@ -1,0 +1,215 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use validator::{Validate, ValidationErrors};
+
+use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
+
+use super::storage_postgres::ReportsStorage;
+use super::{Report, ReportsError, ReportsService, Result, UploadReport};
+
+fn invalid_input(errors: ValidationErrors) -> ReportsError {
+    ReportsError::InvalidInput(errors.to_string())
+}
+
+/// The default [`ReportsService`] implementation: validates a report and
+/// assigns its id and upload time, delegating persistence to an injected
+/// [`ReportsStorage`].
+pub struct DefaultReportsService {
+    storage: Arc<dyn ReportsStorage>,
+    uuid_provider: Arc<dyn UuidProvider>,
+    clock_provider: Arc<dyn ClockProvider>,
+}
+
+impl DefaultReportsService {
+    pub fn new(
+        storage: Arc<dyn ReportsStorage>,
+        uuid_provider: Arc<dyn UuidProvider>,
+        clock_provider: Arc<dyn ClockProvider>,
+    ) -> Self {
+        Self {
+            storage,
+            uuid_provider,
+            clock_provider,
+        }
+    }
+}
+
+#[async_trait]
+impl ReportsService for DefaultReportsService {
+    async fn upload(&self, input: UploadReport) -> Result<Report> {
+        input.validate().map_err(invalid_input)?;
+        let UploadReport {
+            report,
+            user_note,
+            device_type,
+            client_id,
+            script_id,
+            script_version,
+            duration_ms,
+        } = input;
+        let device_type = device_type.ok_or_else(|| {
+            ReportsError::InvalidInput("device_type: must be specified".to_string())
+        })?;
+
+        let report = Report {
+            id: self.uuid_provider.generate(),
+            report,
+            user_note,
+            device_type,
+            client_id,
+            script_id,
+            script_version,
+            duration: Duration::from_millis(duration_ms),
+            created_at: self.clock_provider.now(),
+        };
+        self.storage.insert(&report).await?;
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domains::reports::storage_postgres::MockReportsStorage;
+    use crate::domains::reports::{DeviceType, FakeReport};
+    use crate::tools::clock::MockClockProvider;
+    use crate::tools::uuid::MockUuidProvider;
+    use uuid::Uuid;
+
+    fn service(
+        storage: MockReportsStorage,
+        uuid_provider: MockUuidProvider,
+        clock_provider: MockClockProvider,
+    ) -> DefaultReportsService {
+        DefaultReportsService::new(
+            Arc::new(storage),
+            Arc::new(uuid_provider),
+            Arc::new(clock_provider),
+        )
+    }
+
+    fn valid_upload() -> UploadReport {
+        UploadReport {
+            report: r#"{"ok":false}"#.to_string(),
+            user_note: Some("It failed".to_string()),
+            device_type: Some(DeviceType::Desktop),
+            client_id: "fyde-desktop".to_string(),
+            script_id: Uuid::now_v7(),
+            script_version: 2,
+            duration_ms: 1_500,
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_a_report_with_a_new_id_and_the_current_time() {
+        // Init
+        let mut storage = MockReportsStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let id = Uuid::now_v7();
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let input = valid_upload();
+        let expected = FakeReport::new()
+            .with_id(id)
+            .with_report(input.report.clone())
+            .with_user_note(input.user_note.as_deref())
+            .with_device_type(DeviceType::Desktop)
+            .with_client_id(input.client_id.clone())
+            .with_script_id(input.script_id)
+            .with_script_version(input.script_version)
+            .with_duration(Duration::from_millis(input.duration_ms))
+            .with_created_at(now)
+            .build();
+
+        // Mocks
+        uuid_provider.expect_generate().times(1).return_const(id);
+        clock_provider.expect_now().times(1).return_const(now);
+        let inserted = expected.clone();
+        storage
+            .expect_insert()
+            .withf(move |report| *report == inserted)
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let report = service(storage, uuid_provider, clock_provider)
+            .upload(input)
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(report, expected);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_report_before_touching_storage() {
+        // Run
+        let err = service(
+            MockReportsStorage::new(),
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+        )
+        .upload(UploadReport {
+            report: "not json".to_string(),
+            ..valid_upload()
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ReportsError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_missing_device_type() {
+        // Run
+        let err = service(
+            MockReportsStorage::new(),
+            MockUuidProvider::new(),
+            MockClockProvider::new(),
+        )
+        .upload(UploadReport {
+            device_type: None,
+            ..valid_upload()
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(
+            matches!(&err, ReportsError::InvalidInput(message) if message.contains("device_type")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn propagates_a_storage_failure() {
+        // Init
+        let mut storage = MockReportsStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Mocks
+        uuid_provider.expect_generate().return_const(Uuid::now_v7());
+        clock_provider
+            .expect_now()
+            .return_const(std::time::UNIX_EPOCH);
+        storage
+            .expect_insert()
+            .times(1)
+            .return_once(|_| Err(ReportsError::Storage("boom".to_string())));
+
+        // Run
+        let err = service(storage, uuid_provider, clock_provider)
+            .upload(valid_upload())
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ReportsError::Storage(_)), "{err:?}");
+    }
+}

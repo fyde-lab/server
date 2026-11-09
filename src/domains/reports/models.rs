@@ -1,0 +1,365 @@
+use std::time::{Duration, SystemTime};
+
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use uuid::Uuid;
+use validator::{Validate, ValidationError};
+
+/// The largest a report can be, in bytes (1 MiB).
+pub const MAX_REPORT_SIZE: usize = 1024 * 1024;
+/// The longest a user note can be, in characters.
+pub const MAX_USER_NOTE_LEN: u64 = 4096;
+pub const MAX_CLIENT_ID_LEN: u64 = 64;
+/// Script versions are stored as `BIGINT`.
+pub const MAX_SCRIPT_VERSION: u64 = i64::MAX as u64;
+/// The longest a run can have taken, in milliseconds (24 hours).
+pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The kind of device a report was generated on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceType {
+    Android,
+    Ios,
+    Desktop,
+    Web,
+}
+
+impl DeviceType {
+    /// The name this type is persisted under.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Desktop => "desktop",
+            Self::Web => "web",
+        }
+    }
+}
+
+/// A report a client generated locally after running a script. Carries
+/// nothing identifying the user who uploaded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub(super) id: Uuid,
+    /// A JSON object, stored as sent.
+    pub(super) report: String,
+    pub(super) user_note: Option<String>,
+    pub(super) device_type: DeviceType,
+    pub(super) client_id: String,
+    pub(super) script_id: Uuid,
+    pub(super) script_version: u64,
+    pub(super) duration: Duration,
+    pub(super) created_at: SystemTime,
+}
+
+impl Report {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
+/// Input to [`super::ReportsService::upload`]. Deliberately has no field
+/// for the uploader's session or user.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct UploadReport {
+    #[validate(custom(function = "json_object"))]
+    pub report: String,
+    #[validate(
+        length(min = 1, max = MAX_USER_NOTE_LEN),
+        custom(function = "user_note_charset")
+    )]
+    pub user_note: Option<String>,
+    /// `None` when the caller didn't pick one, which the service rejects.
+    pub device_type: Option<DeviceType>,
+    #[validate(
+        length(min = 1, max = MAX_CLIENT_ID_LEN),
+        custom(function = "client_id_charset")
+    )]
+    pub client_id: String,
+    pub script_id: Uuid,
+    #[validate(range(max = MAX_SCRIPT_VERSION))]
+    pub script_version: u64,
+    #[validate(range(max = MAX_DURATION_MS))]
+    pub duration_ms: u64,
+}
+
+/// Checks `report` is a JSON object of at most [`MAX_REPORT_SIZE`] bytes
+/// (checked first, so an oversized report is never parsed).
+fn json_object(report: &str) -> Result<(), ValidationError> {
+    if report.len() > MAX_REPORT_SIZE {
+        return Err(ValidationError::new("too_large")
+            .with_message(format!("must be at most {MAX_REPORT_SIZE} bytes").into()));
+    }
+    match serde_json::from_str::<serde_json::Value>(report) {
+        Ok(serde_json::Value::Object(_)) => Ok(()),
+        _ => Err(ValidationError::new("invalid_json").with_message("must be a JSON object".into())),
+    }
+}
+
+/// Checks a note is visible text: letters, combining marks, digits,
+/// punctuation, symbols, plain spaces, tabs and line breaks. Refuses other
+/// control and format characters (zero-width, bidirectional overrides, ...)
+/// for the same reason `users`' device names do.
+fn user_note_charset(note: &str) -> Result<(), ValidationError> {
+    let allowed = |c: char| {
+        matches!(c, ' ' | '\t' | '\n' | '\r')
+            || matches!(
+                c.general_category_group(),
+                GeneralCategoryGroup::Letter
+                    | GeneralCategoryGroup::Mark
+                    | GeneralCategoryGroup::Number
+                    | GeneralCategoryGroup::Punctuation
+                    | GeneralCategoryGroup::Symbol
+            )
+    };
+    if note.trim().is_empty() || !note.chars().all(allowed) {
+        return Err(ValidationError::new("invalid_character").with_message(
+            "must be visible text: letters, digits, punctuation, symbols, spaces and line breaks only"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The same charset as `clients`' ids.
+fn client_id_charset(id: &str) -> Result<(), ValidationError> {
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ValidationError::new("invalid_character")
+            .with_message("must only contain lowercase ASCII letters, digits or '-'".into()));
+    }
+    Ok(())
+}
+
+/// Builds a [`Report`] filled with random-but-plausible data, overridable
+/// field by field, for use in tests.
+#[cfg(test)]
+pub(crate) struct FakeReport {
+    report: Report,
+}
+
+#[cfg(test)]
+impl FakeReport {
+    pub(crate) fn new() -> Self {
+        use crate::testing::{random_bool, random_hex, random_past_time, random_u64};
+
+        Self {
+            report: Report {
+                id: Uuid::now_v7(),
+                report: format!(r#"{{"run":"{}"}}"#, random_hex(8)),
+                user_note: random_bool().then(|| format!("note {}", random_hex(4))),
+                device_type: [
+                    DeviceType::Android,
+                    DeviceType::Ios,
+                    DeviceType::Desktop,
+                    DeviceType::Web,
+                ][random_u64(4) as usize],
+                client_id: "fyde-android".to_string(),
+                script_id: Uuid::now_v7(),
+                script_version: random_u64(100) + 1,
+                duration: Duration::from_millis(random_u64(60_000)),
+                created_at: random_past_time(),
+            },
+        }
+    }
+
+    pub(crate) fn with_id(mut self, id: Uuid) -> Self {
+        self.report.id = id;
+        self
+    }
+
+    pub(crate) fn with_report(mut self, report: impl Into<String>) -> Self {
+        self.report.report = report.into();
+        self
+    }
+
+    pub(crate) fn with_user_note(mut self, user_note: Option<&str>) -> Self {
+        self.report.user_note = user_note.map(str::to_string);
+        self
+    }
+
+    pub(crate) fn with_device_type(mut self, device_type: DeviceType) -> Self {
+        self.report.device_type = device_type;
+        self
+    }
+
+    pub(crate) fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
+        self.report.client_id = client_id.into();
+        self
+    }
+
+    pub(crate) fn with_script_id(mut self, script_id: Uuid) -> Self {
+        self.report.script_id = script_id;
+        self
+    }
+
+    pub(crate) fn with_script_version(mut self, script_version: u64) -> Self {
+        self.report.script_version = script_version;
+        self
+    }
+
+    pub(crate) fn with_duration(mut self, duration: Duration) -> Self {
+        self.report.duration = duration;
+        self
+    }
+
+    pub(crate) fn with_created_at(mut self, created_at: SystemTime) -> Self {
+        self.report.created_at = created_at;
+        self
+    }
+
+    pub(crate) fn build(self) -> Report {
+        self.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_upload() -> UploadReport {
+        UploadReport {
+            report: r#"{"steps":[{"name":"login","ok":true}]}"#.to_string(),
+            user_note: Some("It hung on the login page.\nTried twice.".to_string()),
+            device_type: Some(DeviceType::Android),
+            client_id: "fyde-android".to_string(),
+            script_id: Uuid::now_v7(),
+            script_version: 3,
+            duration_ms: 12_345,
+        }
+    }
+
+    #[test]
+    fn a_well_formed_upload_is_valid() {
+        assert!(valid_upload().validate().is_ok());
+        assert!(
+            UploadReport {
+                user_note: None,
+                ..valid_upload()
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_report_must_be_a_json_object() {
+        for report in ["", "not json", "[1, 2]", "\"text\"", "null", "{\"a\":"] {
+            let input = UploadReport {
+                report: report.to_string(),
+                ..valid_upload()
+            };
+            assert!(input.validate().is_err(), "{report:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn a_report_is_bounded_in_bytes() {
+        let padding = "a".repeat(MAX_REPORT_SIZE - r#"{"a":""}"#.len());
+        let at_limit = format!(r#"{{"a":"{padding}"}}"#);
+        let over_limit = format!(r#"{{"a":"{padding}a"}}"#);
+
+        assert!(
+            UploadReport {
+                report: at_limit,
+                ..valid_upload()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            UploadReport {
+                report: over_limit,
+                ..valid_upload()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_user_note_must_be_visible_text_within_bounds() {
+        let too_long = "a".repeat(MAX_USER_NOTE_LEN as usize + 1);
+        for note in [
+            "",
+            "   ",
+            "a\u{0}b",
+            "a\u{202E}b",
+            "a\u{200B}b",
+            too_long.as_str(),
+        ] {
+            let input = UploadReport {
+                user_note: Some(note.to_string()),
+                ..valid_upload()
+            };
+            assert!(input.validate().is_err(), "{note:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn a_client_id_outside_the_charset_or_bounds_is_invalid() {
+        let too_long = "a".repeat(MAX_CLIENT_ID_LEN as usize + 1);
+        for client_id in ["", "Fyde", "fyde_cli", "fyde cli", too_long.as_str()] {
+            let input = UploadReport {
+                client_id: client_id.to_string(),
+                ..valid_upload()
+            };
+            assert!(input.validate().is_err(), "{client_id:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn numbers_are_bounded() {
+        assert!(
+            UploadReport {
+                duration_ms: MAX_DURATION_MS + 1,
+                ..valid_upload()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            UploadReport {
+                script_version: MAX_SCRIPT_VERSION + 1,
+                ..valid_upload()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn with_methods_override_defaults() {
+        let id = Uuid::now_v7();
+        let script_id = Uuid::now_v7();
+        let created_at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let report = FakeReport::new()
+            .with_id(id)
+            .with_report("{}")
+            .with_user_note(Some("note"))
+            .with_device_type(DeviceType::Ios)
+            .with_client_id("fyde-ios")
+            .with_script_id(script_id)
+            .with_script_version(7)
+            .with_duration(Duration::from_millis(42))
+            .with_created_at(created_at)
+            .build();
+
+        assert_eq!(
+            report,
+            Report {
+                id,
+                report: "{}".to_string(),
+                user_note: Some("note".to_string()),
+                device_type: DeviceType::Ios,
+                client_id: "fyde-ios".to_string(),
+                script_id,
+                script_version: 7,
+                duration: Duration::from_millis(42),
+                created_at,
+            }
+        );
+    }
+}

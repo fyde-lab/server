@@ -23,6 +23,7 @@ use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
 use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
+use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
 use domains::status;
@@ -167,6 +168,13 @@ pub(crate) async fn serve_with_limits(
         transactor.clone(),
     ));
 
+    let reports_storage = PostgresReportsStorage::new(pool.clone());
+    let reports_service: Arc<dyn reports::ReportsService> = Arc::new(DefaultReportsService::new(
+        Arc::new(reports_storage),
+        uuid_provider.clone(),
+        clock_provider.clone(),
+    ));
+
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
@@ -226,6 +234,7 @@ pub(crate) async fn serve_with_limits(
         .add_service(icons::server(icons_service))
         .add_service(usage::server(usage_service))
         .add_service(attributes::server(attributes_service))
+        .add_service(reports::server(reports_service))
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))
