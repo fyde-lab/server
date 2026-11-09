@@ -135,6 +135,11 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   the content (same image → same id). Max 1 MiB. `created_by` is the session's admin (never
   caller-supplied), kept from the first creator on a dedup hit. `scripts` checks an `icon_id`
   exists (`IconsService::exists`) on create/update.
+- **reports** (`reports.v1.ReportsService`) — `UploadReport` stores a report a client generated
+  after running a script (a JSON object stored as sent, optional user note, device type, client
+  id, script id + version, duration). Requires a session but is **never linked to a user**: the
+  handler only checks a session exists, `UploadReport` has no user field and the table no
+  user/account/session column. `script_id` doesn't reference `scripts`, so reports outlive it.
 - **usage** — reads each figure from its owning domain; the user always comes from the
   session, never the request.
 
