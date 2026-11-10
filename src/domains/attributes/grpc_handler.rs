@@ -139,7 +139,7 @@ mod tests {
     use crate::tools::uuid::DefaultUuidProvider;
 
     /// Every default attribute the migrations seed, with its type.
-    const DEFAULTS: [(&str, ProtoType); 18] = [
+    const DEFAULTS: [(&str, ProtoType); 45] = [
         ("issued_on", ProtoType::Date),
         ("issuer", ProtoType::String),
         ("reference", ProtoType::String),
@@ -158,6 +158,33 @@ mod tests {
         ("rent_amount", ProtoType::Amount),
         ("benefit_amount", ProtoType::Amount),
         ("donation_amount", ProtoType::Amount),
+        ("holder", ProtoType::String),
+        ("employer", ProtoType::String),
+        ("account", ProtoType::String),
+        ("valid_until", ProtoType::Date),
+        ("paid_on", ProtoType::Date),
+        ("amount_excl_tax", ProtoType::Amount),
+        ("vat_amount", ProtoType::Amount),
+        ("instalment_amount", ProtoType::Amount),
+        ("frequency", ProtoType::Select),
+        ("contract_reference", ProtoType::String),
+        ("property", ProtoType::String),
+        ("vehicle", ProtoType::String),
+        ("pet", ProtoType::String),
+        ("taxable_net_pay", ProtoType::Amount),
+        ("withholding_tax", ProtoType::Amount),
+        ("worked_days", ProtoType::Float),
+        ("worked_hours", ProtoType::Float),
+        ("tax_shares", ProtoType::Float),
+        ("practitioner", ProtoType::String),
+        ("employment_contract_type", ProtoType::Select),
+        ("principal_amount", ProtoType::Amount),
+        ("interest_rate", ProtoType::Float),
+        ("departure_on", ProtoType::Date),
+        ("return_on", ProtoType::Date),
+        ("destination", ProtoType::String),
+        ("consumption_kwh", ProtoType::Float),
+        ("consumption_m3", ProtoType::Float),
     ];
 
     async fn grpc_service() -> (GrpcService, TestDatabase) {
