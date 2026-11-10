@@ -211,24 +211,51 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "account",
+                "amount_excl_tax",
                 "balance",
                 "benefit_amount",
                 "care_date",
+                "consumption_kwh",
+                "consumption_m3",
+                "contract_reference",
+                "departure_on",
+                "destination",
                 "donation_amount",
                 "due_on",
+                "employer",
+                "employment_contract_type",
+                "frequency",
                 "gross_pay",
+                "holder",
+                "instalment_amount",
+                "interest_rate",
                 "issued_on",
                 "issuer",
                 "net_pay",
+                "paid_on",
                 "period_end",
                 "period_start",
+                "pet",
+                "practitioner",
+                "principal_amount",
+                "property",
                 "reference",
                 "reference_tax_income",
                 "reimbursed_amount",
                 "rent_amount",
+                "return_on",
+                "taxable_net_pay",
                 "tax_amount",
+                "tax_shares",
                 "tax_year",
                 "total_amount",
+                "valid_until",
+                "vat_amount",
+                "vehicle",
+                "withholding_tax",
+                "worked_days",
+                "worked_hours",
             ]
         );
     }
@@ -255,10 +282,10 @@ mod tests {
 
         let attributes = storage.list_for_user(user_id).await.unwrap();
 
-        // 18 defaults: 0012's, then 0019's.
-        assert_eq!(attributes.len(), 18 + 2);
-        assert!(attributes[..18].iter().all(Attribute::is_default));
-        assert_eq!(attributes[18..], [apple, zebra]);
+        // 45 defaults: 0012's, 0019's, then 0020's, by name.
+        assert_eq!(attributes.len(), 45 + 2);
+        assert!(attributes[..45].iter().all(Attribute::is_default));
+        assert_eq!(attributes[45..], [apple, zebra]);
     }
 
     #[tokio::test]
