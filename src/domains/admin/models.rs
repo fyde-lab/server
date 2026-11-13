@@ -232,9 +232,6 @@ pub struct UpdateScript {
 /// content's size itself.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct CreateIcon {
-    /// The admin creating the icon, from its authenticated session — never
-    /// a request field.
-    pub actor_id: Uuid,
     pub content: Vec<u8>,
 }
 

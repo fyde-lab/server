@@ -520,15 +520,12 @@ mod tests {
     /// satisfy the `scripts.icon_id` foreign key.
     async fn insert_icon(pool: &PgPool) -> Uuid {
         let id = Uuid::now_v7();
-        let created_by = Uuid::now_v7();
-        crate::testing::insert_fixture_user(pool, created_by).await;
         sqlx::query(
-            "INSERT INTO icons (id, content, checksum, created_at, created_by) VALUES ($1, $2, $3, 1700000000, $4)",
+            "INSERT INTO icons (id, content, checksum, created_at) VALUES ($1, $2, $3, 1700000000)",
         )
         .bind(id)
         .bind(vec![1u8, 2, 3])
         .bind(id.to_string())
-        .bind(created_by)
         .execute(pool)
         .await
         .unwrap();

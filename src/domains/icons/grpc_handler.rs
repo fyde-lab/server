@@ -94,14 +94,6 @@ mod tests {
         (GrpcService { service }, pool)
     }
 
-    /// A session for a user inserted into `pool`, as `icons.created_by`
-    /// references `users`.
-    async fn session(pool: &TestDatabase) -> Session {
-        let session = FakeSession::new().build();
-        crate::testing::insert_fixture_user(pool, session.user_id()).await;
-        session
-    }
-
     fn fetch_request(session: &Session, id: &str) -> Request<FetchIconRequest> {
         let mut request = Request::new(FetchIconRequest { id: id.to_string() });
         request.extensions_mut().insert(session.clone());
@@ -110,14 +102,13 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_a_created_icon() {
-        let (grpc, pool) = grpc_service().await;
-        let session = session(&pool).await;
+        let (grpc, _pool) = grpc_service().await;
+        let session = FakeSession::new().build();
 
         let created: proto::Icon = grpc
             .service
             .create(CreateIcon {
                 content: vec![1, 2, 3],
-                created_by: session.user_id(),
             })
             .await
             .unwrap()

@@ -40,9 +40,8 @@ impl From<TransactorError> for IconsError {
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait IconsService: Send + Sync {
-    /// Stores `input.content` as an icon created by `input.created_by`. If an
-    /// icon with the very same content already exists, returns it instead of
-    /// storing a copy (keeping its original creator). Fails
+    /// Stores `input.content` as an icon. If an icon with the very same
+    /// content already exists, returns it instead of storing a copy. Fails
     /// with [`IconsError::InvalidInput`] if the content is empty or larger
     /// than [`models::MAX_ICON_SIZE`].
     async fn create(&self, input: CreateIcon) -> Result<Icon>;
