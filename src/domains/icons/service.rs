@@ -54,10 +54,7 @@ impl DefaultIconsService {
 impl IconsService for DefaultIconsService {
     async fn create(&self, input: CreateIcon) -> Result<Icon> {
         input.validate().map_err(invalid_input)?;
-        let CreateIcon {
-            content,
-            created_by,
-        } = input;
+        let CreateIcon { content } = input;
         let checksum = compute_checksum(&content);
 
         // Look-up and insert in one unit of work, so two concurrent calls
@@ -73,7 +70,6 @@ impl IconsService for DefaultIconsService {
                     content,
                     checksum,
                     created_at: self.clock_provider.now(),
-                    created_by,
                 };
                 self.storage.insert(&icon).await?;
                 Ok(icon)
@@ -134,7 +130,6 @@ mod tests {
         let id = Uuid::now_v7();
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let content = b"hello".to_vec();
-        let created_by = Uuid::now_v7();
         // SHA-256 of "hello".
         let checksum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let expected = FakeIcon::new()
@@ -142,7 +137,6 @@ mod tests {
             .with_content(content.clone())
             .with_checksum(checksum)
             .with_created_at(now)
-            .with_created_by(created_by)
             .build();
 
         // Mocks
@@ -162,10 +156,7 @@ mod tests {
 
         // Run
         let icon = service(storage, uuid_provider, clock_provider, transactor.clone())
-            .create(CreateIcon {
-                content,
-                created_by,
-            })
+            .create(CreateIcon { content })
             .await
             .unwrap();
 
@@ -200,7 +191,6 @@ mod tests {
         )
         .create(CreateIcon {
             content: b"hello".to_vec(),
-            created_by: Uuid::now_v7(),
         })
         .await
         .unwrap();
@@ -218,10 +208,7 @@ mod tests {
             MockClockProvider::new(),
             Arc::new(FakeTransactor::new()),
         )
-        .create(CreateIcon {
-            content: vec![],
-            created_by: Uuid::now_v7(),
-        })
+        .create(CreateIcon { content: vec![] })
         .await
         .unwrap_err();
 

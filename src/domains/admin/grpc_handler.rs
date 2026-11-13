@@ -402,12 +402,11 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<CreateIconRequest>,
     ) -> Result<Response<CreateIconResponse>, Status> {
-        let actor_id = auth::session(&request)?.user_id();
         let content = request.into_inner().content;
 
         let icon = self
             .service
-            .create_icon(CreateIcon { actor_id, content })
+            .create_icon(CreateIcon { content })
             .await
             .map_err(|err| to_status(err, "create icon"))?;
 

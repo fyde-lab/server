@@ -141,9 +141,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
   readable by any signed-in user, created only by admins (`admin.v1`'s `CreateIcon`).
   Immutable once created, so clients cache them by id for good; `create` dedups by SHA-256 of
-  the content (same image → same id). Max 1 MiB. `created_by` is the session's admin (never
-  caller-supplied), kept from the first creator on a dedup hit. `scripts` checks an `icon_id`
-  exists (`IconsService::exists`) on create/update.
+  the content (same image → same id). Max 1 MiB. Not linked to any user: the table has no
+  creator column. `scripts` checks an `icon_id` exists (`IconsService::exists`) on
+  create/update.
 - **reports** (`reports.v1.ReportsService`) — `UploadReport` stores a report a client generated
   after running a script (a JSON object stored as sent, optional user note, device type, client
   id, script id + version, duration). Requires a session but is **never linked to a user**: the

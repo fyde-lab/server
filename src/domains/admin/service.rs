@@ -527,13 +527,10 @@ impl AdminService for DefaultAdminService {
 
     async fn create_icon(&self, input: CreateIcon) -> Result<Icon> {
         input.validate().map_err(invalid_input)?;
-        let CreateIcon { actor_id, content } = input;
+        let CreateIcon { content } = input;
 
         self.icons
-            .create(icons::CreateIcon {
-                content,
-                created_by: actor_id,
-            })
+            .create(icons::CreateIcon { content })
             .await
             .map_err(|err| match err {
                 IconsError::InvalidInput(message) => AdminError::InvalidInput(message),
@@ -1691,12 +1688,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn creates_an_icon_on_behalf_of_the_calling_admin() {
+    async fn creates_an_icon() {
         // Init
         let mut mocks = Mocks::new();
 
         // Variables
-        let actor_id = Uuid::now_v7();
         let icon = FakeIcon::new().with_content(vec![1, 2, 3]).build();
 
         // Mocks
@@ -1706,7 +1702,6 @@ mod tests {
             .expect_create()
             .with(eq(icons::CreateIcon {
                 content: vec![1, 2, 3],
-                created_by: actor_id,
             }))
             .times(1)
             .return_once(move |_| Ok(returned));
@@ -1715,7 +1710,6 @@ mod tests {
         let created = mocks
             .service(Arc::new(FakeTransactor::new()))
             .create_icon(CreateIcon {
-                actor_id,
                 content: vec![1, 2, 3],
             })
             .await
@@ -1741,7 +1735,6 @@ mod tests {
         let err = mocks
             .service(Arc::new(FakeTransactor::new()))
             .create_icon(CreateIcon {
-                actor_id: Uuid::now_v7(),
                 content: Vec::new(),
             })
             .await
