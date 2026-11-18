@@ -18,6 +18,14 @@ service ChangelogService {
   // means "from the beginning of the changelog". The stream ends with
   // UNAUTHENTICATED within about 15 seconds of its session being revoked.
   rpc ConsumeSince(ConsumeSinceRequest) returns (stream ConsumeSinceResponse);
+
+  // Counts the entries the signed-in user recorded after `id` (excluding
+  // `id` itself): how many a ConsumeSince from the same `id` would replay as
+  // of now, so a client can show its replay's progress. Other users' entries
+  // are never counted. An empty `id` means "from the beginning of the
+  // changelog"; a malformed one fails with INVALID_ARGUMENT, as with
+  // ConsumeSince.
+  rpc CountSince(CountSinceRequest) returns (CountSinceResponse);
 }
 
 message RecordEventRequest {
@@ -53,4 +61,14 @@ message ConsumeSinceResponse {
   bytes encrypted_content = 2;
   // See RecordEventResponse.previous_id.
   string previous_id = 3;
+}
+
+message CountSinceRequest {
+  // See ConsumeSinceRequest.id.
+  string id = 1;
+}
+
+message CountSinceResponse {
+  // How many of the signed-in user's entries come after the requested id.
+  uint64 count = 1;
 }

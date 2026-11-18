@@ -32,6 +32,11 @@ pub trait ChangelogStorage: Send + Sync {
         limit: i64,
     ) -> Result<Vec<ChangelogEntry>>;
 
+    /// Counts `user_id`'s entries with an id strictly greater than `id`:
+    /// every one [`Self::list_since`] would page through from the same id.
+    /// `None` counts all of that user's entries.
+    async fn count_since(&self, user_id: Uuid, id: Option<Uuid>) -> Result<u64>;
+
     /// The id of the most recently inserted entry recorded by `user_id`, or
     /// `None` if that user has no entries yet. Used by
     /// `DefaultService::record` to fill in a new entry's `previous_id`,
@@ -119,6 +124,24 @@ impl ChangelogStorage for PostgresChangelogStorage {
                 })
             })
             .collect()
+    }
+
+    async fn count_since(&self, user_id: Uuid, id: Option<Uuid>) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM changelog WHERE user_id = $1 AND id > $2",
+        )
+        .bind(user_id)
+        .bind(id.unwrap_or(Uuid::nil()))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| {
+            ChangelogError::Storage(format!(
+                "failed to count the changelog entries of user {user_id} since {id:?}: {err}"
+            ))
+        })?;
+
+        Ok(count as u64)
     }
 
     async fn latest_id_for_user(&self, user_id: Uuid) -> Result<Option<Uuid>> {
@@ -353,5 +376,87 @@ mod tests {
         let page = storage.list_since(user_id, None, 10).await.unwrap();
 
         assert_eq!(page, vec![own]);
+    }
+
+    /// Inserts `user_id`'s three entries, in id order, with another user's
+    /// entry between each of them.
+    async fn insert_interleaved_entries(
+        storage: &PostgresChangelogStorage,
+        pool: &PgPool,
+        user_id: Uuid,
+    ) -> Vec<ChangelogEntry> {
+        let other_user_id = Uuid::new_v4();
+        insert_user(pool, user_id).await;
+        insert_user(pool, other_user_id).await;
+        let base = Uuid::now_v7().as_u128();
+        let mut own = Vec::new();
+        for offset in 0..3 {
+            let mine = entry(Uuid::from_u128(base + 2 * offset), user_id, b"mine");
+            storage.insert(&mine).await.unwrap();
+            own.push(mine);
+            let theirs = entry(
+                Uuid::from_u128(base + 2 * offset + 1),
+                other_user_id,
+                b"theirs",
+            );
+            storage.insert(&theirs).await.unwrap();
+        }
+        own
+    }
+
+    #[tokio::test]
+    async fn count_since_counts_only_the_users_entries_after_the_id() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        let own = insert_interleaved_entries(&storage, &pool, user_id).await;
+
+        let count = storage.count_since(user_id, Some(own[0].id)).await.unwrap();
+
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn count_since_counts_all_the_users_entries_for_none() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_interleaved_entries(&storage, &pool, user_id).await;
+
+        let count = storage.count_since(user_id, None).await.unwrap();
+
+        assert_eq!(count, 3);
+    }
+
+    #[tokio::test]
+    async fn count_since_is_zero_after_the_users_latest_entry() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        let own = insert_interleaved_entries(&storage, &pool, user_id).await;
+
+        let count = storage.count_since(user_id, Some(own[2].id)).await.unwrap();
+
+        assert_eq!(count, 0);
+    }
+
+    /// An id no entry has is a cursor like any other: what comes after it.
+    /// One newer than every entry counts none.
+    #[tokio::test]
+    async fn count_since_is_zero_for_an_unknown_id_newer_than_every_entry() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        let own = insert_interleaved_entries(&storage, &pool, user_id).await;
+        let unknown = Uuid::from_u128(own[2].id.as_u128() + 100);
+
+        let count = storage.count_since(user_id, Some(unknown)).await.unwrap();
+
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn count_since_is_zero_for_a_user_with_no_entries() {
+        let (storage, _pool) = storage().await;
+
+        let count = storage.count_since(Uuid::new_v4(), None).await.unwrap();
+
+        assert_eq!(count, 0);
     }
 }

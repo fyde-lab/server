@@ -86,6 +86,16 @@ impl std::fmt::Debug for ConsumeSince {
     }
 }
 
+/// Input to [`super::Service::count_since`]. Not validated: `user_id` comes
+/// from the caller's authenticated session (see `tools::auth`), and `since`
+/// is parsed from the request by the handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountSince {
+    pub user_id: Uuid,
+    /// Count the entries after this id, or every one for `None`.
+    pub since: Option<Uuid>,
+}
+
 /// Input to [`super::Service::delete_all_for_user`]. Not validated here:
 /// only reachable through `admin::AdminService::delete_user`, which parses
 /// `user_id` from its request.

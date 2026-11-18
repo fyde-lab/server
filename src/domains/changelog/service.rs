@@ -17,7 +17,7 @@ use crate::tools::uuid::UuidProvider;
 
 use super::models::MAX_ENCRYPTED_CONTENT_SIZE;
 use super::{
-    ChangelogEntry, ChangelogError, ConsumeSince, DeleteUserEntries, Result, Service,
+    ChangelogEntry, ChangelogError, ConsumeSince, CountSince, DeleteUserEntries, Result, Service,
     storage_postgres::ChangelogStorage,
 };
 
@@ -511,6 +511,10 @@ impl Service for DefaultService {
         ));
 
         Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+
+    async fn count_since(&self, input: CountSince) -> Result<u64> {
+        self.storage.count_since(input.user_id, input.since).await
     }
 
     async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64> {
@@ -1455,5 +1459,81 @@ mod tests {
 
         // Asserts
         assert_eq!(count, 9);
+    }
+
+    #[tokio::test]
+    async fn count_since_forwards_the_user_and_cursor_to_storage() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let user_id = Uuid::now_v7();
+        let since = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_count_since()
+            .with(eq(user_id), eq(Some(since)))
+            .times(1)
+            .return_once(|_, _| Ok(142));
+
+        // Run
+        let count = service(storage)
+            .count_since(CountSince {
+                user_id,
+                since: Some(since),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(count, 142);
+    }
+
+    #[tokio::test]
+    async fn count_since_counts_from_the_beginning_for_none() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_count_since()
+            .with(eq(user_id), eq(None))
+            .times(1)
+            .return_once(|_, _| Ok(214));
+
+        // Run
+        let count = service(storage)
+            .count_since(CountSince {
+                user_id,
+                since: None,
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(count, 214);
+    }
+
+    #[tokio::test]
+    async fn count_since_passes_on_a_storage_error() {
+        // Init
+        let mut storage = MockChangelogStorage::new();
+
+        // Mocks
+        storage
+            .expect_count_since()
+            .times(1)
+            .return_once(|_, _| Err(ChangelogError::Storage("boom".to_string())));
+
+        // Run
+        let result = service(storage)
+            .count_since(CountSince {
+                user_id: Uuid::now_v7(),
+                since: None,
+            })
+            .await;
+
+        // Asserts
+        assert!(matches!(result, Err(ChangelogError::Storage(_))));
     }
 }
