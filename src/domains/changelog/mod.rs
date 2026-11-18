@@ -4,7 +4,7 @@ mod service;
 mod storage_postgres;
 
 pub use grpc_handler::server;
-pub use models::{ChangelogEntry, ConsumeSince, DeleteUserEntries};
+pub use models::{ChangelogEntry, ConsumeSince, CountSince, DeleteUserEntries};
 pub use service::DefaultService;
 pub use storage_postgres::PostgresChangelogStorage;
 
@@ -76,6 +76,14 @@ pub trait Service: Send + Sync {
         &self,
         input: ConsumeSince,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ChangelogEntry>> + Send>>>;
+
+    /// Counts the entries `input.user_id` recorded with an id strictly
+    /// greater than `input.since` (every one of them for `None`): how many a
+    /// [`Service::consume_since`] from the same cursor would replay as of
+    /// now, so a client can show its replay's progress. `user_id` is the
+    /// authenticated user making the request; another user's entries are
+    /// never counted.
+    async fn count_since(&self, input: CountSince) -> Result<u64>;
 
     /// Deletes every entry recorded by `input.user_id`, returning how many
     /// were deleted. Doesn't release the size they took on the user's

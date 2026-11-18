@@ -135,6 +135,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   another's stream lag; history is streamed a page at a time behind a bounded channel. A
   stream re-checks its session every `SESSION_CHECK_INTERVAL` (15 s) and ends with
   `UNAUTHENTICATED` once it's revoked: `tools::auth` only vets the call opening it.
+  `CountSince` (unary, `count_since`) counts, scoped the same way, the entries a
+  `ConsumeSince` from the same cursor would replay as of now, so a client can show its
+  replay's progress; both parse the id with the handler's `parse_since`.
   `previous_id` is user-scoped too: `record` sets it to the same user's latest entry
   (`latest_id_for_user`, under that user's `record_locks` lock), never another user's, so
   each user's entries form one chain clients check for gaps.

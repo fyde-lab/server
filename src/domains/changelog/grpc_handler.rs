@@ -4,7 +4,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{ChangelogEntry, ChangelogError, ConsumeSince, Service};
+use super::{ChangelogEntry, ChangelogError, ConsumeSince, CountSince, Service};
 use crate::tools::auth;
 
 pub mod proto {
@@ -12,7 +12,8 @@ pub mod proto {
 }
 
 use proto::{
-    ConsumeSinceRequest, ConsumeSinceResponse, RecordEventRequest, RecordEventResponse,
+    ConsumeSinceRequest, ConsumeSinceResponse, CountSinceRequest, CountSinceResponse,
+    RecordEventRequest, RecordEventResponse,
     changelog_service_server::{ChangelogService as ChangelogServiceTrait, ChangelogServiceServer},
 };
 
@@ -68,15 +69,7 @@ impl ChangelogServiceTrait for GrpcService {
     ) -> Result<Response<Self::ConsumeSinceStream>, Status> {
         let session = auth::session(&request)?;
         let (user_id, session_token) = (session.user_id(), session.token().to_string());
-        let id = request.into_inner().id;
-        let id = if id.is_empty() {
-            None
-        } else {
-            Some(
-                Uuid::parse_str(&id)
-                    .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))?,
-            )
-        };
+        let id = parse_since(&request.into_inner().id)?;
 
         let stream = self
             .service
@@ -107,6 +100,39 @@ impl ChangelogServiceTrait for GrpcService {
 
         Ok(Response::new(Box::pin(events)))
     }
+
+    /// Counts the entries the authenticated user recorded after the
+    /// requested id: how many a `ConsumeSince` from it would replay. An
+    /// empty `id` means "from the beginning".
+    async fn count_since(
+        &self,
+        request: Request<CountSinceRequest>,
+    ) -> Result<Response<CountSinceResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let since = parse_since(&request.into_inner().id)?;
+
+        let count = self
+            .service
+            .count_since(CountSince { user_id, since })
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, ?since, "failed to count changelog entries");
+                Status::internal("failed to count changelog entries")
+            })?;
+
+        Ok(Response::new(CountSinceResponse { count }))
+    }
+}
+
+/// Parses a request's cursor: a canonical UUID string, or empty for "from
+/// the beginning".
+fn parse_since(id: &str) -> Result<Option<Uuid>, Status> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    Uuid::parse_str(id)
+        .map(Some)
+        .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))
 }
 
 impl From<ChangelogEntry> for ConsumeSinceResponse {
@@ -465,6 +491,69 @@ mod tests {
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"mine, live");
+    }
+
+    /// A `CountSince` request from `session`'s user, after `id`.
+    fn count_request(session: &Session, id: impl Into<String>) -> Request<CountSinceRequest> {
+        let mut request = Request::new(CountSinceRequest { id: id.into() });
+        request.extensions_mut().insert(session.clone());
+        request
+    }
+
+    #[tokio::test]
+    async fn count_since_rejects_a_malformed_id() {
+        let (grpc, _pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+
+        let status = grpc
+            .count_since(count_request(&session, "not-a-uuid"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn count_since_requires_a_session() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let status = grpc
+            .count_since(Request::new(CountSinceRequest { id: String::new() }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn count_since_counts_the_callers_entries_after_the_id() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        let user_id = session.user_id();
+        let other_user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
+        grpc.service
+            .record(other_user_id, b"theirs".to_vec())
+            .await
+            .unwrap();
+        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+        let last = grpc
+            .service
+            .record(user_id, b"three".to_vec())
+            .await
+            .unwrap();
+
+        let count_after = |id: String| {
+            let request = count_request(&session, id);
+            let grpc = &grpc;
+            async move { grpc.count_since(request).await.unwrap().into_inner().count }
+        };
+
+        assert_eq!(count_after(String::new()).await, 3);
+        assert_eq!(count_after(first.id().to_string()).await, 2);
+        assert_eq!(count_after(last.id().to_string()).await, 0);
     }
 
     /// The server's request timeout (`ServerLimits::request_timeout`)
