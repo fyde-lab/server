@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
-use crate::domains::scripts::ScriptParameter;
+use crate::domains::scripts::{ScriptParameter, ScriptParameterType};
 use crate::domains::sessions::Session;
 use crate::domains::users::{Role, User};
 
@@ -36,6 +36,8 @@ const MAX_PARAMETERS: usize = 64;
 const MAX_PARAMETER_KEY_LEN: usize = 64;
 const MAX_PARAMETER_LABEL_LEN: usize = 128;
 const MAX_PARAMETER_PLACEHOLDER_LEN: usize = 256;
+const MAX_PARAMETER_CHOICES: usize = 32;
+const MAX_PARAMETER_CHOICE_LEN: usize = 128;
 
 fn invalid(code: &'static str, message: String) -> ValidationError {
     ValidationError::new(code).with_message(message.into())
@@ -98,6 +100,48 @@ fn parameters_bounds(parameters: &HashMap<String, ScriptParameter>) -> Result<()
                 format!(
                     "the placeholder of {key:?} must be at most {MAX_PARAMETER_PLACEHOLDER_LEN} characters"
                 ),
+            ));
+        }
+        choices_bounds(key, parameter)?;
+    }
+    Ok(())
+}
+
+/// A parameter's choices: only on a string parameter, at most
+/// [`MAX_PARAMETER_CHOICES`], each value and label from 1 to
+/// [`MAX_PARAMETER_CHOICE_LEN`] characters and each value unique.
+fn choices_bounds(key: &str, parameter: &ScriptParameter) -> Result<(), ValidationError> {
+    if parameter.choices.is_empty() {
+        return Ok(());
+    }
+    if parameter.parameter_type != ScriptParameterType::String {
+        return Err(invalid(
+            "choices",
+            format!("only a string parameter can have choices, not {key:?}"),
+        ));
+    }
+    if parameter.choices.len() > MAX_PARAMETER_CHOICES {
+        return Err(invalid(
+            "length",
+            format!("{key:?} must have at most {MAX_PARAMETER_CHOICES} choices"),
+        ));
+    }
+    let within_bounds =
+        |text: &str| !text.is_empty() && text.chars().count() <= MAX_PARAMETER_CHOICE_LEN;
+    let mut values = HashSet::new();
+    for choice in &parameter.choices {
+        if !within_bounds(&choice.value) || !within_bounds(&choice.label) {
+            return Err(invalid(
+                "length",
+                format!(
+                    "each choice of {key:?} must have a value and a label from 1 to {MAX_PARAMETER_CHOICE_LEN} characters"
+                ),
+            ));
+        }
+        if !values.insert(choice.value.as_str()) {
+            return Err(invalid(
+                "choices",
+                format!("{key:?} has the choice {:?} more than once", choice.value),
             ));
         }
     }

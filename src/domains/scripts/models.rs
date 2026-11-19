@@ -37,6 +37,21 @@ pub struct ScriptParameter {
     /// masked by the client. The server never sees the value either way.
     #[serde(default)]
     pub secret: bool,
+    /// The only values a [`ScriptParameterType::String`] parameter accepts,
+    /// offered by the client as a select, in this order. Empty means free
+    /// input. `#[serde(default)]` so rows persisted before choices existed
+    /// read as having none.
+    #[serde(default)]
+    pub choices: Vec<ScriptParameterChoice>,
+}
+
+/// One of the values a [`ScriptParameter`] with choices accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptParameterChoice {
+    /// What the script receives when this choice is picked, e.g. "sms".
+    pub value: String,
+    /// What the form shows for it, e.g. "SMS".
+    pub label: String,
 }
 
 /// A script's declared configuration schema: the parameters it needs from
@@ -419,6 +434,7 @@ impl FakeScript {
                             parameter_type: ScriptParameterType::String,
                             required: crate::testing::random_bool(),
                             secret: crate::testing::random_bool(),
+                            choices: Vec::new(),
                         },
                     )]),
                     allowed_domains: vec![format!("{}.example.com", crate::testing::random_hex(6))],
@@ -552,6 +568,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_parameter_persisted_before_choices_reads_with_none() {
+        let settings: ScriptSettings = serde_json::from_str(
+            r#"{"parameters":{"username":{"label":"Identifiant","parameter_type":"string"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings.parameters["username"].choices, Vec::new());
+    }
+
+    #[test]
     fn settings_persisted_with_a_parameter_list_read_as_no_parameters() {
         let settings: ScriptSettings =
             serde_json::from_str(r#"{"parameters":[],"allowed_domains":["example.com"]}"#).unwrap();
@@ -614,6 +640,7 @@ mod tests {
                     parameter_type: ScriptParameterType::String,
                     required: true,
                     secret: true,
+                    choices: Vec::new(),
                 },
             )]),
             allowed_domains: vec!["example.com".to_string()],

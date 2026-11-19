@@ -248,6 +248,14 @@ fn parameters_into_proto(
                     r#type: r#type as i32,
                     required: parameter.required,
                     secret: parameter.secret,
+                    choices: parameter
+                        .choices
+                        .iter()
+                        .map(|choice| proto::script_parameter::Choice {
+                            value: choice.value.clone(),
+                            label: choice.label.clone(),
+                        })
+                        .collect(),
                 },
             )
         })
@@ -260,6 +268,7 @@ mod tests {
     use crate::domains::accounts::{DefaultAccountsService, PostgresAccountsStorage};
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
+    use crate::domains::scripts::ScriptParameterChoice;
     use crate::domains::scripts::{
         DefaultScriptsService, NewScript, PostgresScriptsStorage, ScriptSettings,
     };
@@ -389,6 +398,16 @@ mod tests {
                     parameter_type: ScriptParameterType::String,
                     required: true,
                     secret: false,
+                    choices: vec![
+                        ScriptParameterChoice {
+                            value: "email".to_string(),
+                            label: "E-mail".to_string(),
+                        },
+                        ScriptParameterChoice {
+                            value: "sms".to_string(),
+                            label: "SMS".to_string(),
+                        },
+                    ],
                 },
             ),
             (
@@ -399,6 +418,7 @@ mod tests {
                     parameter_type: ScriptParameterType::Number,
                     required: false,
                     secret: true,
+                    choices: Vec::new(),
                 },
             ),
         ]);
@@ -434,7 +454,21 @@ mod tests {
                 r#type: proto::script_parameter::Type::Number as i32,
                 required: false,
                 secret: true,
+                choices: Vec::new(),
             }
+        );
+        assert_eq!(
+            fetched.parameters["username"].choices,
+            vec![
+                proto::script_parameter::Choice {
+                    value: "email".to_string(),
+                    label: "E-mail".to_string(),
+                },
+                proto::script_parameter::Choice {
+                    value: "sms".to_string(),
+                    label: "SMS".to_string(),
+                },
+            ]
         );
         assert_eq!(fetched.allowed_domains, vec!["example.com".to_string()]);
     }

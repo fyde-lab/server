@@ -7,8 +7,8 @@ pub use grpc_handler::server;
 pub use models::{
     CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
     ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptParameter,
-    ScriptParameterType, ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats,
-    SetScriptVisibility, UpdateScript,
+    ScriptParameterChoice, ScriptParameterType, ScriptSettings, ScriptsCursor, ScriptsPage,
+    ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};

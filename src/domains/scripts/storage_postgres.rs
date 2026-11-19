@@ -483,7 +483,9 @@ fn row_to_listed_metadata(row: sqlx::postgres::PgRow) -> Result<(ScriptMetadata,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::scripts::models::{ScriptParameter, ScriptParameterType};
+    use crate::domains::scripts::models::{
+        ScriptParameter, ScriptParameterChoice, ScriptParameterType,
+    };
     use crate::tools::postgres::TestDatabase;
 
     async fn storage() -> (PostgresScriptsStorage, TestDatabase) {
@@ -851,6 +853,10 @@ mod tests {
                     parameter_type: ScriptParameterType::String,
                     required: true,
                     secret: true,
+                    choices: vec![ScriptParameterChoice {
+                        value: "eu".to_string(),
+                        label: "Europe".to_string(),
+                    }],
                 },
             )]),
             allowed_domains: vec!["example.com".to_string()],

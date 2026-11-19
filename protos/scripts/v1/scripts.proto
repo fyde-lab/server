@@ -61,6 +61,18 @@ message ScriptParameter {
   // masked/stored accordingly by the client. Opaque to the server beyond
   // storage: it never sees the value either way.
   bool secret = 5;
+
+  // One of the values a parameter with `choices` accepts.
+  message Choice {
+    // What the script receives when this choice is picked, e.g. "sms".
+    string value = 1;
+    // What the form shows for it, e.g. "SMS".
+    string label = 2;
+  }
+
+  // The only values a TYPE_STRING parameter accepts, offered by the client
+  // as a select, in this order. Empty means free input.
+  repeated Choice choices = 6;
 }
 
 message Script {

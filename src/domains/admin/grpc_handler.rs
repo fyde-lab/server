@@ -12,7 +12,9 @@ use super::{
 };
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
-use crate::domains::scripts::{Script, ScriptParameter, ScriptParameterType};
+use crate::domains::scripts::{
+    Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
+};
 use crate::domains::sessions::Session;
 use crate::domains::users::Role;
 use crate::tools::auth;
@@ -117,6 +119,14 @@ fn parameters_into_domain(
                     parameter_type,
                     required: parameter.required,
                     secret: parameter.secret,
+                    choices: parameter
+                        .choices
+                        .into_iter()
+                        .map(|choice| ScriptParameterChoice {
+                            value: choice.value,
+                            label: choice.label,
+                        })
+                        .collect(),
                 },
             )
         })
@@ -857,6 +867,7 @@ mod tests {
                     r#type: proto::script_parameter::Type::String as i32,
                     required: true,
                     secret: true,
+                    choices: Vec::new(),
                 },
             )]),
             icon_id: icon_id.to_string(),

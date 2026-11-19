@@ -1505,6 +1505,7 @@ mod tests {
                     parameter_type: scripts::ScriptParameterType::String,
                     required: true,
                     secret: false,
+                    choices: Vec::new(),
                 },
             )]),
             script_type: "scraper".to_string(),
@@ -1557,7 +1558,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_script_rejects_out_of_bounds_content_before_storing_anything() {
-        let cases: [fn(&mut ScriptContent); 8] = [
+        let cases: [fn(&mut ScriptContent); 15] = [
             |c| c.name = String::new(),
             |c| c.name = "a".repeat(129),
             |c| c.short_description = "a".repeat(257),
@@ -1570,6 +1571,27 @@ mod tests {
                     .get_mut("username")
                     .expect("content() has a username parameter")
                     .label = String::new()
+            },
+            |c| choices(c, &["email", "sms"]).parameter_type = scripts::ScriptParameterType::Number,
+            |c| {
+                choices(c, &[]).choices = (0..33)
+                    .map(|i| choice(&format!("value-{i}"), "Label"))
+                    .collect()
+            },
+            |c| choices(c, &["email"]).choices.push(choice("", "Vide")),
+            |c| {
+                choices(c, &["email"])
+                    .choices
+                    .push(choice(&"a".repeat(129), "Long"))
+            },
+            |c| choices(c, &["email"]).choices.push(choice("sms", "")),
+            |c| {
+                choices(c, &["email"])
+                    .choices
+                    .push(choice("sms", &"a".repeat(129)))
+            },
+            |c| {
+                choices(c, &["email", "sms", "email"]);
             },
         ];
 
@@ -1589,6 +1611,60 @@ mod tests {
 
             assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
         }
+    }
+
+    fn choice(value: &str, label: &str) -> scripts::ScriptParameterChoice {
+        scripts::ScriptParameterChoice {
+            value: value.to_string(),
+            label: label.to_string(),
+        }
+    }
+
+    /// Gives [`content`]'s username parameter one choice per value (its
+    /// label the value uppercased), returning the parameter for further
+    /// changes.
+    fn choices<'a>(
+        content: &'a mut ScriptContent,
+        values: &[&str],
+    ) -> &'a mut scripts::ScriptParameter {
+        let parameter = content
+            .parameters
+            .get_mut("username")
+            .expect("content() has a username parameter");
+        parameter.choices = values
+            .iter()
+            .map(|value| choice(value, &value.to_uppercase()))
+            .collect();
+        parameter
+    }
+
+    #[tokio::test]
+    async fn creates_a_script_whose_string_parameter_has_choices() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let mut content = content();
+        choices(&mut content, &["email", "sms"]).choices[1].label = "a".repeat(128);
+        let parameters = content.parameters.clone();
+
+        // Mocks
+        mocks
+            .scripts
+            .expect_create()
+            .withf(move |new| new.settings.parameters == parameters)
+            .times(1)
+            .return_once(|_| Ok(FakeScript::new().build()));
+
+        // Run
+        mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .create_script(CreateScript {
+                actor_id: Uuid::now_v7(),
+                content,
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
