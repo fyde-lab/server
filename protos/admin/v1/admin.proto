@@ -191,6 +191,10 @@ message Script {
   uint64 version = 7;
   // Unix timestamp, in seconds, of the last time the script was updated.
   int64 last_updated = 8;
+  // Whether the script drives the embedded browser (`fyde.browser`), so a
+  // client can start it while setting the run up. False means it never
+  // does (a client may still start it lazily).
+  bool uses_browser = 9;
 }
 
 message ListUsersRequest {
@@ -351,6 +355,10 @@ message ScriptContent {
   // Optional. The id of an icon created beforehand with CreateIcon,
   // canonical string form of a UUID. Empty for none.
   string icon_id = 9;
+  // Whether the script drives the embedded browser (`fyde.browser`), so a
+  // client can start it while setting the run up. False means it never
+  // does (a client may still start it lazily).
+  bool uses_browser = 10;
 }
 
 message CreateScriptRequest {

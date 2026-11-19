@@ -198,6 +198,7 @@ impl From<Script> for proto::Script {
                 .icon_id()
                 .map(|icon_id| icon_id.to_string())
                 .unwrap_or_default(),
+            uses_browser: script.uses_browser(),
         }
     }
 }
@@ -225,6 +226,7 @@ impl From<ScriptMetadata> for proto::ScriptMetadata {
                 .icon_id()
                 .map(|icon_id| icon_id.to_string())
                 .unwrap_or_default(),
+            uses_browser: metadata.uses_browser(),
         }
     }
 }
@@ -372,6 +374,7 @@ mod tests {
                     allowed_domains: vec!["example.com".to_string()],
                 },
                 r#type: "parser".to_string(),
+                uses_browser: false,
             })
             .await
             .unwrap()
@@ -528,6 +531,74 @@ mod tests {
 
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].icon_id, icon_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn fetches_and_lists_whether_a_script_uses_the_browser() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+        let created: proto::Script = grpc
+            .service
+            .create(NewScript {
+                user_id: session.user_id(),
+                name: "Browser Script".to_string(),
+                description: String::new(),
+                short_description: String::new(),
+                is_public: true,
+                icon_id: None,
+                script: "echo hello".to_string(),
+                settings: ScriptSettings::default(),
+                r#type: "scraper".to_string(),
+                uses_browser: true,
+            })
+            .await
+            .unwrap()
+            .into();
+        grpc.enable_script(authorized(
+            EnableScriptRequest {
+                script_id: created.id.clone(),
+            },
+            &session,
+        ))
+        .await
+        .unwrap();
+
+        let fetched = grpc
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: created.id.clone(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        let public = grpc
+            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+        let enabled = grpc
+            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
+            .await
+            .unwrap()
+            .into_inner()
+            .scripts;
+
+        assert!(created.uses_browser);
+        assert!(fetched.uses_browser);
+        assert_eq!(
+            public.iter().map(|s| s.uses_browser).collect::<Vec<_>>(),
+            vec![true]
+        );
+        assert_eq!(
+            enabled.iter().map(|s| s.uses_browser).collect::<Vec<_>>(),
+            vec![true]
+        );
     }
 
     #[tokio::test]

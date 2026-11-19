@@ -117,6 +117,11 @@ pub struct Script {
     /// `ScriptsService::create`/`update`'s validation — but it's a `String`
     /// rather than an enum since more kinds are expected later.
     pub(super) r#type: String,
+    /// Whether the script drives the embedded browser (`fyde.browser`), so
+    /// a client can start it while setting a run up. `false` means it never
+    /// does (a client may still start it lazily). Opaque to the server
+    /// beyond storage.
+    pub(super) uses_browser: bool,
 }
 
 impl Script {
@@ -198,6 +203,12 @@ impl Script {
     pub fn r#type(&self) -> &str {
         &self.r#type
     }
+
+    /// Whether the script drives the embedded browser (`fyde.browser`),
+    /// so a client can start it while setting a run up.
+    pub fn uses_browser(&self) -> bool {
+        self.uses_browser
+    }
 }
 
 /// Everything about a [`Script`] but its content and checksum, as returned
@@ -217,6 +228,8 @@ pub struct ScriptMetadata {
     pub(super) last_updated: SystemTime,
     /// See [`Script::type`].
     pub(super) r#type: String,
+    /// See [`Script::uses_browser`].
+    pub(super) uses_browser: bool,
 }
 
 impl ScriptMetadata {
@@ -266,6 +279,11 @@ impl ScriptMetadata {
 
     pub fn r#type(&self) -> &str {
         &self.r#type
+    }
+
+    /// See [`Script::uses_browser`].
+    pub fn uses_browser(&self) -> bool {
+        self.uses_browser
     }
 }
 
@@ -328,6 +346,8 @@ pub struct NewScript {
     pub script: String,
     pub settings: ScriptSettings,
     pub r#type: String,
+    /// See [`Script::uses_browser`].
+    pub uses_browser: bool,
 }
 
 /// A request to update an existing script, whoever owns it. Not validated
@@ -346,6 +366,8 @@ pub struct UpdateScript {
     pub script: String,
     pub settings: ScriptSettings,
     pub r#type: String,
+    /// See [`Script::uses_browser`].
+    pub uses_browser: bool,
 }
 
 /// Input to [`super::ScriptsService::list_all`]. Not validated here: only
@@ -442,6 +464,7 @@ impl FakeScript {
                 checksum: crate::testing::random_hex(64),
                 last_updated: crate::testing::random_past_time(),
                 r#type: "parser".to_string(),
+                uses_browser: crate::testing::random_bool(),
             },
         }
     }
@@ -511,6 +534,11 @@ impl FakeScript {
         self
     }
 
+    pub(crate) fn with_uses_browser(mut self, uses_browser: bool) -> Self {
+        self.script.uses_browser = uses_browser;
+        self
+    }
+
     pub(crate) fn build(self) -> Script {
         self.script
     }
@@ -539,6 +567,7 @@ impl FakeScriptMetadata {
                 settings: script.settings,
                 last_updated: script.last_updated,
                 r#type: script.r#type,
+                uses_browser: script.uses_browser,
             },
         }
     }
@@ -660,6 +689,7 @@ mod tests {
             .with_checksum("abc123")
             .with_last_updated(last_updated)
             .with_type("parser")
+            .with_uses_browser(true)
             .build();
 
         assert_eq!(
@@ -678,6 +708,7 @@ mod tests {
                 checksum: "abc123".to_string(),
                 last_updated,
                 r#type: "parser".to_string(),
+                uses_browser: true,
             }
         );
     }

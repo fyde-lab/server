@@ -252,6 +252,9 @@ pub struct ScriptContent {
     /// `"scraper"` or `"parser"`, which `scripts` checks.
     #[validate(length(min = 1, max = MAX_SCRIPT_TYPE_LEN))]
     pub script_type: String,
+    /// Whether the script drives the embedded browser (`fyde.browser`), so
+    /// a client can start it while setting a run up.
+    pub uses_browser: bool,
 }
 
 /// Input to [`super::AdminService::create_script`].

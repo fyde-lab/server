@@ -489,6 +489,7 @@ impl AdminService for DefaultAdminService {
                 script: content.script,
                 settings,
                 r#type: content.script_type,
+                uses_browser: content.uses_browser,
             })
             .await
             .map_err(|err| match err {
@@ -516,6 +517,7 @@ impl AdminService for DefaultAdminService {
                 script: content.script,
                 settings,
                 r#type: content.script_type,
+                uses_browser: content.uses_browser,
             })
             .await
             .map_err(|err| match err {
@@ -1509,6 +1511,7 @@ mod tests {
                 },
             )]),
             script_type: "scraper".to_string(),
+            uses_browser: true,
         }
     }
 
@@ -1536,6 +1539,7 @@ mod tests {
                 allowed_domains: content.allowed_domains.clone(),
             },
             r#type: "scraper".to_string(),
+            uses_browser: true,
         };
         let returned = created.clone();
         mocks
@@ -1717,6 +1721,7 @@ mod tests {
                 allowed_domains: content.allowed_domains.clone(),
             },
             r#type: "scraper".to_string(),
+            uses_browser: true,
         };
         let returned = updated.clone();
         mocks

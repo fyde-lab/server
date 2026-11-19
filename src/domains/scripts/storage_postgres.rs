@@ -142,7 +142,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
     async fn insert(&self, script: &Script) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO scripts (id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type, uses_browser) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(script.id)
         .bind(script.user_id)
@@ -157,6 +157,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .bind(&script.r#type)
+        .bind(script.uses_browser)
         .execute(&mut *conn)
         .await
         .map_err(storage_err)?;
@@ -167,7 +168,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type FROM scripts WHERE id = $1",
+            "SELECT id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type, uses_browser FROM scripts WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -246,7 +247,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         // `scripts.id` breaks ties between scripts enabled within the same
         // second, so pages never overlap.
         let rows = sqlx::query(
-            "SELECT scripts.id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon_id, scripts.version, scripts.settings, scripts.last_updated, scripts.type, user_scripts.enabled_at AS sorted_at \
+            "SELECT scripts.id, scripts.name, scripts.description, scripts.short_description, scripts.is_public, scripts.icon_id, scripts.version, scripts.settings, scripts.last_updated, scripts.type, scripts.uses_browser, user_scripts.enabled_at AS sorted_at \
              FROM scripts \
              INNER JOIN user_scripts ON user_scripts.script_id = scripts.id \
              WHERE user_scripts.user_id = $1 \
@@ -272,7 +273,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
     async fn update(&self, script: &Script) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "UPDATE scripts SET name = $1, description = $2, short_description = $3, is_public = $4, icon_id = $5, version = $6, script = $7, settings = $8, checksum = $9, last_updated = $10, type = $11 WHERE id = $12",
+            "UPDATE scripts SET name = $1, description = $2, short_description = $3, is_public = $4, icon_id = $5, version = $6, script = $7, settings = $8, checksum = $9, last_updated = $10, type = $11, uses_browser = $12 WHERE id = $13",
         )
         .bind(&script.name)
         .bind(&script.description)
@@ -285,6 +286,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         .bind(&script.checksum)
         .bind(to_unix_secs(script.last_updated)?)
         .bind(&script.r#type)
+        .bind(script.uses_browser)
         .bind(script.id)
         .execute(&mut *conn)
         .await
@@ -303,7 +305,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         // `id` breaks ties between scripts updated within the same second,
         // so pages never overlap.
         let rows = sqlx::query(
-            "SELECT id, name, description, short_description, is_public, icon_id, version, settings, last_updated, type, last_updated AS sorted_at \
+            "SELECT id, name, description, short_description, is_public, icon_id, version, settings, last_updated, type, uses_browser, last_updated AS sorted_at \
              FROM scripts \
              WHERE is_public = TRUE \
              AND ($1::BIGINT IS NULL OR (last_updated, id) < ($1::BIGINT, $2::UUID)) \
@@ -331,7 +333,7 @@ impl ScriptsStorage for PostgresScriptsStorage {
         // `id` breaks ties between scripts updated within the same second,
         // so pages never overlap.
         let rows = sqlx::query(
-            "SELECT id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type \
+            "SELECT id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type, uses_browser \
              FROM scripts \
              ORDER BY last_updated DESC, id DESC \
              OFFSET $1 LIMIT $2",
@@ -443,6 +445,7 @@ fn row_to_script(row: sqlx::postgres::PgRow) -> Result<Script> {
         checksum: row.try_get("checksum").map_err(storage_err)?,
         last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
         r#type: row.try_get("type").map_err(storage_err)?,
+        uses_browser: row.try_get("uses_browser").map_err(storage_err)?,
     })
 }
 
@@ -472,6 +475,7 @@ fn row_to_listed_metadata(row: sqlx::postgres::PgRow) -> Result<(ScriptMetadata,
         settings: from_settings_json(&settings)?,
         last_updated: from_unix_secs(row.try_get("last_updated").map_err(storage_err)?),
         r#type: row.try_get("type").map_err(storage_err)?,
+        uses_browser: row.try_get("uses_browser").map_err(storage_err)?,
     };
     let cursor = ScriptsCursor {
         sorted_at: from_unix_secs(row.try_get("sorted_at").map_err(storage_err)?),
@@ -515,6 +519,7 @@ mod tests {
             checksum: "checksum-1".to_string(),
             last_updated: from_unix_secs(1_700_000_000),
             r#type: "parser".to_string(),
+            uses_browser: false,
         }
     }
 
@@ -560,6 +565,7 @@ mod tests {
             settings: script.settings.clone(),
             last_updated: script.last_updated,
             r#type: script.r#type.clone(),
+            uses_browser: script.uses_browser,
         }
     }
 
@@ -622,6 +628,46 @@ mod tests {
             storage.insert(&script).await,
             Err(ScriptsError::Storage(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_lists_whether_a_script_uses_the_browser() {
+        let (storage, pool) = storage().await;
+        let author_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, author_id).await;
+        insert_user(&pool, user_id).await;
+        let mut script = script(Uuid::now_v7(), author_id);
+        script.is_public = true;
+        script.uses_browser = true;
+        storage.insert(&script).await.unwrap();
+        storage
+            .enable(user_id, script.id, from_unix_secs(1_700_000_000))
+            .await
+            .unwrap();
+
+        let fetched = storage.fetch_by_id(script.id).await.unwrap().unwrap();
+        let enabled = metadatas(storage.list_enabled(user_id, None, 10).await.unwrap());
+        let public = metadatas(storage.list_public(None, 10).await.unwrap());
+        let (all, _) = storage.list_all(0, 10).await.unwrap();
+
+        assert!(fetched.uses_browser);
+        assert_eq!(enabled, vec![metadata(&script)]);
+        assert_eq!(public, vec![metadata(&script)]);
+        assert_eq!(all, vec![script]);
+    }
+
+    #[tokio::test]
+    async fn a_script_stored_without_uses_browser_reads_as_not_using_it() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, user_id).await;
+
+        let fetched = storage.fetch_by_id(script_id).await.unwrap().unwrap();
+
+        assert!(!fetched.uses_browser);
     }
 
     #[tokio::test]
@@ -863,6 +909,7 @@ mod tests {
         };
         updated.checksum = "checksum-2".to_string();
         updated.last_updated = from_unix_secs(1_800_000_000);
+        updated.uses_browser = true;
         storage.update(&updated).await.unwrap();
 
         let fetched = storage.fetch_by_id(script.id).await.unwrap();

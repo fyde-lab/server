@@ -195,6 +195,7 @@ impl ScriptsService for DefaultScriptsService {
             script,
             settings,
             r#type,
+            uses_browser,
         } = new_script;
 
         validate_script_type(&r#type)?;
@@ -215,6 +216,7 @@ impl ScriptsService for DefaultScriptsService {
             checksum,
             last_updated: self.clock_provider.now(),
             r#type,
+            uses_browser,
         };
 
         self.storage.insert(&script).await?;
@@ -328,6 +330,7 @@ impl ScriptsService for DefaultScriptsService {
                     checksum,
                     last_updated: self.clock_provider.now(),
                     r#type: update.r#type,
+                    uses_browser: update.uses_browser,
                 };
 
                 self.storage.update(&script).await?;
@@ -459,6 +462,7 @@ mod tests {
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: script.r#type().to_string(),
+            uses_browser: script.uses_browser(),
         })
         .await
         .unwrap();
@@ -517,6 +521,7 @@ mod tests {
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: "scraper".to_string(),
+            uses_browser: script.uses_browser(),
         })
         .await
         .unwrap();
@@ -560,6 +565,7 @@ mod tests {
             script: "echo hello".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
+            uses_browser: false,
         })
         .await
         .unwrap_err();
@@ -599,6 +605,7 @@ mod tests {
             script: "echo hello".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
+            uses_browser: false,
         })
         .await
         .unwrap_err();
@@ -1094,7 +1101,10 @@ mod tests {
         let mut icons = MockIconsService::new();
 
         // Variables
-        let existing = FakeScript::new().with_version(1).build();
+        let existing = FakeScript::new()
+            .with_version(1)
+            .with_uses_browser(false)
+            .build();
         let now = crate::testing::random_past_time();
         let icon_id = Uuid::now_v7();
 
@@ -1113,7 +1123,7 @@ mod tests {
         clock_provider.expect_now().times(1).return_const(now);
         storage
             .expect_update()
-            .withf(move |script| script.version() == 2)
+            .withf(move |script| script.version() == 2 && script.uses_browser())
             .times(1)
             .return_once(|_| Ok(()));
 
@@ -1138,6 +1148,7 @@ mod tests {
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
+            uses_browser: true,
         })
         .await
         .unwrap();
@@ -1149,6 +1160,7 @@ mod tests {
         assert_eq!(updated.icon_id(), Some(icon_id));
         assert_eq!(updated.last_updated(), now);
         assert_eq!(updated.checksum(), compute_checksum("echo updated"));
+        assert!(updated.uses_browser());
     }
 
     #[tokio::test]
@@ -1186,6 +1198,7 @@ mod tests {
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: "parser".to_string(),
+            uses_browser: false,
         })
         .await
         .unwrap_err();
@@ -1222,6 +1235,7 @@ mod tests {
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: String::new(),
+            uses_browser: script.uses_browser(),
         })
         .await
         .unwrap_err();
@@ -1258,6 +1272,7 @@ mod tests {
             script: script.script().to_string(),
             settings: script.settings().clone(),
             r#type: "spreadsheet".to_string(),
+            uses_browser: script.uses_browser(),
         })
         .await
         .unwrap_err();
@@ -1302,6 +1317,7 @@ mod tests {
             script: "echo updated".to_string(),
             settings: ScriptSettings::default(),
             r#type: String::new(),
+            uses_browser: false,
         })
         .await
         .unwrap_err();
