@@ -103,6 +103,10 @@ message Script {
   // The id of the script's icon (see icons.v1.IconsService), canonical
   // string form of a UUID. Empty if it has none.
   string icon_id = 14;
+  // Whether the script drives the embedded browser (`fyde.browser`), so a
+  // client can start it while setting the run up. False means it never
+  // does (a client may still start it lazily).
+  bool uses_browser = 15;
 }
 
 // Everything about a script but its content (`Script.script`), as returned
@@ -137,6 +141,10 @@ message ScriptMetadata {
   // The id of the script's icon (see icons.v1.IconsService), canonical
   // string form of a UUID. Empty if it has none.
   string icon_id = 14;
+  // Whether the script drives the embedded browser (`fyde.browser`), so a
+  // client can start it while setting the run up. False means it never
+  // does (a client may still start it lazily).
+  bool uses_browser = 15;
 }
 
 message FetchScriptRequest {

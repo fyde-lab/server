@@ -97,6 +97,7 @@ fn content_into_domain(content: Option<proto::ScriptContent>) -> Result<ScriptCo
         allowed_domains: content.allowed_domains,
         parameters: parameters_into_domain(content.parameters),
         script_type: content.r#type,
+        uses_browser: content.uses_browser,
     })
 }
 
@@ -492,6 +493,7 @@ impl From<Script> for proto::Script {
             r#type: script.r#type().to_string(),
             version: script.version(),
             last_updated: unix_secs(script.last_updated()),
+            uses_browser: script.uses_browser(),
         }
     }
 }
@@ -871,6 +873,7 @@ mod tests {
                 },
             )]),
             icon_id: icon_id.to_string(),
+            uses_browser: true,
         })
     }
 
@@ -920,12 +923,16 @@ mod tests {
         assert_eq!(created.owner_user_id, admin_id.to_string());
         assert_eq!(created.version, 1);
         assert!(created.is_public);
+        assert!(created.uses_browser);
 
         let updated = client
             .update_script(authorized(
                 UpdateScriptRequest {
                     script_id: created.id.clone(),
-                    content: script_content("Ameli v2", ""),
+                    content: script_content("Ameli v2", "").map(|content| proto::ScriptContent {
+                        uses_browser: false,
+                        ..content
+                    }),
                 },
                 &admin_token,
             ))
@@ -937,15 +944,19 @@ mod tests {
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "Ameli v2");
         assert_eq!(updated.version, 2);
+        assert!(!updated.uses_browser);
 
-        let (settings, stored_icon_id): (String, Option<Uuid>) =
-            sqlx::query_as("SELECT settings::text, icon_id FROM scripts WHERE id = $1")
-                .bind(Uuid::parse_str(&created.id).unwrap())
-                .fetch_one(&*database)
-                .await
-                .unwrap();
+        let (settings, stored_icon_id, stored_uses_browser): (String, Option<Uuid>, bool) =
+            sqlx::query_as(
+                "SELECT settings::text, icon_id, uses_browser FROM scripts WHERE id = $1",
+            )
+            .bind(Uuid::parse_str(&created.id).unwrap())
+            .fetch_one(&*database)
+            .await
+            .unwrap();
         assert!(settings.contains("Mot de passe"), "{settings}");
         assert_eq!(stored_icon_id, None);
+        assert!(!stored_uses_browser);
     }
 
     #[tokio::test]
