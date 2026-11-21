@@ -7,6 +7,8 @@ use validator::{Validate, ValidationErrors};
 use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
 
 use super::storage_postgres::ReportsStorage;
+use uuid::Uuid;
+
 use super::{Report, ReportsError, ReportsService, Result, UploadReport};
 
 fn invalid_input(errors: ValidationErrors) -> ReportsError {
@@ -38,7 +40,7 @@ impl DefaultReportsService {
 
 #[async_trait]
 impl ReportsService for DefaultReportsService {
-    async fn upload(&self, input: UploadReport) -> Result<Report> {
+    async fn upload(&self, input: UploadReport) -> Result<Uuid> {
         input.validate().map_err(invalid_input)?;
         let UploadReport {
             report,
@@ -48,6 +50,7 @@ impl ReportsService for DefaultReportsService {
             script_id,
             script_version,
             duration_ms,
+            run_id,
         } = input;
         let device_type = device_type.ok_or_else(|| {
             ReportsError::InvalidInput("device_type: must be specified".to_string())
@@ -55,6 +58,7 @@ impl ReportsService for DefaultReportsService {
 
         let report = Report {
             id: self.uuid_provider.generate(),
+            run_id,
             report,
             user_note,
             device_type,
@@ -64,8 +68,7 @@ impl ReportsService for DefaultReportsService {
             duration: Duration::from_millis(duration_ms),
             created_at: self.clock_provider.now(),
         };
-        self.storage.insert(&report).await?;
-        Ok(report)
+        self.storage.insert(&report).await
     }
 }
 
@@ -99,6 +102,7 @@ mod tests {
             script_id: Uuid::now_v7(),
             script_version: 2,
             duration_ms: 1_500,
+            run_id: Uuid::new_v4(),
         }
     }
 
@@ -115,6 +119,7 @@ mod tests {
         let input = valid_upload();
         let expected = FakeReport::new()
             .with_id(id)
+            .with_run_id(input.run_id)
             .with_report(input.report.clone())
             .with_user_note(input.user_note.as_deref())
             .with_device_type(DeviceType::Desktop)
@@ -133,16 +138,53 @@ mod tests {
             .expect_insert()
             .withf(move |report| *report == inserted)
             .times(1)
-            .return_once(|_| Ok(()));
+            .return_once(move |_| Ok(id));
 
         // Run
-        let report = service(storage, uuid_provider, clock_provider)
+        let stored = service(storage, uuid_provider, clock_provider)
             .upload(input)
             .await
             .unwrap();
 
         // Asserts
-        assert_eq!(report, expected);
+        assert_eq!(stored, id);
+    }
+
+    #[tokio::test]
+    async fn answers_with_the_report_stored_first_for_the_same_run() {
+        // Init
+        let mut storage = MockReportsStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let stored_first = Uuid::now_v7();
+        let input = valid_upload();
+        let run_id = input.run_id;
+
+        // Mocks
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(Uuid::now_v7());
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(std::time::UNIX_EPOCH);
+        storage
+            .expect_insert()
+            .withf(move |report| report.run_id == run_id)
+            .times(1)
+            .return_once(move |_| Ok(stored_first));
+
+        // Run
+        let stored = service(storage, uuid_provider, clock_provider)
+            .upload(input)
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(stored, stored_first);
     }
 
     #[tokio::test]

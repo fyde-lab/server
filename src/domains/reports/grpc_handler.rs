@@ -38,8 +38,9 @@ impl ReportsServiceTrait for GrpcService {
         auth::session(&request)?;
         let request = request.into_inner();
         let script_id = parse_uuid("script_id", &request.script_id)?;
+        let run_id = parse_uuid("run_id", &request.run_id)?;
 
-        let report = self
+        let id = self
             .service
             .upload(UploadReport {
                 report: request.report,
@@ -49,6 +50,7 @@ impl ReportsServiceTrait for GrpcService {
                 script_id,
                 script_version: request.script_version,
                 duration_ms: request.duration_ms,
+                run_id,
             })
             .await
             .map_err(|err| match err {
@@ -59,9 +61,7 @@ impl ReportsServiceTrait for GrpcService {
                 }
             })?;
 
-        Ok(Response::new(UploadReportResponse {
-            id: report.id().to_string(),
-        }))
+        Ok(Response::new(UploadReportResponse { id: id.to_string() }))
     }
 }
 
@@ -114,6 +114,7 @@ mod tests {
             script_id: Uuid::now_v7().to_string(),
             script_version: 5,
             duration_ms: 42_000,
+            run_id: Uuid::new_v4().to_string(),
         }
     }
 
@@ -157,6 +158,33 @@ mod tests {
         );
         assert_eq!(row.get::<i64, _>("script_version"), 5);
         assert_eq!(row.get::<i64, _>("duration_ms"), 42_000);
+    }
+
+    #[tokio::test]
+    async fn uploading_a_runs_report_again_stores_it_once() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        let request = upload_request();
+
+        let first = grpc
+            .upload_report(with_session(&session, request.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .id;
+        let again = grpc
+            .upload_report(with_session(&session, request))
+            .await
+            .unwrap()
+            .into_inner()
+            .id;
+
+        assert_eq!(again, first);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reports")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -209,6 +237,10 @@ mod tests {
             },
             UploadReportRequest {
                 script_id: "not-a-uuid".to_string(),
+                ..upload_request()
+            },
+            UploadReportRequest {
+                run_id: String::new(),
                 ..upload_request()
             },
         ] {
