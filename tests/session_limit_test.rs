@@ -22,6 +22,7 @@ async fn client(server: &TestServer) -> Client {
         models_dir: std::env::temp_dir().join("fyde-server-test-models"),
         attribute_model_idle_timeout: None,
         background_jobs: fyde_sdk::BackgroundJobs::default(),
+        browser_engine: None,
         log_level: LogLevel::Off,
         on_log: None,
         on_document_change: None,
