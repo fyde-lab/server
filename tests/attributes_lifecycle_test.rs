@@ -1,17 +1,17 @@
 //! End-to-end coverage of attribute definitions: the defaults every user
-//! starts with, defining one's own, and uploads being checked against them —
+//! starts with, defining one's own, and metadata updates being checked against them —
 //! all driven through `fyde-sdk`'s public API against a real server (see
 //! `tests/common/mod.rs`).
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use fyde_sdk::{Attribute, AttributeType, ErrorCode, SetAttributeRequest, UploadRequest};
 use serial_test::serial;
 
-use common::{Scenario, TEST_PASSWORD, random_username};
+use common::{Scenario, TEST_PASSWORD, random_username, wait_for};
 
 // `#[serial(e2e)]`: this suite must not run concurrently with any other
 // `tests/` suite — see CLAUDE.md's "must run serially" note under
@@ -110,36 +110,47 @@ async fn attributes_lifecycle() {
 
     scenario
         .step(
-            "an upload is checked against the user's definitions",
+            "a metadata update is checked against the user's definitions",
             || async {
                 let file = common::write_temp_pdf("payslip");
-                let mut request = UploadRequest::from_path(file.path());
-                request.attributes =
-                    BTreeMap::from([("warranty_end".to_string(), Attribute::Integer(2027))]);
+                let id = scenario
+                    .client
+                    .documents()
+                    .upload(UploadRequest::from_path(file.path()))
+                    .await
+                    .context("failed to upload document")?;
+                let document = wait_for(Duration::from_secs(5), || async {
+                    scenario.client.documents().get(id).await.ok()?
+                })
+                .await;
 
+                let mut metadata = document.metadata().clone();
+                metadata
+                    .attributes
+                    .insert("warranty_end".to_string(), Attribute::Integer(2027));
                 let err = scenario
                     .client
                     .documents()
-                    .upload(request)
+                    .update_metadata(metadata)
                     .await
                     .err()
-                    .context("an upload with a mistyped attribute succeeded")?;
+                    .context("a metadata update with a mistyped attribute succeeded")?;
                 ensure!(
                     err.code() == ErrorCode::InvalidAttribute,
                     "unexpected error: {err}"
                 );
 
-                let mut request = UploadRequest::from_path(file.path());
-                request.attributes = BTreeMap::from([(
+                let mut metadata = document.metadata().clone();
+                metadata.attributes.insert(
                     "warranty_end".to_string(),
                     Attribute::Date("2027-03-01".to_string()),
-                )]);
+                );
                 scenario
                     .client
                     .documents()
-                    .upload(request)
+                    .update_metadata(metadata)
                     .await
-                    .context("failed to upload a document with a well-typed attribute")?;
+                    .context("failed to update a document with a well-typed attribute")?;
                 Ok(())
             },
         )
