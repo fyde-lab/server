@@ -124,7 +124,7 @@ mod tests {
             "SELECT report, user_note, device_type, client_id, script_id, script_version, \
              duration_ms, created_at FROM reports WHERE id = $1",
         )
-        .bind(report.id())
+        .bind(report.id)
         .fetch_one(pool.pool())
         .await
         .unwrap();
@@ -150,7 +150,7 @@ mod tests {
         let (storage, _pool) = storage().await;
         let report = FakeReport::new().build();
 
-        assert_eq!(storage.insert(&report).await.unwrap(), report.id());
+        assert_eq!(storage.insert(&report).await.unwrap(), report.id);
     }
 
     #[tokio::test]
@@ -165,13 +165,13 @@ mod tests {
         let stored = storage.insert(&again).await.unwrap();
         storage.insert(&other).await.unwrap();
 
-        assert_eq!(stored, first.id());
+        assert_eq!(stored, first.id);
         let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM reports WHERE run_id = $1")
             .bind(run_id)
             .fetch_all(pool.pool())
             .await
             .unwrap();
-        assert_eq!(ids, [first.id()]);
+        assert_eq!(ids, [first.id]);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reports")
             .fetch_one(pool.pool())
             .await
@@ -188,7 +188,7 @@ mod tests {
 
         let user_note: Option<String> =
             sqlx::query_scalar("SELECT user_note FROM reports WHERE id = $1")
-                .bind(report.id())
+                .bind(report.id)
                 .fetch_one(pool.pool())
                 .await
                 .unwrap();
