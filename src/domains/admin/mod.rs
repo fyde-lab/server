@@ -4,9 +4,9 @@ mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetUser, ListScripts, ListUsers,
-    RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan, SetScriptVisibility,
-    SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
+    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport, GetUser, ListReports,
+    ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan,
+    SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -16,6 +16,7 @@ use mockall::automock;
 
 use crate::domains::icons::Icon;
 use crate::domains::plans::Plan;
+use crate::domains::reports::{ReportsPage, StoredReport};
 use crate::domains::scripts::{Script, ScriptsPage};
 use crate::tools::transactor::TransactorError;
 
@@ -121,4 +122,14 @@ pub trait AdminService: Send + Sync {
     /// returns the existing icon with the very same content. Fails with
     /// [`AdminError::InvalidInput`] if the content is empty or too large.
     async fn create_icon(&self, input: CreateIcon) -> Result<Icon>;
+
+    /// Lists a page of the reports clients uploaded, most recently uploaded
+    /// first, without their content, matching every filter given. Fails
+    /// with [`AdminError::InvalidInput`] if the page or a filter is out of
+    /// bounds.
+    async fn list_reports(&self, input: ListReports) -> Result<ReportsPage>;
+
+    /// Fetches `input.report_id` with its content. Fails with
+    /// [`AdminError::NotFound`] if it doesn't exist.
+    async fn get_report(&self, input: GetReport) -> Result<StoredReport>;
 }

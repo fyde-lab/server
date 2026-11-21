@@ -9,6 +9,7 @@ use crate::domains::attributes::{self, AttributesService};
 use crate::domains::changelog;
 use crate::domains::icons::{self, Icon, IconsError, IconsService};
 use crate::domains::plans::{Plan, PlansService};
+use crate::domains::reports::{self, ReportsError, ReportsPage, ReportsService, StoredReport};
 use crate::domains::scripts::{
     self, Script, ScriptSettings, ScriptsError, ScriptsPage, ScriptsService,
 };
@@ -17,10 +18,10 @@ use crate::domains::users::{self, User, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetUser,
-    ListScripts, ListUsers, Result, RevokeSession, RevokeUserSessions, ScriptContent,
-    SetAccountPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails,
-    UserSummary, UsersPage,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
+    GetUser, ListReports, ListScripts, ListUsers, Result, RevokeSession, RevokeUserSessions,
+    ScriptContent, SetAccountPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript,
+    UserDetails, UserSummary, UsersPage,
 };
 
 fn invalid_input(errors: ValidationErrors) -> AdminError {
@@ -65,6 +66,7 @@ pub struct DefaultAdminService {
     icons: Arc<dyn IconsService>,
     changelog: Arc<dyn changelog::Service>,
     attributes: Arc<dyn AttributesService>,
+    reports: Arc<dyn ReportsService>,
     transactor: Arc<dyn Transactor>,
 }
 
@@ -79,6 +81,7 @@ impl DefaultAdminService {
         icons: Arc<dyn IconsService>,
         changelog: Arc<dyn changelog::Service>,
         attributes: Arc<dyn AttributesService>,
+        reports: Arc<dyn ReportsService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -90,6 +93,7 @@ impl DefaultAdminService {
             icons,
             changelog,
             attributes,
+            reports,
             transactor,
         }
     }
@@ -539,6 +543,42 @@ impl AdminService for DefaultAdminService {
                 err => AdminError::Storage(format!("failed to create icon: {err}")),
             })
     }
+
+    async fn list_reports(&self, input: ListReports) -> Result<ReportsPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListReports {
+            offset,
+            limit,
+            script_id,
+            device_type,
+            outcome,
+        } = input;
+
+        self.reports
+            .list(reports::ListReports {
+                offset,
+                limit,
+                script_id,
+                device_type,
+                outcome,
+            })
+            .await
+            .map_err(|err| match err {
+                ReportsError::InvalidInput(message) => AdminError::InvalidInput(message),
+                err => AdminError::Storage(format!("failed to list reports: {err}")),
+            })
+    }
+
+    async fn get_report(&self, input: GetReport) -> Result<StoredReport> {
+        input.validate().map_err(invalid_input)?;
+        let GetReport { report_id } = input;
+
+        self.reports
+            .fetch(reports::FetchReport { report_id })
+            .await
+            .map_err(storage_err(format!("failed to fetch report {report_id}")))?
+            .ok_or_else(|| AdminError::NotFound("report not found".to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +589,7 @@ mod tests {
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::icons::{FakeIcon, MockIconsService};
     use crate::domains::plans::{FakePlan, MockPlansService};
+    use crate::domains::reports::{DeviceType, FakeReportSummary, MockReportsService};
     use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::{FakeUser, MockUsersService, Role, UsersStats};
@@ -567,6 +608,7 @@ mod tests {
         icons: MockIconsService,
         changelog: MockChangelogService,
         attributes: MockAttributesService,
+        reports: MockReportsService,
     }
 
     impl Mocks {
@@ -580,6 +622,7 @@ mod tests {
                 icons: MockIconsService::new(),
                 changelog: MockChangelogService::new(),
                 attributes: MockAttributesService::new(),
+                reports: MockReportsService::new(),
             }
         }
 
@@ -593,6 +636,7 @@ mod tests {
                 Arc::new(self.icons),
                 Arc::new(self.changelog),
                 Arc::new(self.attributes),
+                Arc::new(self.reports),
                 transactor,
             )
         }
@@ -1823,5 +1867,125 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AdminError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_reports_through_the_reports_domain() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let script_id = Uuid::now_v7();
+        let page = ReportsPage {
+            reports: vec![FakeReportSummary::new().build()],
+            total: 31,
+        };
+
+        // Mocks
+        let returned = page.clone();
+        mocks
+            .reports
+            .expect_list()
+            .with(eq(reports::ListReports {
+                offset: 30,
+                limit: 10,
+                script_id: Some(script_id),
+                device_type: Some(DeviceType::Web),
+                outcome: Some("failed".to_string()),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_reports(ListReports {
+                offset: 30,
+                limit: 10,
+                script_id: Some(script_id),
+                device_type: Some(DeviceType::Web),
+                outcome: Some("failed".to_string()),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, page);
+    }
+
+    #[tokio::test]
+    async fn list_reports_rejects_a_page_out_of_bounds() {
+        for (offset, limit) in [(0, 0), (0, 101), (u64::MAX, 10)] {
+            let err = Mocks::new()
+                .service(Arc::new(FakeTransactor::new()))
+                .list_reports(ListReports {
+                    offset,
+                    limit,
+                    script_id: None,
+                    device_type: None,
+                    outcome: None,
+                })
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gets_a_report_with_its_content() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let stored = StoredReport {
+            summary: FakeReportSummary::new().build(),
+            report: r#"{"outcome":"failed"}"#.to_string(),
+        };
+        let report_id = stored.summary.id;
+
+        // Mocks
+        let returned = stored.clone();
+        mocks
+            .reports
+            .expect_fetch()
+            .with(eq(reports::FetchReport { report_id }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+
+        // Run
+        let fetched = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_report(GetReport { report_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, stored);
+    }
+
+    #[tokio::test]
+    async fn get_report_fails_with_not_found_for_an_unknown_report() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .reports
+            .expect_fetch()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_report(GetReport {
+                report_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
     }
 }

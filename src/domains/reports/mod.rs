@@ -4,9 +4,12 @@ mod service;
 mod storage_postgres;
 
 pub use grpc_handler::server;
+pub use models::{
+    DeviceType, FetchReport, ListReports, Report, ReportSummary, ReportsPage, StoredReport,
+    UploadReport,
+};
 #[cfg(test)]
-pub(crate) use models::FakeReport;
-pub use models::{DeviceType, Report, UploadReport};
+pub(crate) use models::{FakeReport, FakeReportSummary};
 pub use service::DefaultReportsService;
 pub use storage_postgres::PostgresReportsStorage;
 
@@ -35,4 +38,14 @@ pub trait ReportsService: Send + Sync {
     /// stored for its run: the new one, or the one stored first. Fails with
     /// [`ReportsError::InvalidInput`] if a field is missing or malformed.
     async fn upload(&self, input: UploadReport) -> Result<Uuid>;
+
+    /// Lists a page of the reports matching `input`'s filters, most
+    /// recently uploaded first, without their content. Fails with
+    /// [`ReportsError::InvalidInput`] if the page or a filter is out of
+    /// bounds.
+    async fn list(&self, input: ListReports) -> Result<ReportsPage>;
+
+    /// Fetches `input.report_id` with its content, `None` if it doesn't
+    /// exist.
+    async fn fetch(&self, input: FetchReport) -> Result<Option<StoredReport>>;
 }

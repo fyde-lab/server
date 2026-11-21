@@ -6,12 +6,13 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetUser,
-    ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan,
-    SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
+    GetUser, ListReports, ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
+    SetAccountPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
+use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
     Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
@@ -26,9 +27,10 @@ pub mod proto {
 use proto::{
     CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
     DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
-    GetStatsRequest, GetStatsResponse, GetUserRequest, GetUserResponse, ListPlansRequest,
-    ListPlansResponse, ListScriptsRequest, ListScriptsResponse, ListUsersRequest,
-    ListUsersResponse, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
+    GetReportRequest, GetReportResponse, GetStatsRequest, GetStatsResponse, GetUserRequest,
+    GetUserResponse, ListPlansRequest, ListPlansResponse, ListReportsRequest, ListReportsResponse,
+    ListScriptsRequest, ListScriptsResponse, ListUsersRequest, ListUsersResponse, ReportDeviceType,
+    RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
     RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse,
     SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
     SetUserRoleResponse, UpdateScriptRequest, UpdateScriptResponse, UserRole,
@@ -132,6 +134,22 @@ fn parameters_into_domain(
             )
         })
         .collect()
+}
+
+/// Maps a proto device type filter to the domain's: `None` (no filter) for
+/// REPORT_DEVICE_TYPE_UNSPECIFIED, INVALID_ARGUMENT for a value this server
+/// doesn't know.
+fn device_type_filter(device_type: i32) -> Result<Option<DeviceType>, Status> {
+    match ReportDeviceType::try_from(device_type) {
+        Ok(ReportDeviceType::Unspecified) => Ok(None),
+        Ok(ReportDeviceType::Android) => Ok(Some(DeviceType::Android)),
+        Ok(ReportDeviceType::Ios) => Ok(Some(DeviceType::Ios)),
+        Ok(ReportDeviceType::Desktop) => Ok(Some(DeviceType::Desktop)),
+        Ok(ReportDeviceType::Web) => Ok(Some(DeviceType::Web)),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "invalid device_type: unknown value {device_type}"
+        ))),
+    }
 }
 
 fn unix_secs(time: SystemTime) -> i64 {
@@ -424,6 +442,76 @@ impl AdminServiceTrait for GrpcService {
         Ok(Response::new(CreateIconResponse {
             icon_id: icon.id().to_string(),
         }))
+    }
+
+    async fn list_reports(
+        &self,
+        request: Request<ListReportsRequest>,
+    ) -> Result<Response<ListReportsResponse>, Status> {
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+        let script_id = parse_optional_uuid("script_id", &request.script_id)?;
+        let device_type = device_type_filter(request.device_type)?;
+        let outcome = (!request.outcome.is_empty()).then_some(request.outcome);
+
+        let page = self
+            .service
+            .list_reports(ListReports {
+                offset: page.offset,
+                limit: page.limit,
+                script_id,
+                device_type,
+                outcome,
+            })
+            .await
+            .map_err(|err| to_status(err, "list reports"))?;
+
+        Ok(Response::new(ListReportsResponse {
+            reports: page.reports.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    async fn get_report(
+        &self,
+        request: Request<GetReportRequest>,
+    ) -> Result<Response<GetReportResponse>, Status> {
+        let report_id = parse_uuid("report_id", &request.into_inner().report_id)?;
+
+        let stored = self
+            .service
+            .get_report(GetReport { report_id })
+            .await
+            .map_err(|err| to_status(err, "get report"))?;
+
+        Ok(Response::new(GetReportResponse {
+            summary: Some(stored.summary.into()),
+            report: stored.report,
+        }))
+    }
+}
+
+impl From<ReportSummary> for proto::ReportSummary {
+    fn from(summary: ReportSummary) -> Self {
+        let device_type = match summary.device_type {
+            DeviceType::Android => ReportDeviceType::Android,
+            DeviceType::Ios => ReportDeviceType::Ios,
+            DeviceType::Desktop => ReportDeviceType::Desktop,
+            DeviceType::Web => ReportDeviceType::Web,
+        };
+        Self {
+            id: summary.id.to_string(),
+            user_note: summary.user_note,
+            device_type: device_type as i32,
+            client_id: summary.client_id,
+            script_id: summary.script_id.to_string(),
+            script_version: summary.script_version,
+            duration_ms: u64::try_from(summary.duration.as_millis()).unwrap_or(u64::MAX),
+            created_at: unix_secs(summary.created_at),
+            size: summary.size,
+            outcome: summary.outcome,
+            error_code: summary.error_code,
+        }
     }
 }
 
@@ -1091,5 +1179,139 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    async fn insert_report(
+        pool: &PgPool,
+        content: &str,
+        device_type: &str,
+        created_at: i64,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO reports (id, report, user_note, device_type, client_id, script_id, \
+             script_version, duration_ms, created_at, run_id) \
+             VALUES ($1, $2, 'It hung', $3, 'fyde-android', $4, 2, 1500, $5, $6)",
+        )
+        .bind(id)
+        .bind(content)
+        .bind(device_type)
+        .bind(Uuid::now_v7())
+        .bind(created_at)
+        .bind(Uuid::new_v4())
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn an_admin_lists_reports_newest_first_and_fetches_one() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let content = r#"{"outcome":"failed","error_code":5002}"#;
+        let older = insert_report(
+            &database,
+            r#"{"outcome":"succeeded"}"#,
+            "ios",
+            1_700_000_000,
+        )
+        .await;
+        let newer = insert_report(&database, content, "android", 1_700_000_100).await;
+        let mut client = client(&url).await;
+
+        let listed = client
+            .list_reports(authorized(
+                ListReportsRequest {
+                    page: page(10),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let failed = client
+            .list_reports(authorized(
+                ListReportsRequest {
+                    page: page(10),
+                    outcome: "failed".to_string(),
+                    device_type: ReportDeviceType::Android as i32,
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let fetched = client
+            .get_report(authorized(
+                GetReportRequest {
+                    report_id: newer.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(listed.total, 2);
+        let ids: Vec<_> = listed
+            .reports
+            .iter()
+            .map(|report| report.id.clone())
+            .collect();
+        assert_eq!(ids, [newer.to_string(), older.to_string()]);
+        let summary = &listed.reports[0];
+        assert_eq!(summary.device_type, ReportDeviceType::Android as i32);
+        assert_eq!(summary.user_note.as_deref(), Some("It hung"));
+        assert_eq!(summary.duration_ms, 1500);
+        assert_eq!(summary.created_at, 1_700_000_100);
+        assert_eq!(summary.size, content.len() as u64);
+        assert_eq!(summary.outcome.as_deref(), Some("failed"));
+        assert_eq!(summary.error_code, Some(5002));
+        assert_eq!(failed.total, 1);
+        assert_eq!(failed.reports[0].id, newer.to_string());
+        assert_eq!(fetched.report, content);
+        assert_eq!(fetched.summary.unwrap().id, newer.to_string());
+    }
+
+    #[tokio::test]
+    async fn get_report_fails_with_not_found_for_an_unknown_report() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+
+        let err = client(&url)
+            .await
+            .get_report(authorized(
+                GetReportRequest {
+                    report_id: Uuid::now_v7().to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_regular_user_cant_list_reports() {
+        let (url, database) = start_server().await;
+        let (_, token) = insert_user(&database, "alice", "user").await;
+
+        let err = client(&url)
+            .await
+            .list_reports(authorized(
+                ListReportsRequest {
+                    page: page(10),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 }

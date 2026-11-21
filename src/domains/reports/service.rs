@@ -9,7 +9,10 @@ use crate::tools::{clock::ClockProvider, uuid::UuidProvider};
 use super::storage_postgres::ReportsStorage;
 use uuid::Uuid;
 
-use super::{Report, ReportsError, ReportsService, Result, UploadReport};
+use super::{
+    FetchReport, ListReports, Report, ReportsError, ReportsPage, ReportsService, Result,
+    StoredReport, UploadReport,
+};
 
 fn invalid_input(errors: ValidationErrors) -> ReportsError {
     ReportsError::InvalidInput(errors.to_string())
@@ -70,13 +73,23 @@ impl ReportsService for DefaultReportsService {
         };
         self.storage.insert(&report).await
     }
+
+    async fn list(&self, input: ListReports) -> Result<ReportsPage> {
+        input.validate().map_err(invalid_input)?;
+        self.storage.list(&input).await
+    }
+
+    async fn fetch(&self, input: FetchReport) -> Result<Option<StoredReport>> {
+        input.validate().map_err(invalid_input)?;
+        self.storage.fetch(input.report_id).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domains::reports::storage_postgres::MockReportsStorage;
-    use crate::domains::reports::{DeviceType, FakeReport};
+    use crate::domains::reports::{DeviceType, FakeReport, FakeReportSummary};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::uuid::MockUuidProvider;
     use uuid::Uuid;
@@ -253,5 +266,121 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, ReportsError::Storage(_)), "{err:?}");
+    }
+
+    fn list_input() -> ListReports {
+        ListReports {
+            offset: 20,
+            limit: 10,
+            script_id: Some(Uuid::now_v7()),
+            device_type: Some(DeviceType::Ios),
+            outcome: Some("failed".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_of_reports_from_storage() {
+        // Init
+        let mut storage = MockReportsStorage::new();
+
+        // Variables
+        let input = list_input();
+        let page = ReportsPage {
+            reports: vec![FakeReportSummary::new().build()],
+            total: 21,
+        };
+
+        // Mocks
+        let expected_input = input.clone();
+        let returned = page.clone();
+        storage
+            .expect_list()
+            .withf(move |listed| *listed == expected_input)
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .list(input)
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, page);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_listing_out_of_bounds_before_touching_storage() {
+        let inputs = [
+            ListReports {
+                limit: 0,
+                ..list_input()
+            },
+            ListReports {
+                limit: 101,
+                ..list_input()
+            },
+            ListReports {
+                offset: u64::MAX,
+                ..list_input()
+            },
+            ListReports {
+                outcome: Some(String::new()),
+                ..list_input()
+            },
+            ListReports {
+                outcome: Some("x".repeat(33)),
+                ..list_input()
+            },
+        ];
+
+        for input in inputs {
+            // Run
+            let err = service(
+                MockReportsStorage::new(),
+                MockUuidProvider::new(),
+                MockClockProvider::new(),
+            )
+            .list(input.clone())
+            .await
+            .unwrap_err();
+
+            // Asserts
+            assert!(
+                matches!(err, ReportsError::InvalidInput(_)),
+                "{input:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_a_report_from_storage() {
+        // Init
+        let mut storage = MockReportsStorage::new();
+
+        // Variables
+        let summary = FakeReportSummary::new().build();
+        let report_id = summary.id;
+        let stored = StoredReport {
+            summary,
+            report: r#"{"outcome":"succeeded"}"#.to_string(),
+        };
+
+        // Mocks
+        let returned = stored.clone();
+        storage
+            .expect_fetch()
+            .with(mockall::predicate::eq(report_id))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+
+        // Run
+        let fetched = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .fetch(FetchReport { report_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(stored));
     }
 }

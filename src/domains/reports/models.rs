@@ -13,6 +13,14 @@ pub const MAX_CLIENT_ID_LEN: u64 = 64;
 pub const MAX_SCRIPT_VERSION: u64 = i64::MAX as u64;
 /// The longest a run can have taken, in milliseconds (24 hours).
 pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+/// The most reports a listing returns per page.
+pub const MAX_PAGE_SIZE: u32 = 100;
+/// The largest `offset` a listing accepts: storage binds it as a Postgres
+/// `BIGINT`.
+pub const MAX_OFFSET: u64 = i64::MAX as u64;
+/// Generous upper bound on an outcome filter: clients write short words
+/// (`"succeeded"`, `"failed"`...).
+pub const MAX_OUTCOME_FILTER_LEN: u64 = 32;
 
 /// The kind of device a report was generated on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +39,18 @@ impl DeviceType {
             Self::Ios => "ios",
             Self::Desktop => "desktop",
             Self::Web => "web",
+        }
+    }
+
+    /// The type persisted under `name`, `None` for a name [`Self::as_str`]
+    /// never returns.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "android" => Some(Self::Android),
+            "ios" => Some(Self::Ios),
+            "desktop" => Some(Self::Desktop),
+            "web" => Some(Self::Web),
+            _ => None,
         }
     }
 }
@@ -52,6 +72,70 @@ pub struct Report {
     pub(super) script_version: u64,
     pub(super) duration: Duration,
     pub(super) created_at: SystemTime,
+}
+
+/// A [`Report`] without its content, as [`super::ReportsService::list`]
+/// returns it, plus what a listing shows of the content: its size, and its
+/// top-level `outcome` and `error_code` members, which fyde-sdk writes to
+/// tell how the run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSummary {
+    pub id: Uuid,
+    pub user_note: Option<String>,
+    pub device_type: DeviceType,
+    pub client_id: String,
+    pub script_id: Uuid,
+    pub script_version: u64,
+    pub duration: Duration,
+    /// When the report was uploaded.
+    pub created_at: SystemTime,
+    /// The content's size, in bytes.
+    pub size: u64,
+    /// The content's top-level `outcome` member, when it's a string.
+    pub outcome: Option<String>,
+    /// The content's top-level `error_code` member, when it's an integer
+    /// that fits a `u32`.
+    pub error_code: Option<u32>,
+}
+
+/// A stored report with its content, as [`super::ReportsService::fetch`]
+/// returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReport {
+    pub summary: ReportSummary,
+    /// The report itself, a JSON object, as it was uploaded.
+    pub report: String,
+}
+
+/// Input to [`super::ReportsService::list`]: a page of reports, most
+/// recently uploaded first, matching every filter given.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListReports {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// Only reports of this script's runs.
+    pub script_id: Option<Uuid>,
+    /// Only reports uploaded from this kind of device.
+    pub device_type: Option<DeviceType>,
+    /// Only reports whose top-level `outcome` member is this string.
+    #[validate(length(min = 1, max = MAX_OUTCOME_FILTER_LEN))]
+    pub outcome: Option<String>,
+}
+
+/// A page of reports, returned by [`super::ReportsService::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportsPage {
+    pub reports: Vec<ReportSummary>,
+    /// How many reports match the listing in total, across every page.
+    pub total: u64,
+}
+
+/// Input to [`super::ReportsService::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct FetchReport {
+    pub report_id: Uuid,
 }
 
 /// Input to [`super::ReportsService::upload`]. Deliberately has no field
@@ -216,6 +300,39 @@ impl FakeReport {
 
     pub(crate) fn build(self) -> Report {
         self.report
+    }
+}
+
+/// Builds a [`ReportSummary`] filled with random-but-plausible data, for
+/// use in tests.
+#[cfg(test)]
+pub(crate) struct FakeReportSummary {
+    summary: ReportSummary,
+}
+
+#[cfg(test)]
+impl FakeReportSummary {
+    pub(crate) fn new() -> Self {
+        let report = FakeReport::new().build();
+        Self {
+            summary: ReportSummary {
+                id: report.id,
+                user_note: report.user_note,
+                device_type: report.device_type,
+                client_id: report.client_id,
+                script_id: report.script_id,
+                script_version: report.script_version,
+                duration: report.duration,
+                created_at: report.created_at,
+                size: report.report.len() as u64,
+                outcome: Some("failed".to_string()),
+                error_code: Some(5002),
+            },
+        }
+    }
+
+    pub(crate) fn build(self) -> ReportSummary {
+        self.summary
     }
 }
 
