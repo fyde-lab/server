@@ -36,6 +36,7 @@ fn config(url: &str, data_dir: &std::path::Path) -> ClientConfig {
         on_document_change: None,
         on_scraper_progress: None,
         on_scraper_question: None,
+        browser_engine: None,
     }
 }
 

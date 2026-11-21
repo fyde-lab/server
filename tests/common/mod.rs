@@ -73,6 +73,7 @@ impl Scenario {
             on_document_change: None,
             on_scraper_progress: None,
             on_scraper_question: None,
+            browser_engine: None,
         })
         .await
         .expect("failed to connect the sdk client to the test server");
