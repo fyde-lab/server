@@ -202,6 +202,7 @@ pub(crate) async fn serve_with_limits(
         icons_service.clone(),
         changelog_service.clone(),
         attributes_service.clone(),
+        reports_service.clone(),
         transactor,
     ));
 

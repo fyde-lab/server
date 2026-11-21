@@ -5,6 +5,7 @@ use validator::{Validate, ValidationError};
 
 use crate::domains::accounts::Account;
 use crate::domains::plans::Plan;
+use crate::domains::reports::DeviceType;
 use crate::domains::scripts::{ScriptParameter, ScriptParameterType};
 use crate::domains::sessions::Session;
 use crate::domains::users::{Role, User};
@@ -21,6 +22,9 @@ const MAX_OFFSET: u64 = i64::MAX as u64;
 const MAX_USERNAME_FILTER_LEN: u64 = 32;
 
 const MAX_PLAN_ID_LEN: u64 = 64;
+
+/// `reports`' own bound on an outcome filter.
+const MAX_REPORT_OUTCOME_FILTER_LEN: u64 = 32;
 
 const MAX_SCRIPT_NAME_LEN: u64 = 128;
 const MAX_SCRIPT_DESCRIPTION_LEN: u64 = 4096;
@@ -213,6 +217,28 @@ pub struct ListScripts {
     pub offset: u64,
     #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
     pub limit: u32,
+}
+
+/// Input to [`super::AdminService::list_reports`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListReports {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// Only reports of this script's runs.
+    pub script_id: Option<Uuid>,
+    /// Only reports uploaded from this kind of device.
+    pub device_type: Option<DeviceType>,
+    /// Only reports whose content's top-level `outcome` is this string.
+    #[validate(length(min = 1, max = MAX_REPORT_OUTCOME_FILTER_LEN))]
+    pub outcome: Option<String>,
+}
+
+/// Input to [`super::AdminService::get_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct GetReport {
+    pub report_id: Uuid,
 }
 
 /// Input to [`super::AdminService::set_script_visibility`].

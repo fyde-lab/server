@@ -152,6 +152,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   id, script id + version, duration). Requires a session but is **never linked to a user**: the
   handler only checks a session exists, `UploadReport` has no user field and the table no
   user/account/session column. `script_id` doesn't reference `scripts`, so reports outlive it.
+  Admins read them through `admin.v1`'s `ListReports` (newest first, without content; filters on
+  script, device type and the content's top-level `outcome`, which storage reads with its
+  `error_code` from the JSON) and `GetReport`.
 - **usage** — reads each figure from its owning domain; the user always comes from the
   session, never the request.
 
