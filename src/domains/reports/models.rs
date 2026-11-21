@@ -54,12 +54,6 @@ pub struct Report {
     pub(super) created_at: SystemTime,
 }
 
-impl Report {
-    pub fn id(&self) -> Uuid {
-        self.id
-    }
-}
-
 /// Input to [`super::ReportsService::upload`]. Deliberately has no field
 /// for the uploader's session or user.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
