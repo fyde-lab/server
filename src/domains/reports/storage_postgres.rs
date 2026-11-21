@@ -4,6 +4,7 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
@@ -18,8 +19,10 @@ fn storage_err(context: &str, err: impl std::fmt::Display) -> ReportsError {
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ReportsStorage: Send + Sync {
-    /// Persists a fully-formed report.
-    async fn insert(&self, report: &Report) -> Result<()>;
+    /// Persists a fully-formed report, unless one of the same run
+    /// (`run_id`) is stored already. Returns the id of the report stored
+    /// for its run: `report`'s own, or the one stored first.
+    async fn insert(&self, report: &Report) -> Result<Uuid>;
 }
 
 /// A [`ReportsStorage`] backed by a Postgres database.
@@ -46,7 +49,7 @@ impl PostgresReportsStorage {
 
 #[async_trait]
 impl ReportsStorage for PostgresReportsStorage {
-    async fn insert(&self, report: &Report) -> Result<()> {
+    async fn insert(&self, report: &Report) -> Result<Uuid> {
         let created_at = report
             .created_at
             .duration_since(UNIX_EPOCH)
@@ -58,10 +61,17 @@ impl ReportsStorage for PostgresReportsStorage {
             .map_err(|err| storage_err("invalid report duration", err))?;
 
         let mut conn = self.connection().await?;
-        sqlx::query(
-            "INSERT INTO reports (id, report, user_note, device_type, client_id, script_id, \
-             script_version, duration_ms, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        sqlx::query_scalar(
+            "WITH inserted AS ( \
+                 INSERT INTO reports (id, report, user_note, device_type, client_id, script_id, \
+                 script_version, duration_ms, created_at, run_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (run_id) DO NOTHING \
+                 RETURNING id \
+             ) \
+             SELECT id FROM inserted \
+             UNION ALL SELECT id FROM reports WHERE run_id = $10 \
+             LIMIT 1",
         )
         .bind(report.id)
         .bind(&report.report)
@@ -72,11 +82,10 @@ impl ReportsStorage for PostgresReportsStorage {
         .bind(script_version)
         .bind(duration_ms)
         .bind(created_at)
-        .execute(&mut *conn)
+        .bind(report.run_id)
+        .fetch_one(&mut *conn)
         .await
-        .map_err(|err| storage_err(&format!("failed to insert report {}", report.id), err))?;
-
-        Ok(())
+        .map_err(|err| storage_err(&format!("failed to insert report {}", report.id), err))
     }
 }
 
@@ -134,6 +143,40 @@ mod tests {
         assert_eq!(row.get::<i64, _>("script_version"), 4);
         assert_eq!(row.get::<i64, _>("duration_ms"), 9_876);
         assert_eq!(row.get::<i64, _>("created_at"), 1_700_000_000);
+    }
+
+    #[tokio::test]
+    async fn inserting_a_report_returns_its_own_id() {
+        let (storage, _pool) = storage().await;
+        let report = FakeReport::new().build();
+
+        assert_eq!(storage.insert(&report).await.unwrap(), report.id());
+    }
+
+    #[tokio::test]
+    async fn a_second_report_of_the_same_run_is_not_stored() {
+        let (storage, pool) = storage().await;
+        let run_id = Uuid::new_v4();
+        let first = FakeReport::new().with_run_id(run_id).build();
+        let again = FakeReport::new().with_run_id(run_id).build();
+        let other = FakeReport::new().build();
+
+        storage.insert(&first).await.unwrap();
+        let stored = storage.insert(&again).await.unwrap();
+        storage.insert(&other).await.unwrap();
+
+        assert_eq!(stored, first.id());
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM reports WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_all(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, [first.id()]);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reports")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[tokio::test]

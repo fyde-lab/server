@@ -12,8 +12,9 @@ package reports.v1;
 // server stores nothing about the session, the user or their account with
 // it.
 service ReportsService {
-  // Stores a report. Fails with INVALID_ARGUMENT if a field is missing or
-  // malformed.
+  // Stores a report, once per run: uploading a report of a `run_id` already
+  // stored stores nothing and answers with the stored report's id. Fails
+  // with INVALID_ARGUMENT if a field is missing or malformed.
   rpc UploadReport(UploadReportRequest) returns (UploadReportResponse);
 }
 
@@ -43,10 +44,14 @@ message UploadReportRequest {
   uint64 script_version = 6;
   // How long the whole run took, in milliseconds. At most 24 hours.
   uint64 duration_ms = 7;
+  // Required: the id the client gave the run the report is about (canonical
+  // string form of a UUID), unique per run, so the same run's report is
+  // never stored twice. Random: it identifies the run, never its user.
+  string run_id = 8;
 }
 
 message UploadReportResponse {
   // Canonical string form of a UUID, assigned by the server, for the user to
-  // refer to the report.
+  // refer to the report: the one stored first for the request's `run_id`.
   string id = 1;
 }

@@ -13,6 +13,7 @@ pub use storage_postgres::PostgresReportsStorage;
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReportsError {
@@ -29,7 +30,9 @@ pub type Result<T> = std::result::Result<T, ReportsError>;
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ReportsService: Send + Sync {
-    /// Stores `input` as a new report. Fails with
+    /// Stores `input` as a new report, unless a report of its run
+    /// (`run_id`) is stored already, and returns the id of the report
+    /// stored for its run: the new one, or the one stored first. Fails with
     /// [`ReportsError::InvalidInput`] if a field is missing or malformed.
-    async fn upload(&self, input: UploadReport) -> Result<Report>;
+    async fn upload(&self, input: UploadReport) -> Result<Uuid>;
 }

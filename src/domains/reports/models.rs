@@ -40,6 +40,9 @@ impl DeviceType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub(super) id: Uuid,
+    /// The client-generated id of the run the report is about: one report
+    /// per run.
+    pub(super) run_id: Uuid,
     /// A JSON object, stored as sent.
     pub(super) report: String,
     pub(super) user_note: Option<String>,
@@ -80,6 +83,8 @@ pub struct UploadReport {
     pub script_version: u64,
     #[validate(range(max = MAX_DURATION_MS))]
     pub duration_ms: u64,
+    /// The client-generated id of the run the report is about.
+    pub run_id: Uuid,
 }
 
 /// Checks `report` is a JSON object of at most [`MAX_REPORT_SIZE`] bytes
@@ -147,6 +152,7 @@ impl FakeReport {
         Self {
             report: Report {
                 id: Uuid::now_v7(),
+                run_id: Uuid::new_v4(),
                 report: format!(r#"{{"run":"{}"}}"#, random_hex(8)),
                 user_note: random_bool().then(|| format!("note {}", random_hex(4))),
                 device_type: [
@@ -166,6 +172,11 @@ impl FakeReport {
 
     pub(crate) fn with_id(mut self, id: Uuid) -> Self {
         self.report.id = id;
+        self
+    }
+
+    pub(crate) fn with_run_id(mut self, run_id: Uuid) -> Self {
+        self.report.run_id = run_id;
         self
     }
 
@@ -227,6 +238,7 @@ mod tests {
             script_id: Uuid::now_v7(),
             script_version: 3,
             duration_ms: 12_345,
+            run_id: Uuid::new_v4(),
         }
     }
 
@@ -332,11 +344,13 @@ mod tests {
     #[test]
     fn with_methods_override_defaults() {
         let id = Uuid::now_v7();
+        let run_id = Uuid::new_v4();
         let script_id = Uuid::now_v7();
         let created_at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
         let report = FakeReport::new()
             .with_id(id)
+            .with_run_id(run_id)
             .with_report("{}")
             .with_user_note(Some("note"))
             .with_device_type(DeviceType::Ios)
@@ -351,6 +365,7 @@ mod tests {
             report,
             Report {
                 id,
+                run_id,
                 report: "{}".to_string(),
                 user_note: Some("note".to_string()),
                 device_type: DeviceType::Ios,
