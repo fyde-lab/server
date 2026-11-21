@@ -29,6 +29,8 @@ fn config(url: &str, data_dir: &std::path::Path) -> ClientConfig {
         // Nothing here runs an on-device model, so nothing is ever
         // downloaded there.
         models_dir: std::env::temp_dir().join("fyde-server-test-models"),
+        attribute_model_idle_timeout: None,
+        background_jobs: fyde_sdk::BackgroundJobs::default(),
         log_level: fyde_sdk::LogLevel::Off,
         on_log: None,
         on_document_change: None,
