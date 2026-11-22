@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -22,6 +23,14 @@ pub(crate) fn token_digest(token: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+/// How long an admin session stays usable once opened: past it,
+/// [`SessionsService::fetch_by_token`] closes it and answers as if it never
+/// existed, so the admin logs in again. Admin sessions bypass the plan's
+/// session limit and unlock the whole admin API: a token leaked from a
+/// forgotten admin device must not stay that powerful forever. Regular
+/// sessions don't expire.
+pub(crate) const ADMIN_SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// The default [`SessionsService`] implementation: generates session ids and
 /// authentication tokens, delegating persistence to an injected
@@ -76,14 +85,33 @@ impl SessionsService for DefaultSessionsService {
     }
 
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>> {
-        let session = self
+        let Some(session) = self
             .storage
             .fetch_by_token_digest(&token_digest(token))
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        if session.admin {
+            // A clock that went backwards doesn't expire anything.
+            let age = self
+                .clock_provider
+                .now()
+                .duration_since(session.created_at)
+                .unwrap_or_default();
+            if age >= ADMIN_SESSION_LIFETIME {
+                // Closed for good rather than merely refused, so it no
+                // longer shows in the account's session lists either. Gone
+                // already (closed concurrently) is just as good.
+                self.storage.delete_by_id(session.id).await?;
+                return Ok(None);
+            }
+        }
 
         // The caller presented the token, so it may have it back (e.g. to
         // revoke it at logout).
-        Ok(session.map(|session| Session {
+        Ok(Some(Session {
             token: token.to_string(),
             ..session
         }))
@@ -238,6 +266,133 @@ mod tests {
             Arc::new(uuid_provider),
             Arc::new(token_provider),
             Arc::new(clock_provider),
+        )
+        .fetch_by_token(session.token())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(session));
+    }
+
+    /// `session` as storage holds it: its token's digest in place of the
+    /// token.
+    fn stored(session: &Session) -> Session {
+        Session {
+            token: token_digest(session.token()),
+            ..session.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_an_admin_session_younger_than_its_lifetime() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let created_at = crate::testing::random_past_time();
+        let session = FakeSession::new()
+            .with_admin(true)
+            .with_created_at(created_at)
+            .build();
+
+        // Mocks
+        let returned = stored(&session);
+        storage
+            .expect_fetch_by_token_digest()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(created_at + ADMIN_SESSION_LIFETIME - Duration::from_secs(1));
+        // No `expect_delete_by_id()`: it must stay open.
+
+        // Run
+        let fetched = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockTokenProvider::new()),
+            Arc::new(clock_provider),
+        )
+        .fetch_by_token(session.token())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(session));
+    }
+
+    #[tokio::test]
+    async fn closes_an_admin_session_past_its_lifetime_and_returns_none() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+        let mut clock_provider = MockClockProvider::new();
+
+        // Variables
+        let created_at = crate::testing::random_past_time();
+        let session = FakeSession::new()
+            .with_admin(true)
+            .with_created_at(created_at)
+            .build();
+
+        // Mocks
+        let returned = stored(&session);
+        storage
+            .expect_fetch_by_token_digest()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        clock_provider
+            .expect_now()
+            .times(1)
+            .return_const(created_at + ADMIN_SESSION_LIFETIME);
+        storage
+            .expect_delete_by_id()
+            .with(eq(session.id()))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        let fetched = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockTokenProvider::new()),
+            Arc::new(clock_provider),
+        )
+        .fetch_by_token(session.token())
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
+    async fn a_regular_session_never_expires() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+
+        // Variables
+        let session = FakeSession::new()
+            .with_admin(false)
+            .with_created_at(std::time::UNIX_EPOCH)
+            .build();
+
+        // Mocks
+        let returned = stored(&session);
+        storage
+            .expect_fetch_by_token_digest()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        // No clock expectation: a regular session's age isn't even read.
+
+        // Run
+        let fetched = DefaultSessionsService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockTokenProvider::new()),
+            Arc::new(MockClockProvider::new()),
         )
         .fetch_by_token(session.token())
         .await

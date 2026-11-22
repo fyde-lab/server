@@ -206,7 +206,9 @@ message FinishLoginRequest {
   // panel), which doesn't count toward the account's plan session limit,
   // so it's never refused with `session_limit_reached`. Fails with
   // PERMISSION_DENIED, opening nothing, unless the user has the ROLE_ADMIN
-  // role. The session is closed when its user stops being an admin.
+  // role. The session is closed when its user stops being an admin, and
+  // expires 12 hours after it was opened: calls made with it then fail with
+  // UNAUTHENTICATED, and the admin logs in again.
   bool admin_session = 5;
 }
 
