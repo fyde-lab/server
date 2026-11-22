@@ -24,6 +24,10 @@ pub enum ReportsError {
     Storage(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The uploading session already uploaded as many reports as it may in
+    /// the current window (see `DefaultReportsService`).
+    #[error("too many reports uploaded, retry later")]
+    TooManyUploads,
 }
 
 pub type Result<T> = std::result::Result<T, ReportsError>;
@@ -36,7 +40,9 @@ pub trait ReportsService: Send + Sync {
     /// Stores `input` as a new report, unless a report of its run
     /// (`run_id`) is stored already, and returns the id of the report
     /// stored for its run: the new one, or the one stored first. Fails with
-    /// [`ReportsError::InvalidInput`] if a field is missing or malformed.
+    /// [`ReportsError::InvalidInput`] if a field is missing or malformed,
+    /// and with [`ReportsError::TooManyUploads`] once
+    /// `input.uploader_session_id` has uploaded too many reports lately.
     async fn upload(&self, input: UploadReport) -> Result<Uuid>;
 
     /// Lists a page of the reports matching `input`'s filters, most
