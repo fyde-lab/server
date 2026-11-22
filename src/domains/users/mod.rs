@@ -42,6 +42,11 @@ pub enum UsersError {
     /// An admin session was asked for a user that isn't an admin.
     #[error("not an admin")]
     NotAdmin,
+    /// Logging into this username failed too many times in a row: refused
+    /// until a while after the last failure (see `DefaultUsersService`'s
+    /// failed-login throttle).
+    #[error("too many failed logins")]
+    TooManyFailedLogins,
 }
 
 pub type Result<T> = std::result::Result<T, UsersError>;
@@ -75,6 +80,10 @@ impl From<UsersError> for errors::Error {
             },
             UsersError::QuotaExceeded(_) | UsersError::NotAdmin => errors::Error {
                 code: errors::ErrorType::Forbidden,
+                details: None,
+            },
+            UsersError::TooManyFailedLogins => errors::Error {
+                code: errors::ErrorType::TooManyRequests,
                 details: None,
             },
             UsersError::Storage(_) => errors::Error {
@@ -118,7 +127,9 @@ pub trait UsersService: Send + Sync {
     /// the client's serialized OPAQUE `CredentialRequest`, returning it
     /// alongside a `login_id` correlating this call with the matching
     /// `finish_login` call. Indistinguishable whether or not the username is
-    /// registered.
+    /// registered. Fails with [`UsersError::TooManyFailedLogins`] while the
+    /// username is locked out by too many failed logins in a row (whether
+    /// or not it's registered, too).
     async fn start_login(&self, input: StartLogin) -> Result<(String, Vec<u8>)>;
 
     /// Verifies the client's final OPAQUE login message against the state
@@ -127,7 +138,8 @@ pub trait UsersService: Send + Sync {
     /// success. `login_id` is single-use: consumed by this call whether it
     /// succeeds or fails. Fails with [`UsersError::InvalidCredentials`] if
     /// `login_id` is unknown/already used, or the credentials don't check
-    /// out.
+    /// out, and with [`UsersError::TooManyFailedLogins`] while the username
+    /// is locked out (see [`UsersService::start_login`]).
     ///
     /// The account's plan bounds how many sessions it may have open at once
     /// (`max_sessions`): if opening one more would exceed it, nothing is

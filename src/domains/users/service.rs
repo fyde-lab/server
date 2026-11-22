@@ -85,6 +85,38 @@ const PENDING_LOGIN_TTL: Duration = Duration::from_secs(5 * 60);
 /// real user's few seconds between their two calls.
 const MAX_PENDING_LOGINS: usize = 10_000;
 
+/// How many logins in a row may fail for a username before
+/// `start_login`/`finish_login` refuse it with
+/// [`UsersError::TooManyFailedLogins`]. OPAQUE rules out offline guessing,
+/// but nothing else bounded online guessing: a client could try passwords
+/// as fast as it could run the two calls.
+const MAX_FAILED_LOGINS: u32 = 10;
+
+/// How long after its last failure a locked-out username stays refused,
+/// and how long a username's failures are remembered at all: one failing
+/// less often than this never gets locked out.
+const FAILED_LOGIN_LOCKOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The most usernames whose failed logins are remembered at once (the
+/// throttle is in-memory, keyed by a caller-chosen username, like
+/// [`MAX_PENDING_LOGINS`]). At the bound, the one that failed longest ago is
+/// forgotten.
+const MAX_TRACKED_FAILED_LOGINS: usize = 10_000;
+
+/// A username's recent failed logins (see [`MAX_FAILED_LOGINS`]).
+struct FailedLogins {
+    /// How many in a row, none more than [`FAILED_LOGIN_LOCKOUT`] after the
+    /// previous one.
+    count: u32,
+    last_failed_at: Instant,
+}
+
+/// The key a username's failed logins are counted under: case-folded, so
+/// "Alice" and "alice" share one budget.
+fn failed_login_key(username: &str) -> String {
+    username.to_ascii_lowercase()
+}
+
 /// The default [`UsersService`] implementation: drives the server side of
 /// the OPAQUE registration/login exchange through an injected
 /// [`OpaqueServer`] and generates user ids, delegating persistence to an
@@ -105,6 +137,13 @@ pub struct DefaultUsersService {
     /// tests.
     pending_login_ttl: Duration,
     max_pending_logins: usize,
+    /// Failed logins per username (see [`failed_login_key`]), never
+    /// persisted: a restart forgets them.
+    failed_logins: Mutex<HashMap<String, FailedLogins>>,
+    /// [`MAX_FAILED_LOGINS`] and [`FAILED_LOGIN_LOCKOUT`], overridable by
+    /// tests.
+    max_failed_logins: u32,
+    failed_login_lockout: Duration,
     admin_bootstrap: AdminBootstrap,
 }
 
@@ -134,6 +173,9 @@ impl DefaultUsersService {
             pending_logins: Mutex::new(HashMap::new()),
             pending_login_ttl: PENDING_LOGIN_TTL,
             max_pending_logins: MAX_PENDING_LOGINS,
+            failed_logins: Mutex::new(HashMap::new()),
+            max_failed_logins: MAX_FAILED_LOGINS,
+            failed_login_lockout: FAILED_LOGIN_LOCKOUT,
             admin_bootstrap,
         }
     }
@@ -144,6 +186,68 @@ impl DefaultUsersService {
         self.pending_login_ttl = ttl;
         self.max_pending_logins = max;
         self
+    }
+
+    /// Overrides [`MAX_FAILED_LOGINS`] and [`FAILED_LOGIN_LOCKOUT`].
+    #[cfg(test)]
+    fn with_failed_login_limits(mut self, max: u32, lockout: Duration) -> Self {
+        self.max_failed_logins = max;
+        self.failed_login_lockout = lockout;
+        self
+    }
+
+    /// Fails with [`UsersError::TooManyFailedLogins`] while `username` is
+    /// locked out: [`Self::max_failed_logins`] failures in a row, the last
+    /// one less than [`Self::failed_login_lockout`] ago.
+    fn check_not_locked_out(&self, username: &str) -> Result<()> {
+        let failed_logins = self.failed_logins.lock().unwrap();
+        match failed_logins.get(&failed_login_key(username)) {
+            Some(failed)
+                if failed.count >= self.max_failed_logins
+                    && failed.last_failed_at.elapsed() < self.failed_login_lockout =>
+            {
+                Err(UsersError::TooManyFailedLogins)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts one more failed login for `username`, restarting from zero if
+    /// its previous one is older than [`Self::failed_login_lockout`].
+    fn record_failed_login(&self, username: &str) {
+        let key = failed_login_key(username);
+        let lockout = self.failed_login_lockout;
+        let mut failed_logins = self.failed_logins.lock().unwrap();
+        if !failed_logins.contains_key(&key) && failed_logins.len() >= MAX_TRACKED_FAILED_LOGINS {
+            failed_logins.retain(|_, failed| failed.last_failed_at.elapsed() < lockout);
+            while failed_logins.len() >= MAX_TRACKED_FAILED_LOGINS {
+                let oldest = failed_logins
+                    .iter()
+                    .min_by_key(|(_, failed)| failed.last_failed_at)
+                    .map(|(key, _)| key.clone());
+                let Some(oldest) = oldest else { break };
+                failed_logins.remove(&oldest);
+            }
+        }
+
+        let now = Instant::now();
+        let failed = failed_logins.entry(key).or_insert(FailedLogins {
+            count: 0,
+            last_failed_at: now,
+        });
+        if failed.last_failed_at.elapsed() >= lockout {
+            failed.count = 0;
+        }
+        failed.count = failed.count.saturating_add(1);
+        failed.last_failed_at = now;
+    }
+
+    /// Forgets `username`'s failed logins, once one succeeds.
+    fn clear_failed_logins(&self, username: &str) {
+        self.failed_logins
+            .lock()
+            .unwrap()
+            .remove(&failed_login_key(username));
     }
 
     /// Stores `login` under `login_id`, first dropping every expired
@@ -342,6 +446,7 @@ impl UsersService for DefaultUsersService {
             username,
             opaque_request,
         } = input;
+        self.check_not_locked_out(&username)?;
 
         let user = self
             .fetch_by_username(FetchByUsername {
@@ -385,9 +490,20 @@ impl UsersService for DefaultUsersService {
             .take_pending_login(&login_id)
             .ok_or(UsersError::InvalidCredentials)?;
 
-        self.opaque
+        // Checked again: logins started before the lockout must not each
+        // get to try their password once it's in place.
+        self.check_not_locked_out(&pending.username)?;
+        if self
+            .opaque
             .login_finish(&pending.opaque_state, &opaque_upload)
-            .map_err(|_| UsersError::InvalidCredentials)?;
+            .is_err()
+        {
+            // Counted whether or not the username is registered, so a
+            // lockout tells nothing about which ones are.
+            self.record_failed_login(&pending.username);
+            return Err(UsersError::InvalidCredentials);
+        }
+        self.clear_failed_logins(&pending.username);
 
         // Re-fetches rather than reusing anything cached from `start_login`:
         // guards against the (unlikely, but not impossible) case of the
@@ -1775,6 +1891,145 @@ mod tests {
         }
         let err = finish(&service, first).await.unwrap_err();
         assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    /// A users service knowing no username, whose OPAQUE server accepts
+    /// only the `b"right"` finalization, failing logins locked out after
+    /// `max_failed` failures for `lockout`.
+    fn throttled_service(max_failed: u32, lockout: Duration) -> DefaultUsersService {
+        let mut storage = MockUsersStorage::new();
+        storage.expect_fetch_by_username().returning(|_| Ok(None));
+        let mut opaque = MockOpaqueServer::new();
+        opaque
+            .expect_login_start()
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        opaque.expect_login_finish().returning(|_, upload| {
+            if upload == b"right" {
+                Ok(())
+            } else {
+                Err(crate::tools::opaque::OpaqueError::InvalidLogin)
+            }
+        });
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider
+            .expect_generate()
+            .returning(uuid::Uuid::now_v7);
+
+        service(
+            storage,
+            uuid_provider,
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        )
+        .with_failed_login_limits(max_failed, lockout)
+    }
+
+    /// Starts a login for `username` on `service`.
+    async fn start_throttled_login(
+        service: &DefaultUsersService,
+        username: &str,
+    ) -> Result<String> {
+        service
+            .start_login(StartLogin {
+                username: username.to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .map(|(login_id, _)| login_id)
+    }
+
+    /// Finishes `login_id` on `service` with `upload`.
+    async fn finish_throttled_login(
+        service: &DefaultUsersService,
+        login_id: String,
+        upload: &[u8],
+    ) -> Result<LoginOutcome> {
+        service
+            .finish_login(FinishLogin {
+                login_id,
+                opaque_upload: upload.to_vec(),
+                device_name: "device".to_string(),
+                replace_session_id: None,
+                admin_session: false,
+            })
+            .await
+    }
+
+    /// Fails a whole login for `username` on `service`, `times` times.
+    async fn fail_logins(service: &DefaultUsersService, username: &str, times: u32) {
+        for _ in 0..times {
+            let login_id = start_throttled_login(service, username).await.unwrap();
+            let err = finish_throttled_login(service, login_id, b"wrong")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, UsersError::InvalidCredentials), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_failed_logins_lock_the_username_out_whatever_its_case() {
+        let service = throttled_service(3, Duration::from_secs(60));
+
+        fail_logins(&service, "mallory", 3).await;
+
+        for username in ["mallory", "Mallory"] {
+            let err = start_throttled_login(&service, username).await.unwrap_err();
+            assert!(matches!(err, UsersError::TooManyFailedLogins), "{err:?}");
+        }
+        // Other usernames aren't affected.
+        start_throttled_login(&service, "alice").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_started_before_the_lockout_cant_try_its_password_after_it() {
+        let service = throttled_service(3, Duration::from_secs(60));
+        let early = start_throttled_login(&service, "mallory").await.unwrap();
+
+        fail_logins(&service, "mallory", 3).await;
+        // Even with the right password: the lockout is checked first.
+        let err = finish_throttled_login(&service, early, b"right")
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::TooManyFailedLogins), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn fewer_failed_logins_than_the_limit_dont_lock_the_username_out() {
+        let service = throttled_service(3, Duration::from_secs(60));
+
+        fail_logins(&service, "mallory", 2).await;
+
+        start_throttled_login(&service, "mallory").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_lockout_ends_once_the_last_failure_is_old_enough() {
+        let lockout = Duration::from_millis(50);
+        let service = throttled_service(3, lockout);
+        fail_logins(&service, "mallory", 3).await;
+
+        tokio::time::sleep(lockout * 2).await;
+
+        start_throttled_login(&service, "mallory").await.unwrap();
+        // And the old failures no longer count toward the next lockout.
+        fail_logins(&service, "mallory", 2).await;
+        start_throttled_login(&service, "mallory").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_successful_login_forgets_the_usernames_failures() {
+        let service = throttled_service(3, Duration::from_secs(60));
+        fail_logins(&service, "mallory", 2).await;
+
+        let login_id = start_throttled_login(&service, "mallory").await.unwrap();
+        // The password checks out; the account is then gone, which fails
+        // the login afterwards, but not as a wrong password.
+        let _ = finish_throttled_login(&service, login_id, b"right").await;
+
+        assert!(service.failed_logins.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

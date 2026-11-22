@@ -34,6 +34,11 @@ service UsersService {
   // completes the exchange. The response is indistinguishable whether or
   // not `username` is registered, so this step alone can't be used to
   // enumerate registered usernames.
+  //
+  // After too many failed logins in a row for a username, logging into it
+  // fails with RESOURCE_EXHAUSTED (on this step and on `FinishLogin`) until
+  // a while after the last failure, registered or not, so passwords can't
+  // be guessed online at full speed.
   rpc StartLogin(StartLoginRequest) returns (StartLoginResponse);
 
   // Second and final step of logging in: the client sends the OPAQUE
@@ -41,7 +46,8 @@ service UsersService {
   // the exchange identified by `login_id`, and opens a new session for the
   // device named `device_name` if it checks out. Fails with UNAUTHENTICATED
   // if the credentials are invalid or `login_id` is unknown (e.g. already
-  // used, or `StartLogin` was never called).
+  // used, or `StartLogin` was never called), and with RESOURCE_EXHAUSTED
+  // while the username is locked out (see `StartLogin`).
   //
   // Each account's plan bounds how many sessions it may have open at once.
   // If the credentials check out but the account is already at that limit,

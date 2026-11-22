@@ -33,6 +33,9 @@ pub enum ErrorType {
     /// The request conflicts with existing state, e.g.
     /// `UsersError::UsernameTaken`.
     Conflict,
+    /// The caller made too many attempts and must wait before trying
+    /// again, e.g. `UsersError::TooManyFailedLogins`.
+    TooManyRequests,
     /// Anything not otherwise categorized (storage failures, protocol
     /// errors, and other internal errors not safe to detail to a client).
     #[default]
@@ -156,6 +159,7 @@ impl From<ErrorType> for tonic::Code {
             ErrorType::Unauthorized => Self::Unauthenticated,
             ErrorType::Forbidden => Self::PermissionDenied,
             ErrorType::Conflict => Self::AlreadyExists,
+            ErrorType::TooManyRequests => Self::ResourceExhausted,
             ErrorType::Unknown => Self::Internal,
         }
     }
@@ -173,6 +177,7 @@ mod tests {
             (ErrorType::Unauthorized, tonic::Code::Unauthenticated),
             (ErrorType::Forbidden, tonic::Code::PermissionDenied),
             (ErrorType::Conflict, tonic::Code::AlreadyExists),
+            (ErrorType::TooManyRequests, tonic::Code::ResourceExhausted),
             (ErrorType::Unknown, tonic::Code::Internal),
         ];
 
