@@ -139,9 +139,14 @@ pub struct FetchReport {
 }
 
 /// Input to [`super::ReportsService::upload`]. Deliberately has no field
-/// for the uploader's session or user.
+/// for the uploader's user, and the uploader's session only bounds how
+/// often it may upload: it's never stored with the report, nor logged.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct UploadReport {
+    /// The id of the session uploading the report, from the caller's
+    /// authenticated session (so not validated): the key of the upload
+    /// rate limit, kept in memory only.
+    pub uploader_session_id: Uuid,
     #[validate(custom(function = "json_object"))]
     pub report: String,
     #[validate(
@@ -342,6 +347,7 @@ mod tests {
 
     fn valid_upload() -> UploadReport {
         UploadReport {
+            uploader_session_id: Uuid::now_v7(),
             report: r#"{"steps":[{"name":"login","ok":true}]}"#.to_string(),
             user_note: Some("It hung on the login page.\nTried twice.".to_string()),
             device_type: Some(DeviceType::Android),

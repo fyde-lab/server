@@ -153,6 +153,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   id, script id + version, duration). Requires a session but is **never linked to a user**: the
   handler only checks a session exists, `UploadReport` has no user field and the table no
   user/account/session column. `script_id` doesn't reference `scripts`, so reports outlive it.
+  Uploads are rate limited per session (`MAX_UPLOADS_PER_WINDOW` per `UPLOAD_WINDOW`, in memory:
+  `UploadReport.uploader_session_id` is that key only, never stored), `RESOURCE_EXHAUSTED` past it.
   Admins read them through `admin.v1`'s `ListReports` (newest first, without content; filters on
   script, device type and the content's top-level `outcome`, which storage reads with its
   `error_code` from the JSON) and `GetReport`.

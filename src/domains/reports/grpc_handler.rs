@@ -35,7 +35,7 @@ impl ReportsServiceTrait for GrpcService {
         &self,
         request: Request<UploadReportRequest>,
     ) -> Result<Response<UploadReportResponse>, Status> {
-        auth::session(&request)?;
+        let uploader_session_id = auth::session(&request)?.id();
         let request = request.into_inner();
         let script_id = parse_uuid("script_id", &request.script_id)?;
         let run_id = parse_uuid("run_id", &request.run_id)?;
@@ -43,6 +43,7 @@ impl ReportsServiceTrait for GrpcService {
         let id = self
             .service
             .upload(UploadReport {
+                uploader_session_id,
                 report: request.report,
                 user_note: request.user_note,
                 device_type: device_type_into_domain(request.device_type),
@@ -55,6 +56,9 @@ impl ReportsServiceTrait for GrpcService {
             .await
             .map_err(|err| match err {
                 ReportsError::InvalidInput(message) => Status::invalid_argument(message),
+                ReportsError::TooManyUploads => Status::resource_exhausted(
+                    "too many reports uploaded from this session, retry later",
+                ),
                 err => {
                     tracing::error!(error = %err, "failed to upload report");
                     Status::internal("failed to upload report")

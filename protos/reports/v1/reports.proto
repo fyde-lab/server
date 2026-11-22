@@ -14,7 +14,9 @@ package reports.v1;
 service ReportsService {
   // Stores a report, once per run: uploading a report of a `run_id` already
   // stored stores nothing and answers with the stored report's id. Fails
-  // with INVALID_ARGUMENT if a field is missing or malformed.
+  // with INVALID_ARGUMENT if a field is missing or malformed, and with
+  // RESOURCE_EXHAUSTED once the session has uploaded 60 reports within the
+  // hour (counted in memory only, never stored with the reports).
   rpc UploadReport(UploadReportRequest) returns (UploadReportResponse);
 }
 
