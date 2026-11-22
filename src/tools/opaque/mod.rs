@@ -12,6 +12,10 @@ pub use storage_postgres::load_or_create_server_setup;
 pub enum OpaqueError {
     #[error("opaque protocol error: {0}")]
     Protocol(String),
+    /// A message the client sent doesn't deserialize: the caller's fault,
+    /// not the server's.
+    #[error("invalid opaque message: {0}")]
+    InvalidMessage(String),
     #[error("invalid login")]
     InvalidLogin,
     #[error("storage error: {0}")]

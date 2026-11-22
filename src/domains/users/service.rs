@@ -19,7 +19,7 @@ use crate::domains::sessions::{
     Session, SessionsError, SessionsService,
 };
 use crate::tools::clock::ClockProvider;
-use crate::tools::opaque::OpaqueServer;
+use crate::tools::opaque::{OpaqueError, OpaqueServer};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
@@ -46,6 +46,25 @@ fn validate(errors_service: &dyn ErrorsService, input: &dyn Validate) -> Result<
             Ok(())
         }
         _ => Err(UsersError::Validation(error)),
+    }
+}
+
+/// Turns `err`, from handing the client's `field` to the OPAQUE server,
+/// into a [`UsersError`]: a message that doesn't deserialize is the
+/// caller's fault, a [`UsersError::Validation`] naming `field`, so it's
+/// neither logged as a server fault nor answered as one; anything else is.
+fn opaque_err(context: &str, field: &str, err: OpaqueError) -> UsersError {
+    match err {
+        OpaqueError::InvalidMessage(_) => UsersError::Validation(errors::Error {
+            code: errors::ErrorType::Validation,
+            details: Some(errors::ErrorDetails::ValidationError(vec![
+                errors::FieldError {
+                    field: field.to_string(),
+                    code: errors::ErrorCode::InvalidFormat,
+                },
+            ])),
+        }),
+        err => UsersError::Storage(format!("{context}: {err}")),
     }
 }
 
@@ -215,7 +234,7 @@ impl UsersService for DefaultUsersService {
 
         self.opaque
             .registration_start(username.as_bytes(), &opaque_request)
-            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
+            .map_err(|err| opaque_err("failed to start registration", "opaque_request", err))
     }
 
     async fn finish_registration(&self, new_user: NewUser) -> Result<LoggedInUser> {
@@ -245,7 +264,7 @@ impl UsersService for DefaultUsersService {
         let opaque_record = self
             .opaque
             .registration_finish(&opaque_upload)
-            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
+            .map_err(|err| opaque_err("failed to finish registration", "opaque_upload", err))?;
 
         // Everything below runs in one transaction, so a failure at any
         // step (e.g. the username turning out to be taken) leaves no
@@ -356,7 +375,7 @@ impl UsersService for DefaultUsersService {
                 user.as_ref().map(|user| user.opaque_record()),
                 &opaque_request,
             )
-            .map_err(|err| UsersError::Storage(format!("failed to start login: {err}")))?;
+            .map_err(|err| opaque_err("failed to start login", "opaque_request", err))?;
 
         let login_id = self.uuid_provider.generate().to_string();
         self.add_pending_login(
@@ -535,7 +554,7 @@ impl UsersService for DefaultUsersService {
 
         self.opaque
             .registration_start(user.username().as_bytes(), &opaque_request)
-            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))
+            .map_err(|err| opaque_err("failed to start registration", "opaque_request", err))
     }
 
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()> {
@@ -550,7 +569,7 @@ impl UsersService for DefaultUsersService {
         let opaque_record = self
             .opaque
             .registration_finish(&opaque_upload)
-            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
+            .map_err(|err| opaque_err("failed to finish registration", "opaque_upload", err))?;
 
         // One unit of work: the password only changes if every other
         // session is closed with it, like `finish_recovery`. Whoever knew
@@ -646,7 +665,7 @@ impl UsersService for DefaultUsersService {
         let opaque_response = self
             .opaque
             .registration_start(user.username().as_bytes(), &opaque_request)
-            .map_err(|err| UsersError::Storage(format!("failed to start registration: {err}")))?;
+            .map_err(|err| opaque_err("failed to start registration", "opaque_request", err))?;
 
         Ok(RecoveryStarted {
             opaque_response,
@@ -667,7 +686,7 @@ impl UsersService for DefaultUsersService {
         let opaque_record = self
             .opaque
             .registration_finish(&opaque_upload)
-            .map_err(|err| UsersError::Storage(format!("failed to finish registration: {err}")))?;
+            .map_err(|err| opaque_err("failed to finish registration", "opaque_upload", err))?;
 
         // One unit of work: the recovery key is checked again inside it, so
         // it can't be deleted or replaced between the check and the password
@@ -963,6 +982,84 @@ mod tests {
         .unwrap();
 
         assert_eq!(response, b"the-response");
+    }
+
+    /// A users service whose OPAQUE server fails every
+    /// `registration_start`/`login_start` with `err`.
+    fn service_failing_opaque_start_with(err: OpaqueError) -> DefaultUsersService {
+        let mut storage = MockUsersStorage::new();
+        storage.expect_fetch_by_username().returning(|_| Ok(None));
+        let mut opaque = MockOpaqueServer::new();
+        let registration_err = err.clone();
+        opaque
+            .expect_registration_start()
+            .returning(move |_, _| Err(registration_err.clone()));
+        opaque
+            .expect_login_start()
+            .returning(move |_, _, _| Err(err.clone()));
+
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        )
+    }
+
+    /// Whether `err` is a validation failure of `field` alone.
+    fn is_invalid_field(err: &UsersError, field: &str) -> bool {
+        matches!(
+            err,
+            UsersError::Validation(errors::Error {
+                details: Some(errors::ErrorDetails::ValidationError(field_errors)),
+                ..
+            }) if field_errors.len() == 1 && field_errors[0].field == field
+        )
+    }
+
+    #[tokio::test]
+    async fn a_malformed_opaque_request_is_invalid_input_not_a_server_fault() {
+        let service =
+            service_failing_opaque_start_with(OpaqueError::InvalidMessage("bad point".to_string()));
+
+        let registration = service
+            .start_registration(StartRegistration {
+                username: "alice".to_string(),
+                opaque_request: b"garbage".to_vec(),
+            })
+            .await
+            .unwrap_err();
+        let login = service
+            .start_login(StartLogin {
+                username: "alice".to_string(),
+                opaque_request: b"garbage".to_vec(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            is_invalid_field(&registration, "opaque_request"),
+            "{registration:?}"
+        );
+        assert!(is_invalid_field(&login, "opaque_request"), "{login:?}");
+    }
+
+    #[tokio::test]
+    async fn any_other_opaque_failure_is_still_a_server_fault() {
+        let service =
+            service_failing_opaque_start_with(OpaqueError::Protocol("broken setup".to_string()));
+
+        let err = service
+            .start_registration(StartRegistration {
+                username: "alice".to_string(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::Storage(_)), "{err:?}");
     }
 
     #[tokio::test]

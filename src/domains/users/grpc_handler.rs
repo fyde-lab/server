@@ -848,6 +848,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_opaque_messages_are_invalid_arguments() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let start_registration = grpc
+            .start_registration(Request::new(StartRegistrationRequest {
+                username: "alice".to_string(),
+                opaque_request: vec![0xff; 7],
+            }))
+            .await
+            .unwrap_err();
+        let finish_registration = grpc
+            .finish_registration(Request::new(FinishRegistrationRequest {
+                username: "alice".to_string(),
+                opaque_upload: vec![0xff; 7],
+                device_name: "device".to_string(),
+                encrypted_master_key: Vec::new(),
+                language: "en".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        let start_login = grpc
+            .start_login(Request::new(StartLoginRequest {
+                username: "alice".to_string(),
+                opaque_request: vec![0xff; 7],
+            }))
+            .await
+            .unwrap_err();
+
+        for err in [start_registration, finish_registration, start_login] {
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn finish_registration_rejects_a_duplicate_username() {
         let (grpc, pool) = grpc_service().await;
         create_user(&grpc, "alice", "first-password", "device").await;

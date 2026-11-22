@@ -27,6 +27,11 @@ fn protocol_err(err: impl std::fmt::Display) -> OpaqueError {
     OpaqueError::Protocol(err.to_string())
 }
 
+/// For a message the client sent that doesn't deserialize.
+fn invalid_message(err: impl std::fmt::Display) -> OpaqueError {
+    OpaqueError::InvalidMessage(err.to_string())
+}
+
 /// The default [`OpaqueServer`] implementation, backed by real `opaque-ke`
 /// cryptographic operations against a persistent [`ServerSetup`] (see
 /// [`super::load_or_create_server_setup`]).
@@ -42,7 +47,7 @@ impl DefaultOpaqueServer {
 
 impl OpaqueServer for DefaultOpaqueServer {
     fn registration_start(&self, credential_identifier: &[u8], request: &[u8]) -> Result<Vec<u8>> {
-        let request = RegistrationRequest::deserialize(request).map_err(protocol_err)?;
+        let request = RegistrationRequest::deserialize(request).map_err(invalid_message)?;
 
         let result = ServerRegistration::start(&self.server_setup, request, credential_identifier)
             .map_err(protocol_err)?;
@@ -51,7 +56,7 @@ impl OpaqueServer for DefaultOpaqueServer {
     }
 
     fn registration_finish(&self, upload: &[u8]) -> Result<Vec<u8>> {
-        let upload = RegistrationUpload::deserialize(upload).map_err(protocol_err)?;
+        let upload = RegistrationUpload::deserialize(upload).map_err(invalid_message)?;
 
         Ok(ServerRegistration::<FydeCipherSuite>::finish(upload)
             .serialize()
@@ -68,7 +73,7 @@ impl OpaqueServer for DefaultOpaqueServer {
             .map(ServerRegistration::<FydeCipherSuite>::deserialize)
             .transpose()
             .map_err(protocol_err)?;
-        let request = CredentialRequest::deserialize(request).map_err(protocol_err)?;
+        let request = CredentialRequest::deserialize(request).map_err(invalid_message)?;
 
         let mut rng = OsRng;
         let result = ServerLogin::start(
@@ -262,5 +267,19 @@ mod tests {
         let result = server.login_start(b"nobody", None, &login_start.message.serialize());
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_malformed_client_message_is_an_invalid_message() {
+        let server = server();
+        let garbage = [0xffu8; 7];
+
+        let registration_start = server.registration_start(b"alice", &garbage).unwrap_err();
+        let registration_finish = server.registration_finish(&garbage).unwrap_err();
+        let login_start = server.login_start(b"alice", None, &garbage).unwrap_err();
+
+        for err in [registration_start, registration_finish, login_start] {
+            assert!(matches!(err, OpaqueError::InvalidMessage(_)), "{err:?}");
+        }
     }
 }
