@@ -11,10 +11,10 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
-    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
-    storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, EnableScript, FetchScript,
+    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
+    ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
+    SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -25,6 +25,13 @@ fn compute_checksum(script: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Whether `user_id` may enable (and so see) `script`: it's public, or
+/// `user_id` owns it. An admin unpublishing a script hides it from every
+/// other user that hasn't enabled it yet.
+fn is_enableable_by(script: &Script, user_id: Uuid) -> bool {
+    script.is_public() || script.user_id() == user_id
 }
 
 /// Every [`Script::type`] value accepted: `"scraper"` (logs into a third-party
@@ -224,11 +231,25 @@ impl ScriptsService for DefaultScriptsService {
         Ok(script)
     }
 
-    async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
-        self.storage.fetch_by_id(id).await
+    async fn fetch_for_user(&self, input: FetchScript) -> Result<Option<Script>> {
+        let FetchScript { user_id, script_id } = input;
+
+        let Some(script) = self.storage.fetch_by_id(script_id).await? else {
+            return Ok(None);
+        };
+        // A user that enabled a script keeps running it once it's
+        // unpublished, so it must still be able to fetch it.
+        if is_enableable_by(&script, user_id) || self.storage.is_enabled(user_id, script_id).await?
+        {
+            Ok(Some(script))
+        } else {
+            Ok(None)
+        }
     }
 
-    async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
+    async fn enable(&self, input: EnableScript) -> Result<()> {
+        let EnableScript { user_id, script_id } = input;
+
         // Count-check-insert in one transaction, so two concurrent enables
         // can't both pass the check against the same count.
         self.transactor
@@ -237,6 +258,17 @@ impl ScriptsService for DefaultScriptsService {
                 // for an account sitting exactly at its limit.
                 if self.storage.is_enabled(user_id, script_id).await? {
                     return Ok(());
+                }
+
+                // A script that isn't public is only its owner's: anyone
+                // else is told it doesn't exist, as for a missing one.
+                let script = self
+                    .storage
+                    .fetch_by_id(script_id)
+                    .await?
+                    .ok_or(ScriptsError::NotFound)?;
+                if !is_enableable_by(&script, user_id) {
+                    return Err(ScriptsError::NotFound);
                 }
 
                 let user = self
@@ -614,48 +646,147 @@ mod tests {
         assert!(matches!(err, ScriptsError::Storage(_)), "{err:?}");
     }
 
-    #[tokio::test]
-    async fn fetches_a_script_by_id() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
-        let script = FakeScript::new().build();
-
-        // Mocks
-        let returned_script = script.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(script.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_script)));
-
-        // Run
-        let fetched = DefaultScriptsService::new(
+    /// A service over `storage` alone, for the tests needing no other
+    /// dependency.
+    fn storage_only_service(storage: MockScriptsStorage) -> DefaultScriptsService {
+        DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
             Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .fetch_by_id(script.id())
-        .await
-        .unwrap();
+    }
+
+    /// Expects `script` to be looked up by its id, once.
+    fn expect_fetch(storage: &mut MockScriptsStorage, script: &Script) {
+        let returned = script.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(script.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+    }
+
+    #[tokio::test]
+    async fn fetches_a_public_script_for_any_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let script = FakeScript::new().with_is_public(true).build();
+
+        // Mocks
+        expect_fetch(&mut storage, &script);
+        // No `expect_is_enabled()`: a public script needs no further check.
+
+        // Run
+        let fetched = storage_only_service(storage)
+            .fetch_for_user(FetchScript {
+                user_id: Uuid::now_v7(),
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
 
         // Asserts
         assert_eq!(fetched, Some(script));
     }
 
     #[tokio::test]
+    async fn fetches_a_private_script_for_its_owner() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let owner_id = Uuid::now_v7();
+        let script = FakeScript::new()
+            .with_is_public(false)
+            .with_user_id(owner_id)
+            .build();
+
+        // Mocks
+        expect_fetch(&mut storage, &script);
+
+        // Run
+        let fetched = storage_only_service(storage)
+            .fetch_for_user(FetchScript {
+                user_id: owner_id,
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
+    async fn fetches_a_private_script_for_a_user_that_has_it_enabled() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user_id = Uuid::now_v7();
+        let script = FakeScript::new().with_is_public(false).build();
+
+        // Mocks
+        expect_fetch(&mut storage, &script);
+        storage
+            .expect_is_enabled()
+            .with(eq(user_id), eq(script.id()))
+            .times(1)
+            .return_once(|_, _| Ok(true));
+
+        // Run
+        let fetched = storage_only_service(storage)
+            .fetch_for_user(FetchScript {
+                user_id,
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, Some(script));
+    }
+
+    #[tokio::test]
+    async fn hides_a_private_script_from_another_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user_id = Uuid::now_v7();
+        let script = FakeScript::new().with_is_public(false).build();
+
+        // Mocks
+        expect_fetch(&mut storage, &script);
+        storage
+            .expect_is_enabled()
+            .with(eq(user_id), eq(script.id()))
+            .times(1)
+            .return_once(|_, _| Ok(false));
+
+        // Run
+        let fetched = storage_only_service(storage)
+            .fetch_for_user(FetchScript {
+                user_id,
+                script_id: script.id(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, None);
+    }
+
+    #[tokio::test]
     async fn fetching_an_unknown_id_returns_none() {
         // Init
         let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
         let id = Uuid::now_v7();
 
         // Mocks
@@ -666,18 +797,13 @@ mod tests {
             .return_once(|_| Ok(None));
 
         // Run
-        let fetched = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .fetch_by_id(id)
-        .await
-        .unwrap();
+        let fetched = storage_only_service(storage)
+            .fetch_for_user(FetchScript {
+                user_id: Uuid::now_v7(),
+                script_id: id,
+            })
+            .await
+            .unwrap();
 
         // Asserts
         assert_eq!(fetched, None);
@@ -716,7 +842,7 @@ mod tests {
 
         // Variables
         let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let script = FakeScript::new().with_is_public(true).build();
         let now = crate::testing::random_past_time();
         let (users, accounts) = user_on_plan(&user, 5);
 
@@ -726,6 +852,7 @@ mod tests {
             .with(eq(user.id()), eq(script.id()))
             .times(1)
             .return_once(|_, _| Ok(false));
+        expect_fetch(&mut storage, &script);
         storage
             .expect_count_enabled_for_account()
             .with(eq(user.account_id()))
@@ -748,7 +875,10 @@ mod tests {
             Arc::new(clock_provider),
             transactor.clone(),
         )
-        .enable(user.id(), script.id())
+        .enable(EnableScript {
+            user_id: user.id(),
+            script_id: script.id(),
+        })
         .await
         .unwrap();
 
@@ -764,7 +894,7 @@ mod tests {
 
         // Variables
         let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let script = FakeScript::new().with_is_public(true).build();
         let (users, accounts) = user_on_plan(&user, 5);
 
         // Mocks
@@ -772,6 +902,7 @@ mod tests {
             .expect_is_enabled()
             .times(1)
             .return_once(|_, _| Ok(false));
+        expect_fetch(&mut storage, &script);
         storage
             .expect_count_enabled_for_account()
             .times(1)
@@ -788,13 +919,87 @@ mod tests {
             Arc::new(MockClockProvider::new()),
             transactor.clone(),
         )
-        .enable(user.id(), script.id())
+        .enable(EnableScript {
+            user_id: user.id(),
+            script_id: script.id(),
+        })
         .await
         .unwrap_err();
 
         // Asserts
         assert!(matches!(err, ScriptsError::QuotaExceeded(_)));
         assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn enabling_another_users_private_script_fails_with_not_found() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new().build();
+        let script = FakeScript::new().with_is_public(false).build();
+
+        // Mocks
+        storage
+            .expect_is_enabled()
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        expect_fetch(&mut storage, &script);
+        // No users/accounts/`expect_enable()` expectations: refused before
+        // the quota is even looked at.
+
+        // Run
+        let err = DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(MockUsersService::new()),
+            Arc::new(MockAccountsService::new()),
+            Arc::new(MockIconsService::new()),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(MockClockProvider::new()),
+            transactor.clone(),
+        )
+        .enable(EnableScript {
+            user_id: user.id(),
+            script_id: script.id(),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::NotFound), "{err:?}");
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn enabling_an_unknown_script_fails_with_not_found() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let user_id = Uuid::now_v7();
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_is_enabled()
+            .times(1)
+            .return_once(|_, _| Ok(false));
+        storage
+            .expect_fetch_by_id()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = storage_only_service(storage)
+            .enable(EnableScript { user_id, script_id })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::NotFound), "{err:?}");
     }
 
     #[tokio::test]
@@ -825,7 +1030,10 @@ mod tests {
             Arc::new(MockClockProvider::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .enable(user.id(), script.id())
+        .enable(EnableScript {
+            user_id: user.id(),
+            script_id: script.id(),
+        })
         .await
         .unwrap();
     }

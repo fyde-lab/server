@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::models::{ScriptParameter, ScriptParameterType};
 use super::{
-    ListPublicScripts, ListUserScripts, Script, ScriptMetadata, ScriptsError, ScriptsService,
+    EnableScript, FetchScript, ListPublicScripts, ListUserScripts, Script, ScriptMetadata,
+    ScriptsError, ScriptsService,
 };
 use crate::tools::auth;
 
@@ -36,18 +37,26 @@ struct GrpcService {
 #[tonic::async_trait]
 impl ScriptsServiceTrait for GrpcService {
     /// Fetches the script matching `id`. Fails with NOT_FOUND if it
-    /// doesn't exist.
+    /// doesn't exist or isn't visible to the authenticated user (see
+    /// [`ScriptsService::fetch_for_user`]).
     async fn fetch_script(
         &self,
         request: Request<FetchScriptRequest>,
     ) -> Result<Response<FetchScriptResponse>, Status> {
-        auth::session(&request)?;
+        let user_id = auth::session(&request)?.user_id();
         let id = parse_uuid("id", &request.into_inner().id)?;
 
-        let script = self.service.fetch_by_id(id).await.map_err(|err| {
-            tracing::error!(error = %err, script_id = %id, "failed to fetch script");
-            Status::internal("failed to fetch script")
-        })?;
+        let script = self
+            .service
+            .fetch_for_user(FetchScript {
+                user_id,
+                script_id: id,
+            })
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, script_id = %id, %user_id, "failed to fetch script");
+                Status::internal("failed to fetch script")
+            })?;
 
         let script = script.ok_or_else(|| Status::not_found("script not found"))?;
 
@@ -57,7 +66,9 @@ impl ScriptsServiceTrait for GrpcService {
     }
 
     /// Enables `script_id` for the authenticated user. Enabling an
-    /// already-enabled script is a no-op. Fails with RESOURCE_EXHAUSTED if
+    /// already-enabled script is a no-op. Fails with NOT_FOUND if the
+    /// script doesn't exist or is neither public nor the user's own, and
+    /// with RESOURCE_EXHAUSTED if
     /// the user's account already has as many scripts enabled as its plan
     /// allows.
     async fn enable_script(
@@ -68,9 +79,10 @@ impl ScriptsServiceTrait for GrpcService {
         let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
 
         self.service
-            .enable(user_id, script_id)
+            .enable(EnableScript { user_id, script_id })
             .await
             .map_err(|err| match err {
+                ScriptsError::NotFound => Status::not_found("script not found"),
                 ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
                 err => {
                     tracing::error!(
@@ -273,6 +285,7 @@ mod tests {
     use crate::domains::scripts::ScriptParameterChoice;
     use crate::domains::scripts::{
         DefaultScriptsService, NewScript, PostgresScriptsStorage, ScriptSettings,
+        SetScriptVisibility,
     };
     use crate::domains::sessions::FakeSession;
     use crate::domains::users::{FakeUser, MockUsersService};
@@ -487,6 +500,110 @@ mod tests {
         );
 
         let err = grpc.fetch_script(request).await.unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn another_users_private_script_can_be_neither_fetched_nor_enabled() {
+        let (grpc, pool) = grpc_service().await;
+        let owner = FakeSession::new().build();
+        let other = FakeSession::new().build();
+        insert_user(&pool, owner.user_id()).await;
+        insert_user(&pool, other.user_id()).await;
+        let script_id = create_script(
+            &grpc,
+            owner.user_id(),
+            "Private Script",
+            false,
+            None,
+            HashMap::new(),
+        )
+        .await
+        .id;
+
+        let fetched = grpc
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: script_id.clone(),
+                },
+                &other,
+            ))
+            .await
+            .unwrap_err();
+        let enabled = grpc
+            .enable_script(authorized(EnableScriptRequest { script_id }, &other))
+            .await
+            .unwrap_err();
+
+        assert_eq!(fetched.code(), tonic::Code::NotFound);
+        assert_eq!(enabled.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_script_unpublished_after_being_enabled_can_still_be_fetched() {
+        let (grpc, pool) = grpc_service().await;
+        let owner = FakeSession::new().build();
+        let user = FakeSession::new().build();
+        insert_user(&pool, owner.user_id()).await;
+        insert_user(&pool, user.user_id()).await;
+        let script_id = create_script(
+            &grpc,
+            owner.user_id(),
+            "My Script",
+            true,
+            None,
+            HashMap::new(),
+        )
+        .await
+        .id;
+        grpc.enable_script(authorized(
+            EnableScriptRequest {
+                script_id: script_id.clone(),
+            },
+            &user,
+        ))
+        .await
+        .unwrap();
+        grpc.service
+            .set_public(SetScriptVisibility {
+                script_id: Uuid::parse_str(&script_id).unwrap(),
+                is_public: false,
+            })
+            .await
+            .unwrap();
+
+        let fetched = grpc
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: script_id.clone(),
+                },
+                &user,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+
+        assert_eq!(fetched.id, script_id);
+    }
+
+    #[tokio::test]
+    async fn enabling_an_unknown_script_returns_not_found() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        insert_user(&pool, session.user_id()).await;
+
+        let err = grpc
+            .enable_script(authorized(
+                EnableScriptRequest {
+                    script_id: Uuid::now_v7().to_string(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::NotFound);
     }

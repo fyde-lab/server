@@ -9,11 +9,13 @@ package scripts.v1;
 // CreateScript/UpdateScript.
 service ScriptsService {
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
-  // exist.
+  // exist or the authenticated user may not see it: only a public script,
+  // one it owns, or one it has enabled is visible to it.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
   // Enables `script_id` for the authenticated user. Enabling an
-  // already-enabled script is a no-op.
+  // already-enabled script is a no-op. Fails with NOT_FOUND if the script
+  // doesn't exist or is neither public nor owned by the authenticated user.
   rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
 
   // Disables `script_id` for the authenticated user. Disabling a script

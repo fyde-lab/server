@@ -298,6 +298,23 @@ pub struct ScriptsCursor {
     pub id: Uuid,
 }
 
+/// Input to [`super::ScriptsService::fetch_for_user`]. Not validated:
+/// `user_id` comes from the caller's authenticated session, and
+/// `script_id` is parsed from the request by the handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchScript {
+    pub user_id: Uuid,
+    pub script_id: Uuid,
+}
+
+/// Input to [`super::ScriptsService::enable`]. Not validated, like
+/// [`FetchScript`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnableScript {
+    pub user_id: Uuid,
+    pub script_id: Uuid,
+}
+
 /// Input to [`super::ScriptsService::list_enabled`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListUserScripts {
