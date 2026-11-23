@@ -11,7 +11,7 @@ cargo build                 # also compiles protos/ (tonic-prost-build in build.
 cargo test [name]           # needs a reachable Postgres (see below)
 cargo fmt
 cargo clippy --all-targets -- -D warnings   # what CI runs
-cargo run                   # gRPC on 0.0.0.0:40051
+cargo run                   # gRPC on 0.0.0.0:40051, admin MCP on 0.0.0.0:40052/mcp
 task lint-protos            # = cd protos && buf lint
 ```
 
@@ -24,8 +24,9 @@ task lint-protos            # = cd protos && buf lint
   `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the account registering this username
   is made an admin, on the admin plan; unset, no new account is: registration is open, so
   "first account is admin" would hand a fresh deployment to whoever registers first — that
-  mode, `AdminBootstrap::FirstUser`, is only for `spawn_test_server`). An invalid
-  `RUST_LOG`/`LOG_FORMAT` fails startup.
+  mode, `AdminBootstrap::FirstUser`, is only for `spawn_test_server`), `FYDE_MCP_ADDR`
+  (admin MCP server's address, default `0.0.0.0:40052`, `off` disables it). An invalid
+  `RUST_LOG`/`LOG_FORMAT`/`FYDE_MCP_ADDR` fails startup.
 - Tests: unit tests are inline (`#[cfg(test)] mod tests`); the end-to-end suite is `tests/`
   (see Testing below).
   Storage and `grpc_handler.rs` tests create a throwaway, migrated database per test via
@@ -158,6 +159,17 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   Admins read them through `admin.v1`'s `ListReports` (newest first, without content; filters on
   script, device type and the content's top-level `outcome`, which storage reads with its
   `error_code` from the JSON) and `GetReport`.
+- **mcp** (`domains/mcp/`) — an MCP server (rmcp, streamable HTTP, stateless, JSON
+  responses) on its own port, exposing administration to AI agents: one tool per
+  `admin.v1`/`clients.v1` RPC, plus what the admin panel reads elsewhere (`get_script`
+  with its source, `get_icon`, `list_attributes`). A transport adapter like a
+  `grpc_handler.rs` (`handler.rs` tools, `models.rs` JSON shapes): no business logic, it
+  calls the same services. **Adding an admin RPC means adding its tool too.** Every HTTP
+  request must carry `authorization: Bearer <session token>` of an admin, checked per
+  request in `server.rs`'s `require_admin` (role re-read, like `tools::auth`): 401/403
+  otherwise. Any `Origin` header is refused (no browser use); `Host` isn't checked (the
+  bearer token is the guard). Domain failures are tool errors (`isError`, message shown
+  to the model); storage faults are logged and answered generically.
 - **usage** — reads each figure from its owning domain; the user always comes from the
   session, never the request.
 

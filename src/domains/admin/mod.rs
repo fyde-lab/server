@@ -4,7 +4,7 @@ mod service;
 
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport, GetUser, ListReports,
+    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport, GetScript, GetUser, ListReports,
     ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan,
     SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
 };
@@ -98,6 +98,11 @@ pub trait AdminService: Send + Sync {
     /// Lists every script, public or not, most recently updated first, a
     /// page at a time.
     async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage>;
+
+    /// Fetches `input.script_id`, public or not, whoever owns it, with its
+    /// source and settings. Fails with [`AdminError::NotFound`] if it
+    /// doesn't exist.
+    async fn get_script(&self, input: GetScript) -> Result<Script>;
 
     /// Publishes or unpublishes `input.script_id`, whoever owns it. Fails
     /// with [`AdminError::NotFound`] if it doesn't exist.
