@@ -43,8 +43,7 @@ pub trait SessionsService: Send + Sync {
     async fn create(&self, session: NewSession) -> Result<Session>;
 
     /// Fetches the session matching `token`, or `None` if it doesn't exist
-    /// (e.g. it was revoked). An admin session older than
-    /// `ADMIN_SESSION_LIFETIME` is closed and `None` returned too.
+    /// (e.g. it was revoked).
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>>;
 
     /// Revokes (logs out) the session matching `token`. Fails with
