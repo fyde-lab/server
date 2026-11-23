@@ -13,10 +13,24 @@ async fn main() {
         .ok()
         .filter(|username| !username.is_empty());
     let grpc_addr = "0.0.0.0:40051".parse().unwrap();
+    // The admin MCP server (admin sessions only), on its own port; "off"
+    // disables it. An invalid address fails startup rather than silently
+    // running without it.
+    let mcp_addr = match std::env::var("FYDE_MCP_ADDR").ok().as_deref() {
+        None | Some("") => Some("0.0.0.0:40052".parse().unwrap()),
+        Some("off") => None,
+        Some(addr) => match addr.parse() {
+            Ok(addr) => Some(addr),
+            Err(err) => {
+                eprintln!("fyde-server: invalid FYDE_MCP_ADDR {addr:?}: {err}");
+                std::process::exit(1);
+            }
+        },
+    };
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting fyde-server");
 
-    if let Err(err) = fyde_server::run(grpc_addr, &database_url, admin_username).await {
+    if let Err(err) = fyde_server::run(grpc_addr, mcp_addr, &database_url, admin_username).await {
         tracing::error!(error = %err, "server stopped");
         std::process::exit(1);
     }

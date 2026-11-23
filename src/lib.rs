@@ -22,6 +22,7 @@ use domains::changelog::{
 use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
+use domains::mcp;
 use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
@@ -83,12 +84,22 @@ async fn serve(
     pool: PgPool,
     admin_bootstrap: users::AdminBootstrap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_with_limits(listener, pool, admin_bootstrap, ServerLimits::default()).await
+    serve_with_limits(
+        listener,
+        None,
+        pool,
+        admin_bootstrap,
+        ServerLimits::default(),
+    )
+    .await
 }
 
-/// [`serve`], with `limits` in place of the default [`ServerLimits`].
+/// [`serve`], with `limits` in place of the default [`ServerLimits`], and
+/// the admin MCP server (see [`domains::mcp`]) on `mcp_listener` alongside
+/// the gRPC API when given one. Resolves as soon as either fails.
 pub(crate) async fn serve_with_limits(
     listener: TcpListener,
+    mcp_listener: Option<TcpListener>,
     pool: PgPool,
     admin_bootstrap: users::AdminBootstrap,
     limits: ServerLimits,
@@ -206,7 +217,21 @@ pub(crate) async fn serve_with_limits(
         transactor,
     ));
 
-    tonic::transport::Server::builder()
+    let mcp_server = mcp_listener.map(|mcp_listener| {
+        mcp::serve(
+            mcp_listener,
+            mcp::AdminTools::new(
+                admin_service.clone(),
+                clients_service.clone(),
+                attributes_service.clone(),
+                icons_service.clone(),
+            ),
+            sessions_service.clone(),
+            users_service.clone(),
+        )
+    });
+
+    let grpc_server = tonic::transport::Server::builder()
         .timeout(limits.request_timeout)
         .concurrency_limit_per_connection(limits.concurrency_per_connection)
         .max_concurrent_streams(limits.max_concurrent_streams)
@@ -240,27 +265,49 @@ pub(crate) async fn serve_with_limits(
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.
         .add_service(admin::server(admin_service))
         .add_service(clients::server(clients_service))
-        .serve_with_incoming(TcpListenerStream::new(listener))
-        .await?;
+        .serve_with_incoming(TcpListenerStream::new(listener));
+
+    match mcp_server {
+        Some(mcp_server) => {
+            tokio::try_join!(async { grpc_server.await.map_err(Into::into) }, mcp_server)?;
+        }
+        None => grpc_server.await?,
+    }
 
     Ok(())
 }
 
-/// Binds `addr` and serves the gRPC API on it, connecting to `database_url`
-/// for persistence. Resolves only on an unrecoverable transport error —
+/// Binds `addr` and serves the gRPC API on it, and the admin MCP server on
+/// `mcp_addr` unless it's `None`, connecting to `database_url` for
+/// persistence. Resolves only on an unrecoverable transport error —
 /// `main.rs` is expected to run this for the lifetime of the process.
 pub async fn run(
     addr: SocketAddr,
+    mcp_addr: Option<SocketAddr>,
     database_url: &str,
     admin_username: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("failed to bind {addr}: {err}"))?;
+    let mcp_listener = match mcp_addr {
+        Some(mcp_addr) => Some(
+            TcpListener::bind(mcp_addr)
+                .await
+                .map_err(|err| format!("failed to bind {mcp_addr} for MCP: {err}"))?,
+        ),
+        None => None,
+    };
     let pool = postgres::connect(database_url)
         .await
         .map_err(|err| format!("failed to connect to the database: {err}"))?;
     tracing::info!(%addr, "gRPC listening");
+    match mcp_addr {
+        Some(mcp_addr) => {
+            tracing::info!(addr = %mcp_addr, path = mcp::MCP_PATH, "admin MCP listening")
+        }
+        None => tracing::info!("admin MCP server disabled (FYDE_MCP_ADDR=off)"),
+    }
     let admin_bootstrap = match admin_username {
         Some(username) => {
             tracing::info!(%username, "the account registering this username will be an admin");
@@ -274,7 +321,14 @@ pub async fn run(
         }
     };
 
-    serve(listener, pool, admin_bootstrap).await
+    serve_with_limits(
+        listener,
+        mcp_listener,
+        pool,
+        admin_bootstrap,
+        ServerLimits::default(),
+    )
+    .await
 }
 
 /// A real server started by [`spawn_test_server`]. Dropping it stops the

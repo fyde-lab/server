@@ -574,6 +574,7 @@ mod tests {
         tokio::spawn(async move {
             crate::serve_with_limits(
                 listener,
+                None,
                 pool,
                 // The user is inserted directly: none is made by registering.
                 crate::domains::users::AdminBootstrap::Nobody,

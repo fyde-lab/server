@@ -241,6 +241,12 @@ pub struct GetReport {
     pub report_id: Uuid,
 }
 
+/// Input to [`super::AdminService::get_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct GetScript {
+    pub script_id: Uuid,
+}
+
 /// Input to [`super::AdminService::set_script_visibility`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct SetScriptVisibility {

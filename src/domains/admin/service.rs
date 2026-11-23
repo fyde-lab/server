@@ -19,9 +19,9 @@ use crate::tools::transactor::Transactor;
 
 use super::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetUser, ListReports, ListScripts, ListUsers, Result, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript,
-    UserDetails, UserSummary, UsersPage,
+    GetScript, GetUser, ListReports, ListScripts, ListUsers, Result, RevokeSession,
+    RevokeUserSessions, ScriptContent, SetAccountPlan, SetScriptVisibility, SetUserRole, Stats,
+    UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 
 fn invalid_input(errors: ValidationErrors) -> AdminError {
@@ -438,6 +438,17 @@ impl AdminService for DefaultAdminService {
             .list_all(scripts::ListScripts { offset, limit })
             .await
             .map_err(storage_err("failed to list scripts"))
+    }
+
+    async fn get_script(&self, input: GetScript) -> Result<Script> {
+        input.validate().map_err(invalid_input)?;
+        let GetScript { script_id } = input;
+
+        self.scripts
+            .fetch_by_id(script_id)
+            .await
+            .map_err(storage_err(format!("failed to fetch script {script_id}")))?
+            .ok_or_else(script_not_found)
     }
 
     async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()> {
@@ -1465,6 +1476,60 @@ mod tests {
 
         // Asserts
         assert_eq!(page, ScriptsPage { scripts, total: 51 });
+    }
+
+    #[tokio::test]
+    async fn gets_any_script_with_its_source() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let script = FakeScript::new().with_is_public(false).build();
+        let script_id = script.id();
+
+        // Mocks
+        let returned = script.clone();
+        mocks
+            .scripts
+            .expect_fetch_by_id()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+
+        // Run
+        let fetched = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_script(GetScript { script_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(fetched, script);
+    }
+
+    #[tokio::test]
+    async fn get_script_fails_with_not_found_for_an_unknown_script() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .scripts
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_script(GetScript {
+                script_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
     }
 
     #[tokio::test]

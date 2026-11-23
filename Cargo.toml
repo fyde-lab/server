@@ -22,14 +22,19 @@ tonic = "0.14.6"
 tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-types = "0.14.6"
-tower = "0.5.3"
-tower-http = { version = "0.6.11", features = ["trace"] }
+tower = { version = "0.5.3", features = ["limit"] }
+tower-http = { version = "0.6.11", features = ["timeout", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 unic-langid = "0.9.6"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 uuid = { version = "1.26.1", features = ["v4", "v7", "serde"] }
 validator = { version = "0.20.0", features = ["derive"] }
+rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
+schemars = "1"
+axum = "0.8.9"
+base64 = "0.22"
+time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.6"
@@ -43,6 +48,9 @@ anyhow = "1.0.104"
 fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "master" }
 lopdf = "0.39"
 mockall = "0.15.0"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rmcp = { version = "3.11.0", features = ["client", "transport-streamable-http-client-reqwest"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Only used to force the `tests/` end-to-end suite to run serially (see
 # `tests/common/mod.rs` and CLAUDE.md's "must run serially" note) — its lock
 # is filesystem-based, so it serializes across the separate test binaries
