@@ -105,8 +105,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   store `token_digest(token)`.
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
   don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
-  demotes an admin. They expire: `fetch_by_token` closes one older than `ADMIN_SESSION_LIFETIME`
-  (12 h) and answers `None`. Regular sessions don't expire.
+  demotes an admin. No session expires, admin or not: it lasts until logout or revocation.
 - **users / password change** — `FinishChangePassword` replaces the OPAQUE record + master
   key (required, non-empty) and closes every other session of the user, in one unit of work;
   the calling session stays open. It only needs a session: the old password is checked
