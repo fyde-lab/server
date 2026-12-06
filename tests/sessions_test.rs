@@ -1,7 +1,8 @@
 //! End-to-end coverage of an account's session management: a signed-in
 //! device lists every session open on its account, its own flagged, and
-//! closes another one — the device that held it is logged out on its next
-//! call — driven through `fyde-sdk`'s public API against a real server (see
+//! closes another one — the device that held it is logged out (by its next
+//! call, or its changelog stream's session check if that comes first) —
+//! driven through `fyde-sdk`'s public API against a real server (see
 //! `tests/common/mod.rs`).
 
 mod common;
@@ -89,10 +90,21 @@ async fn a_device_lists_the_accounts_sessions_and_closes_another_one() {
             .await
             .err()
             .context("upload from the closed session should fail")?;
+        // The laptop's changelog stream re-checks its session every 15 s
+        // and, once the server rejects it, ends the session on the laptop
+        // (wiping its keys). If that already happened, the upload fails on
+        // the laptop itself, unable to encrypt without a master key, before
+        // reaching the server; otherwise the server rejects it.
+        let connected = laptop
+            .is_connected()
+            .await
+            .context("failed to check the laptop's session")?;
         ensure!(
-            err.code() == ErrorCode::SessionExpired,
+            err.code() == ErrorCode::SessionExpired
+                || (err.code() == ErrorCode::Encryption && !connected),
             "unexpected error from the closed session: {err}"
         );
+        ensure!(!connected, "the closed session is still open on the laptop");
 
         let sessions = phone
             .users()
