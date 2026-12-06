@@ -377,13 +377,36 @@ pub struct UpdateScript {
 pub struct ListScripts {
     pub offset: u64,
     pub limit: u32,
+    /// Only lists scripts owned by this user.
+    pub owner_user_id: Option<Uuid>,
+    /// Only lists scripts of this type, e.g. `"scraper"`.
+    pub script_type: Option<String>,
+    /// Only lists public scripts when `true`, private ones when `false`.
+    pub is_public: Option<bool>,
+    /// Only lists scripts whose name contains this, ignoring case.
+    pub name_contains: Option<String>,
+}
+
+impl ListScripts {
+    /// Every script, `limit` at a time from `offset`.
+    #[cfg(test)]
+    pub fn all(offset: u64, limit: u32) -> Self {
+        Self {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
+        }
+    }
 }
 
 /// A page of scripts returned by [`super::ScriptsService::list_all`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsPage {
     pub scripts: Vec<Script>,
-    /// How many scripts exist in total, across every page.
+    /// How many scripts match the listing in total, across every page.
     pub total: u64,
 }
 
@@ -416,6 +439,14 @@ pub struct DeleteUserScripts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CountAccountEnabledScripts {
     pub account_id: Uuid,
+}
+
+/// Input to [`super::ScriptsService::count_enabled_by`]. Not validated:
+/// only reachable through `admin::AdminService::get_script`, which parses
+/// `script_id` from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountScriptEnabledBy {
+    pub script_id: Uuid,
 }
 
 /// Server-wide script counters, returned by

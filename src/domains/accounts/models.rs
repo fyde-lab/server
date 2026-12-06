@@ -104,6 +104,25 @@ pub struct SetAccountPlan {
     pub plan_id: String,
 }
 
+/// Input to [`super::AccountsService::list`]. Not validated here: only
+/// reachable through `admin::AdminService::list_accounts`, which validates
+/// its own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAccounts {
+    pub offset: u64,
+    pub limit: u32,
+    /// Only lists accounts on this plan.
+    pub plan_id: Option<String>,
+}
+
+/// A page of accounts returned by [`super::AccountsService::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountsPage {
+    pub accounts: Vec<Account>,
+    /// How many accounts match the listing in total, across every page.
+    pub total: u64,
+}
+
 /// Input to [`super::AccountsService::release_size`]. Not validated, for
 /// the same reason as [`ReserveSize`].
 #[derive(Debug, Clone, PartialEq, Eq)]

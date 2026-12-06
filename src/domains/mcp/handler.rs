@@ -19,29 +19,36 @@ use rmcp::{ErrorData, Json, RoleServer, ServerHandler, tool, tool_router};
 use uuid::Uuid;
 
 use super::models::{
-    AttributesOutput, ClientIdInput, ClientOutput, ClientsOutput, CreateIconInput,
-    CreateScriptInput, DoneOutput, IconCreatedOutput, IconIdInput, ListReportsInput,
-    ListScriptsInput, ListUsersInput, PlansOutput, ReportIdInput, ReportOutput, ReportsPageOutput,
+    AccountDetailsOutput, AccountIdInput, AccountsPageOutput, AttributeOutput, AttributesOutput,
+    AuditEventsPageOutput, ClientIdInput, ClientOutput, ClientsOutput, CreateIconInput,
+    CreateScriptInput, DoneOutput, GetStatsHistoryInput, IconCreatedOutput, IconIdInput,
+    ListAccountsInput, ListAuditEventsInput, ListReportsInput, ListScriptsInput, ListSessionsInput,
+    ListUsersInput, PlanOutput, PlansOutput, ReportIdInput, ReportOutput, ReportsPageOutput,
     RevokedOutput, ScriptContentInput, ScriptIdInput, ScriptOutput, ScriptsPageOutput,
-    SessionIdInput, SetAccountPlanInput, SetClientInput, SetScriptVisibilityInput,
-    SetUserRoleInput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput, UserOutput,
-    UsersPageOutput,
+    SessionIdInput, SessionsPageOutput, SetAccountPlanInput, SetClientInput,
+    SetDefaultAttributeInput, SetPlanInput, SetScriptVisibilityInput, SetUserRoleInput,
+    StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput, UserOutput,
+    UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetScript, GetUser, ListReports, ListScripts, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
+    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
+    ListScripts, ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions,
+    ScriptContent, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
+    UpdateScript, UserSummary,
 };
 use crate::domains::attributes::{AttributesError, AttributesService, ListAttributes};
-use crate::domains::clients::{ClientsError, ClientsService, GetClient, SetClient};
+use crate::domains::audit::{AuditService, RecordAuditEvent};
+use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
 use crate::domains::icons::{FetchIcon, IconsError, IconsService};
 use crate::domains::sessions::Session;
 
 /// Told to every client at initialization, so a model knows what it's
 /// connected to before it lists the tools.
 const INSTRUCTIONS: &str = "Administration of a fyde server: users, accounts and their plans, \
-sessions, scripts and their icons, client applications, and the reports clients upload after \
-running a script. Every call acts as the signed-in admin. The server never sees anything users \
+sessions, scripts and their icons, client applications, default attributes, and the reports \
+clients upload after running a script. `list_audit_events` tells who changed what, \
+`get_stats_history` how the server grew. Every call acts as the signed-in admin. The server never sees anything users \
 encrypted (documents, master keys), so no tool can read or return it. Listings are paginated \
 with `offset`/`limit` (at most 100) and return a `total`. To investigate failing scripts, start \
 with `list_reports` (filter on `outcome: \"failed\"`, a `script_id` or a `device_type`), then \
@@ -82,6 +89,41 @@ fn clients_error(action: &'static str) -> impl FnOnce(ClientsError) -> CallToolR
 
 fn parse_uuid(field: &str, value: &str) -> Result<Uuid, CallToolResult> {
     Uuid::parse_str(value).map_err(|err| tool_error(format!("invalid {field}: {err}")))
+}
+
+/// An optional string filter: absent or empty reads as unset.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// An optional RFC 3339 bound: absent or empty reads as unset.
+fn parse_optional_timestamp(
+    field: &str,
+    value: Option<&str>,
+) -> Result<Option<std::time::SystemTime>, CallToolResult> {
+    match value {
+        None | Some("") => Ok(None),
+        Some(value) => parse_timestamp(field, value).map(Some).map_err(tool_error),
+    }
+}
+
+/// The arguments a tool call may name its target with, in the order
+/// they're looked for: what the audit trail records the call targeted.
+const TARGET_ARGUMENTS: [&str; 6] = [
+    "user_id",
+    "account_id",
+    "session_id",
+    "script_id",
+    "id",
+    "name",
+];
+
+/// What a tool call targets, from its arguments (see [`TARGET_ARGUMENTS`]).
+fn call_target(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
+    let arguments = arguments?;
+    TARGET_ARGUMENTS
+        .iter()
+        .find_map(|key| arguments.get(*key)?.as_str().map(str::to_string))
 }
 
 /// Like [`parse_uuid`], but an absent or empty `value` reads as `None`.
@@ -146,6 +188,7 @@ pub struct AdminTools {
     clients: Arc<dyn ClientsService>,
     attributes: Arc<dyn AttributesService>,
     icons: Arc<dyn IconsService>,
+    audit: Arc<dyn AuditService>,
 }
 
 #[tool_router]
@@ -155,12 +198,14 @@ impl AdminTools {
         clients: Arc<dyn ClientsService>,
         attributes: Arc<dyn AttributesService>,
         icons: Arc<dyn IconsService>,
+        audit: Arc<dyn AuditService>,
     ) -> Self {
         Self {
             admin,
             clients,
             attributes,
             icons,
+            audit,
         }
     }
 
@@ -179,8 +224,10 @@ impl AdminTools {
     // ----- Users, accounts, plans, sessions -----
 
     #[tool(
-        description = "Lists users, oldest first, each with its role, account and plan, \
-        optionally only those whose username contains `username_contains` (ignoring case).",
+        description = "Lists users, each with its role, account and plan, oldest first unless \
+        `sort` says otherwise (\"created_desc\", \"total_size_desc\" for the largest accounts, \
+        \"username_asc\"), optionally only those whose username contains `username_contains` \
+        (ignoring case), with a `role` (\"user\" or \"admin\") or on a `plan_id`.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_users(
@@ -192,7 +239,10 @@ impl AdminTools {
             .list_users(ListUsers {
                 offset: input.page.offset,
                 limit: input.page.limit,
-                username_contains: input.username_contains.filter(|filter| !filter.is_empty()),
+                username_contains: non_empty(input.username_contains),
+                role: input.role.map(Into::into),
+                plan_id: non_empty(input.plan_id),
+                sort: input.sort.into(),
             })
             .await
             .map_err(admin_error("list users"))?;
@@ -384,19 +434,27 @@ impl AdminTools {
     // ----- Scripts and icons -----
 
     #[tool(
-        description = "Lists every script, public or not, most recently updated first, without \
-        its source (see `get_script`).",
+        description = "Lists scripts, public or not, most recently updated first, without their \
+        source (see `get_script`), optionally only those owned by `owner_user_id`, of a `type` \
+        (\"scraper\" or \"parser\"), public or not (`is_public`), or whose name contains \
+        `name_contains` (ignoring case).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_scripts(
         &self,
         Parameters(input): Parameters<ListScriptsInput>,
     ) -> ToolResult<ScriptsPageOutput> {
+        let owner_user_id = parse_optional_uuid("owner_user_id", input.owner_user_id.as_deref())?;
+
         let page = self
             .admin
             .list_scripts(ListScripts {
                 offset: input.page.offset,
                 limit: input.page.limit,
+                owner_user_id,
+                script_type: non_empty(input.script_type),
+                is_public: input.is_public,
+                name_contains: non_empty(input.name_contains),
             })
             .await
             .map_err(admin_error("list scripts"))?;
@@ -409,7 +467,8 @@ impl AdminTools {
 
     #[tool(
         description = "Fetches one script, public or not, with its Lua source, description, \
-        allowed domains and parameters: everything `update_script` takes.",
+        allowed domains and parameters (everything `update_script` takes), and how many users \
+        have it enabled (`enabled_by_count`: who'd lose it if it were deleted).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_script(
@@ -752,6 +811,259 @@ impl AdminTools {
             attributes: attributes.into_iter().map(Into::into).collect(),
         }))
     }
+
+    #[tool(
+        description = "Deletes a client application from the registry. Reports it uploaded keep \
+        its id.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_client(
+        &self,
+        Parameters(input): Parameters<ClientIdInput>,
+    ) -> ToolResult<DoneOutput> {
+        self.clients
+            .delete(DeleteClient { id: input.id })
+            .await
+            .map_err(clients_error("delete client"))?;
+
+        Ok(Json(DoneOutput::new("client deleted")))
+    }
+
+    // ----- Accounts, sessions and plans, server-wide -----
+
+    #[tool(
+        description = "Lists accounts, oldest first, optionally only those on a `plan_id`.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_accounts(
+        &self,
+        Parameters(input): Parameters<ListAccountsInput>,
+    ) -> ToolResult<AccountsPageOutput> {
+        let page = self
+            .admin
+            .list_accounts(ListAccounts {
+                offset: input.page.offset,
+                limit: input.page.limit,
+                plan_id: non_empty(input.plan_id),
+            })
+            .await
+            .map_err(admin_error("list accounts"))?;
+
+        Ok(Json(AccountsPageOutput {
+            accounts: page.accounts.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    #[tool(
+        description = "Fetches one account with its plan (and quotas), its users, its open \
+        sessions, and its usage of each quota (enabled scripts, open sessions; storage is the \
+        account's `total_size`).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_account(
+        &self,
+        Parameters(input): Parameters<AccountIdInput>,
+    ) -> ToolResult<AccountDetailsOutput> {
+        let account_id = parse_uuid("account_id", &input.account_id)?;
+
+        let details = self
+            .admin
+            .get_account(GetAccount { account_id })
+            .await
+            .map_err(admin_error("get account"))?;
+
+        let plan_id = details.plan.id().to_string();
+        Ok(Json(AccountDetailsOutput {
+            account: details.account.into(),
+            plan: details.plan.into(),
+            users: details
+                .users
+                .into_iter()
+                .map(|user| {
+                    UserOutput::from(UserSummary {
+                        user,
+                        plan_id: plan_id.clone(),
+                    })
+                })
+                .collect(),
+            enabled_scripts: details.enabled_scripts,
+            open_sessions: details.open_sessions,
+            sessions: details.sessions.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    #[tool(
+        description = "Lists every open session (logged-in device) on the server, newest first, \
+        optionally only those whose device name contains `device_name_contains` (ignoring case).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_sessions(
+        &self,
+        Parameters(input): Parameters<ListSessionsInput>,
+    ) -> ToolResult<SessionsPageOutput> {
+        let page = self
+            .admin
+            .list_sessions(ListSessions {
+                offset: input.page.offset,
+                limit: input.page.limit,
+                device_name_contains: non_empty(input.device_name_contains),
+            })
+            .await
+            .map_err(admin_error("list sessions"))?;
+
+        Ok(Json(SessionsPageOutput {
+            sessions: page.sessions.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    #[tool(
+        description = "Creates a plan, or replaces every quota of the existing one with the same \
+        id. Accounts on it get the new quotas immediately; what they already store is kept even \
+        over them, which then only block further writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_plan(
+        &self,
+        Parameters(input): Parameters<SetPlanInput>,
+    ) -> ToolResult<PlanOutput> {
+        let plan = self
+            .admin
+            .set_plan(SetPlan {
+                id: input.id,
+                max_users: input.max_users,
+                max_scripts: input.max_scripts,
+                max_sessions: input.max_sessions,
+                max_size: input.max_size,
+            })
+            .await
+            .map_err(admin_error("set plan"))?;
+
+        Ok(Json(plan.into()))
+    }
+
+    // ----- Attributes, as an admin -----
+
+    #[tool(
+        description = "Creates a default attribute (one every user shares), or changes the \
+        description of the existing default with the same name. Its type can't change once \
+        created (documents' encrypted metadata may hold values of it), a name a user already \
+        defined for itself can't become a default, and defaults can't be retired.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_default_attribute(
+        &self,
+        Parameters(input): Parameters<SetDefaultAttributeInput>,
+    ) -> ToolResult<AttributeOutput> {
+        let attribute = self
+            .admin
+            .set_default_attribute(SetDefaultAttribute {
+                name: input.name,
+                r#type: Some(input.attribute_type.into()),
+                description: input.description,
+            })
+            .await
+            .map_err(admin_error("set default attribute"))?;
+
+        Ok(Json(attribute.into()))
+    }
+
+    #[tool(
+        description = "Lists the attributes a user defined for itself, on top of the defaults, \
+        by name.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_user_attributes(
+        &self,
+        Parameters(input): Parameters<UserIdInput>,
+    ) -> ToolResult<AttributesOutput> {
+        let user_id = parse_uuid("user_id", &input.user_id)?;
+
+        let attributes = self
+            .admin
+            .list_user_attributes(ListUserAttributes { user_id })
+            .await
+            .map_err(admin_error("list user attributes"))?;
+
+        Ok(Json(AttributesOutput {
+            attributes: attributes.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    // ----- History -----
+
+    #[tool(
+        description = "Lists the admin actions the server recorded, newest first: every call \
+        that changed something, through the admin API or this server's tools, with who made it, \
+        what it targeted and how it ended. Filter on `actor_user_id`, `target_id` (e.g. a user \
+        id, to see everything done to it) and a `since`/`until` time range (RFC 3339).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_audit_events(
+        &self,
+        Parameters(input): Parameters<ListAuditEventsInput>,
+    ) -> ToolResult<AuditEventsPageOutput> {
+        let actor_user_id = parse_optional_uuid("actor_user_id", input.actor_user_id.as_deref())?;
+        let since = parse_optional_timestamp("since", input.since.as_deref())?;
+        let until = parse_optional_timestamp("until", input.until.as_deref())?;
+
+        let page = self
+            .admin
+            .list_audit_events(ListAuditEvents {
+                offset: input.page.offset,
+                limit: input.page.limit,
+                actor_user_id,
+                target_id: non_empty(input.target_id),
+                since,
+                until,
+            })
+            .await
+            .map_err(admin_error("list audit events"))?;
+
+        Ok(Json(AuditEventsPageOutput {
+            events: page.events.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    #[tool(
+        description = "Returns a daily sample of every `get_stats` counter, oldest first, \
+        optionally within a `since`/`until` time range (RFC 3339): how the server grew.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_stats_history(
+        &self,
+        Parameters(input): Parameters<GetStatsHistoryInput>,
+    ) -> ToolResult<StatsHistoryOutput> {
+        let since = parse_optional_timestamp("since", input.since.as_deref())?;
+        let until = parse_optional_timestamp("until", input.until.as_deref())?;
+
+        let samples = self
+            .admin
+            .stats_history(GetStatsHistory { since, until })
+            .await
+            .map_err(admin_error("get stats history"))?;
+
+        Ok(Json(StatsHistoryOutput {
+            samples: samples.into_iter().map(Into::into).collect(),
+        }))
+    }
 }
 
 impl ServerHandler for AdminTools {
@@ -763,14 +1075,46 @@ impl ServerHandler for AdminTools {
 
     /// Routes the call to its tool, logging which one ran first: with the
     /// HTTP request's span (and its `user_id`), that's who did what.
+    ///
+    /// Then records the call in the audit trail, like `tools::auth` does
+    /// for the gRPC admin API (`audit` keeps only the tools that change
+    /// something): there's no other way to tell what was done here.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         tracing::info!(tool = %request.name, "mcp tool called");
+        let method = format!("mcp/{}", request.name);
+        let target_id = call_target(request.arguments.as_ref());
+        let actor_user_id = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| parts.extensions.get::<Session>())
+            .map(Session::user_id);
+
         let call = ToolCallContext::new(self, request, context);
-        Self::tool_router().call(call).await
+        let result = Self::tool_router().call(call).await;
+
+        if let Some(actor_user_id) = actor_user_id {
+            let status_code = match &result {
+                Ok(CallToolResponse::Complete(response)) if response.is_error != Some(true) => "OK",
+                _ => "ERROR",
+            };
+            let recorded = self
+                .audit
+                .record(RecordAuditEvent {
+                    actor_user_id,
+                    method,
+                    target_id,
+                    status_code: status_code.to_string(),
+                })
+                .await;
+            if let Err(err) = recorded {
+                tracing::error!(error = %err, "failed to record an audit event");
+            }
+        }
+        result
     }
 
     async fn list_tools(

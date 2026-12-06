@@ -2,11 +2,15 @@ mod grpc_handler;
 mod models;
 mod service;
 
+pub use crate::domains::accounts::AccountsPage;
+pub use crate::domains::stats::Stats;
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport, GetScript, GetUser, ListReports,
-    ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetAccountPlan,
-    SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
+    AccountDetails, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount, GetReport,
+    GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports, ListScripts,
+    ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
+    ScriptDetails, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
+    UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -14,10 +18,14 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 
+use crate::domains::attributes::Attribute;
+use crate::domains::audit::AuditEventsPage;
 use crate::domains::icons::Icon;
 use crate::domains::plans::Plan;
 use crate::domains::reports::{ReportsPage, StoredReport};
 use crate::domains::scripts::{Script, ScriptsPage};
+use crate::domains::sessions::SessionsPage;
+use crate::domains::stats::StatsSample;
 use crate::tools::transactor::TransactorError;
 
 #[derive(Debug, thiserror::Error)]
@@ -57,8 +65,8 @@ pub trait AdminService: Send + Sync {
     /// Gathers server-wide counters, for an administration dashboard.
     async fn stats(&self) -> Result<Stats>;
 
-    /// Lists users, oldest first, a page at a time, each with its
-    /// account's plan.
+    /// Lists users a page at a time, each with its account's plan,
+    /// filtered and ordered as [`ListUsers`] says.
     async fn list_users(&self, input: ListUsers) -> Result<UsersPage>;
 
     /// Fetches `input.user_id` with its account, plan and open sessions.
@@ -95,14 +103,14 @@ pub trait AdminService: Send + Sync {
     /// exist.
     async fn revoke_user_sessions(&self, input: RevokeUserSessions) -> Result<u64>;
 
-    /// Lists every script, public or not, most recently updated first, a
-    /// page at a time.
+    /// Lists scripts, public or not, most recently updated first, a page
+    /// at a time, filtered as [`ListScripts`] says.
     async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage>;
 
     /// Fetches `input.script_id`, public or not, whoever owns it, with its
-    /// source and settings. Fails with [`AdminError::NotFound`] if it
-    /// doesn't exist.
-    async fn get_script(&self, input: GetScript) -> Result<Script>;
+    /// source and settings, and how many users have it enabled. Fails with
+    /// [`AdminError::NotFound`] if it doesn't exist.
+    async fn get_script(&self, input: GetScript) -> Result<ScriptDetails>;
 
     /// Publishes or unpublishes `input.script_id`, whoever owns it. Fails
     /// with [`AdminError::NotFound`] if it doesn't exist.
@@ -137,4 +145,48 @@ pub trait AdminService: Send + Sync {
     /// Fetches `input.report_id` with its content. Fails with
     /// [`AdminError::NotFound`] if it doesn't exist.
     async fn get_report(&self, input: GetReport) -> Result<StoredReport>;
+
+    /// Lists accounts, oldest first, a page at a time, optionally only
+    /// those on one plan.
+    async fn list_accounts(&self, input: ListAccounts) -> Result<AccountsPage>;
+
+    /// Fetches `input.account_id` with its plan, its users, its sessions
+    /// and its usage of each quota. Fails with [`AdminError::NotFound`] if
+    /// it doesn't exist.
+    async fn get_account(&self, input: GetAccount) -> Result<AccountDetails>;
+
+    /// Lists every open session on the server, newest first, a page at a
+    /// time, optionally only those whose device name contains a string.
+    async fn list_sessions(&self, input: ListSessions) -> Result<SessionsPage>;
+
+    /// Creates the plan `input.id`, or replaces every quota of the existing
+    /// one, returning it. Fails with [`AdminError::InvalidInput`] if a
+    /// field is out of bounds.
+    async fn set_plan(&self, input: SetPlan) -> Result<Plan>;
+
+    /// Creates a default attribute, or changes the description of the
+    /// existing one. Fails with [`AdminError::InvalidInput`] if a field is
+    /// malformed, and [`AdminError::FailedPrecondition`] when changing an
+    /// existing default's type or when a user already defined the name.
+    async fn set_default_attribute(&self, input: SetDefaultAttribute) -> Result<Attribute>;
+
+    /// Lists the attributes `input.user_id` defined on top of the
+    /// defaults, by name. Fails with [`AdminError::NotFound`] if the user
+    /// doesn't exist.
+    async fn list_user_attributes(&self, input: ListUserAttributes) -> Result<Vec<Attribute>>;
+
+    /// Lists the recorded admin actions, newest first, a page at a time,
+    /// matching every filter given. Fails with [`AdminError::InvalidInput`]
+    /// if the page or a filter is out of bounds.
+    async fn list_audit_events(&self, input: ListAuditEvents) -> Result<AuditEventsPage>;
+
+    /// Lists the daily samples of [`Self::stats`] taken within `input`'s
+    /// bounds, oldest first. Fails with [`AdminError::InvalidInput`] if
+    /// `until` is before `since`.
+    async fn stats_history(&self, input: GetStatsHistory) -> Result<Vec<StatsSample>>;
+
+    /// Takes today's sample of [`Self::stats`] unless one was already
+    /// taken, returning whether it did. Not an RPC: run by a background job
+    /// (`lib.rs`) every hour.
+    async fn record_stats_sample(&self) -> Result<bool>;
 }

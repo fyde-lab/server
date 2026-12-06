@@ -6,7 +6,7 @@ mod storage_postgres;
 pub use grpc_handler::{PATH_PREFIX, server};
 #[cfg(test)]
 pub(crate) use models::FakeClient;
-pub use models::{Client, GetClient, SetClient};
+pub use models::{Client, DeleteClient, GetClient, SetClient};
 pub use service::DefaultClientsService;
 pub use storage_postgres::PostgresClientsStorage;
 
@@ -49,4 +49,9 @@ pub trait ClientsService: Send + Sync {
     /// Creates the client `input.id`, or replaces every field of the
     /// existing one, returning it as stored.
     async fn set(&self, input: SetClient) -> Result<Client>;
+
+    /// Deletes `input.id`. Reports it uploaded keep its id (they don't
+    /// reference the registry). Fails with [`ClientsError::NotFound`] if it
+    /// doesn't exist.
+    async fn delete(&self, input: DeleteClient) -> Result<()>;
 }

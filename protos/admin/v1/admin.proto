@@ -95,6 +95,57 @@ service AdminService {
   // Fetches one report with its content. Fails with NOT_FOUND if it doesn't
   // exist.
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
+
+  // Fetches one script, public or not, whoever owns it, with its content
+  // (source, description, allowed domains, parameters...) and how many users
+  // have it enabled. Fails with NOT_FOUND if it doesn't exist.
+  rpc GetScript(GetScriptRequest) returns (GetScriptResponse);
+
+  // Lists accounts, oldest first, optionally only those on one plan.
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+
+  // Fetches one account with its plan, its users and its usage of each
+  // quota, as `usage.v1` reports it to the account itself. Fails with
+  // NOT_FOUND if it doesn't exist.
+  rpc GetAccount(GetAccountRequest) returns (GetAccountResponse);
+
+  // Lists every open session on the server, newest first, optionally only
+  // those whose device name contains a string.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+
+  // Creates a plan, or replaces every quota of the existing one with the
+  // same id. Accounts on it get the new quotas immediately; what they
+  // already store is kept even if it's over them, which then only block
+  // further writes. Fails with INVALID_ARGUMENT if a field is malformed.
+  rpc SetPlan(SetPlanRequest) returns (SetPlanResponse);
+
+  // Creates a default attribute (one every user shares), or changes the
+  // description of the existing default with the same name. Fails with
+  // INVALID_ARGUMENT if a field is malformed, and FAILED_PRECONDITION when
+  // changing an existing default's type (documents' encrypted metadata may
+  // hold values of the old one, which the server can't see) or when a user
+  // already defined an attribute of its own under that name. Defaults can't
+  // be retired, for the same reason their type can't change.
+  rpc SetDefaultAttribute(SetDefaultAttributeRequest) returns (SetDefaultAttributeResponse);
+
+  // Lists the attributes a user defined on top of the defaults, by name.
+  // Fails with NOT_FOUND if the user doesn't exist.
+  rpc ListUserAttributes(ListUserAttributesRequest) returns (ListUserAttributesResponse);
+
+  // Lists the admin actions the server recorded, newest first, optionally
+  // filtered. Every call to an admin-only RPC that changes something (every
+  // RPC of this service and `clients.v1.ClientsService` but the Get*/List*
+  // ones, and the admin MCP server's tools that aren't read-only) is
+  // recorded once it's answered, refused or failed calls included, with
+  // the admin who made it, what it targeted and how it ended. Fails with
+  // INVALID_ARGUMENT if a filter is malformed.
+  rpc ListAuditEvents(ListAuditEventsRequest) returns (ListAuditEventsResponse);
+
+  // Returns a daily sample of every GetStats counter, oldest first. The
+  // server takes one sample a day (UTC), whether or not anyone looks, from
+  // the day it first ran this version on. Fails with INVALID_ARGUMENT if
+  // `until` is before `since`.
+  rpc GetStatsHistory(GetStatsHistoryRequest) returns (GetStatsHistoryResponse);
 }
 
 // A user's privilege level. Mirrors `users.v1.Role`, redeclared here so
@@ -212,6 +263,26 @@ message ListUsersRequest {
   Page page = 1;
   // Optional. Only lists users whose username contains this, ignoring case.
   string username_contains = 2;
+  // Optional. Only lists users with this role. USER_ROLE_UNSPECIFIED (the
+  // default) lists every role.
+  UserRole role = 3;
+  // Optional. Only lists users whose account is on this plan, e.g. "basic".
+  string plan_id = 4;
+  // The order users are listed in. USER_SORT_UNSPECIFIED (the default) is
+  // USER_SORT_CREATED_ASC.
+  UserSort sort = 5;
+}
+
+// The orders ListUsers can list users in.
+enum UserSort {
+  // Oldest first.
+  USER_SORT_UNSPECIFIED = 0;
+  // Newest first.
+  USER_SORT_CREATED_DESC = 1;
+  // Largest `total_size` first.
+  USER_SORT_TOTAL_SIZE_DESC = 2;
+  // By username, ignoring case.
+  USER_SORT_USERNAME_ASC = 3;
 }
 
 message ListUsersResponse {
@@ -282,11 +353,20 @@ message RevokeUserSessionsResponse {
 
 message ListScriptsRequest {
   Page page = 1;
+  // Optional. Only lists scripts owned by this user, canonical string form
+  // of a UUID.
+  string owner_user_id = 2;
+  // Optional. Only lists scripts of this type, e.g. "scraper".
+  string type = 3;
+  // Optional. Only lists public scripts when true, private ones when false.
+  optional bool is_public = 4;
+  // Optional. Only lists scripts whose name contains this, ignoring case.
+  string name_contains = 5;
 }
 
 message ListScriptsResponse {
   repeated Script scripts = 1;
-  // How many scripts exist in total, across every page.
+  // How many scripts match the request in total, across every page.
   uint64 total = 2;
 }
 
@@ -467,4 +547,191 @@ message GetReportResponse {
   ReportSummary summary = 1;
   // The report itself, a JSON object, exactly as the client uploaded it.
   string report = 2;
+}
+
+message GetScriptRequest {
+  // Canonical string form of a UUID.
+  string script_id = 1;
+}
+
+message GetScriptResponse {
+  Script script = 1;
+  // How many users have the script enabled.
+  uint64 enabled_by_count = 2;
+  // Everything UpdateScript takes, as currently stored.
+  ScriptContent content = 3;
+}
+
+message ListAccountsRequest {
+  Page page = 1;
+  // Optional. Only lists accounts on this plan, e.g. "basic".
+  string plan_id = 2;
+}
+
+message ListAccountsResponse {
+  repeated Account accounts = 1;
+  // How many accounts match the request in total, across every page.
+  uint64 total = 2;
+}
+
+message GetAccountRequest {
+  // Canonical string form of a UUID.
+  string account_id = 1;
+}
+
+message GetAccountResponse {
+  Account account = 1;
+  Plan plan = 2;
+  // Every user of the account, oldest first.
+  repeated User users = 3;
+  // How many scripts the account's users have enabled, which the plan's
+  // `max_scripts` bounds.
+  uint32 enabled_scripts = 4;
+  // How many sessions the account's users have open, which the plan's
+  // `max_sessions` bounds (admin sessions don't count).
+  uint32 open_sessions = 5;
+  // Every session the account's users have open, admin ones included,
+  // oldest first.
+  repeated Session sessions = 6;
+}
+
+message ListSessionsRequest {
+  Page page = 1;
+  // Optional. Only lists sessions whose device name contains this,
+  // ignoring case.
+  string device_name_contains = 2;
+}
+
+message ListSessionsResponse {
+  repeated Session sessions = 1;
+  // How many sessions match the request in total, across every page.
+  uint64 total = 2;
+}
+
+message SetPlanRequest {
+  // `id` is lowercase ASCII letters, digits and '-', from 1 to 64
+  // characters. `max_users` must be 1: every account has a single user, and
+  // the server doesn't enforce it yet.
+  Plan plan = 1;
+}
+
+message SetPlanResponse {}
+
+// The type an attribute's values must have. Mirrors
+// `attributes.v1.Attribute.Type`, redeclared here so this package stands on
+// its own.
+enum AttributeType {
+  ATTRIBUTE_TYPE_UNSPECIFIED = 0;
+  ATTRIBUTE_TYPE_STRING = 1;
+  ATTRIBUTE_TYPE_INTEGER = 2;
+  ATTRIBUTE_TYPE_FLOAT = 3;
+  ATTRIBUTE_TYPE_BOOLEAN = 4;
+  // An ISO 8601 YYYY-MM-DD calendar date.
+  ATTRIBUTE_TYPE_DATE = 5;
+  // An amount of money, in an ISO 4217 currency's minor unit.
+  ATTRIBUTE_TYPE_AMOUNT = 6;
+  // One value picked among a closed list of options.
+  ATTRIBUTE_TYPE_SELECT = 7;
+}
+
+// The definition of an attribute documents can carry. Its values stay in
+// documents' client-encrypted metadata, which the server never sees.
+message Attribute {
+  // Canonical string form of a UUID.
+  string id = 1;
+  // The snake_case name values are stored under, e.g. "net_pay".
+  string name = 2;
+  AttributeType type = 3;
+  string description = 4;
+  // Whether this is a default attribute, shared by every user.
+  bool is_default = 5;
+  // Canonical string form of the UUID of the user who defined it, empty
+  // for a default.
+  string user_id = 6;
+}
+
+message SetDefaultAttributeRequest {
+  // snake_case ASCII, from 1 to 64 characters.
+  string name = 1;
+  // ATTRIBUTE_TYPE_UNSPECIFIED is rejected with INVALID_ARGUMENT.
+  AttributeType type = 2;
+  // At most 1024 bytes.
+  string description = 3;
+}
+
+message SetDefaultAttributeResponse {
+  Attribute attribute = 1;
+}
+
+message ListUserAttributesRequest {
+  // Canonical string form of a UUID.
+  string user_id = 1;
+}
+
+message ListUserAttributesResponse {
+  repeated Attribute attributes = 1;
+}
+
+// An admin action the server recorded (see ListAuditEvents).
+message AuditEvent {
+  // Canonical string form of a UUID.
+  string id = 1;
+  // Unix timestamp, in seconds, of when the action was answered.
+  int64 at = 2;
+  // Canonical string form of the UUID of the admin who made it. The user
+  // may have been deleted since.
+  string actor_user_id = 3;
+  // The gRPC method called, e.g. "/admin.v1.AdminService/DeleteUser", or
+  // "mcp/<tool>" for a call to the admin MCP server's tool.
+  string method = 4;
+  // The id of what the action targeted (a user, account, session, script,
+  // plan, client or attribute name), empty when there's none (e.g.
+  // CreateScript, before it exists) or the call was refused before its
+  // target was read.
+  string target_id = 5;
+  // "OK", or the name of the gRPC status code the call failed with, e.g.
+  // "NOT_FOUND", "PERMISSION_DENIED". "ERROR" for an MCP tool that failed.
+  string status_code = 6;
+}
+
+message ListAuditEventsRequest {
+  Page page = 1;
+  // Optional. Only lists actions of this admin, canonical string form of a
+  // UUID.
+  string actor_user_id = 2;
+  // Optional. Only lists actions on this target.
+  string target_id = 3;
+  // Optional. Only lists actions answered at or after this Unix timestamp,
+  // in seconds. 0 for no bound.
+  int64 since = 4;
+  // Optional. Only lists actions answered before this Unix timestamp, in
+  // seconds. 0 for no bound.
+  int64 until = 5;
+}
+
+message ListAuditEventsResponse {
+  repeated AuditEvent events = 1;
+  // How many events match the request in total, across every page.
+  uint64 total = 2;
+}
+
+message GetStatsHistoryRequest {
+  // Optional. Only returns samples taken at or after this Unix timestamp,
+  // in seconds. 0 for no bound.
+  int64 since = 1;
+  // Optional. Only returns samples taken before this Unix timestamp, in
+  // seconds. 0 for no bound. At most 3660 samples (ten years) are returned:
+  // the most recent ones.
+  int64 until = 2;
+}
+
+// Every GetStats counter, as it was when the sample was taken.
+message StatsSample {
+  // Unix timestamp, in seconds, of when the sample was taken.
+  int64 at = 1;
+  GetStatsResponse stats = 2;
+}
+
+message GetStatsHistoryResponse {
+  repeated StatsSample samples = 1;
 }

@@ -16,6 +16,7 @@ use tower_http::trace::TraceLayer;
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
 use domains::attributes::{self, DefaultAttributesService, PostgresAttributesStorage};
+use domains::audit::{self, DefaultAuditService, PostgresAuditStorage};
 use domains::changelog::{
     self, DefaultService as DefaultChangelogService, PostgresChangelogStorage,
 };
@@ -27,6 +28,7 @@ use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
+use domains::stats::{self, DefaultStatsService, PostgresStatsStorage};
 use domains::status;
 use domains::usage::{self, DefaultUsageService};
 use domains::users::{self, DefaultUsersService, PostgresUsersStorage};
@@ -186,6 +188,19 @@ pub(crate) async fn serve_with_limits(
         clock_provider.clone(),
     ));
 
+    let audit_storage = PostgresAuditStorage::new(pool.clone());
+    let audit_service: Arc<dyn audit::AuditService> = Arc::new(DefaultAuditService::new(
+        Arc::new(audit_storage),
+        uuid_provider.clone(),
+        clock_provider.clone(),
+    ));
+
+    let stats_storage = PostgresStatsStorage::new(pool.clone());
+    let stats_service: Arc<dyn stats::StatsService> = Arc::new(DefaultStatsService::new(
+        Arc::new(stats_storage),
+        clock_provider.clone(),
+    ));
+
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
@@ -214,8 +229,13 @@ pub(crate) async fn serve_with_limits(
         changelog_service.clone(),
         attributes_service.clone(),
         reports_service.clone(),
+        audit_service.clone(),
+        stats_service,
         transactor,
     ));
+
+    // Aborted with the server: `serve` only returns once it stops.
+    let stats_sampler = AbortOnDrop(tokio::spawn(sample_stats(admin_service.clone())));
 
     let mcp_server = mcp_listener.map(|mcp_listener| {
         mcp::serve(
@@ -225,6 +245,7 @@ pub(crate) async fn serve_with_limits(
                 clients_service.clone(),
                 attributes_service.clone(),
                 icons_service.clone(),
+                audit_service.clone(),
             ),
             sessions_service.clone(),
             users_service.clone(),
@@ -249,6 +270,7 @@ pub(crate) async fn serve_with_limits(
         .layer(AuthLayer::new(
             sessions_service.clone(),
             users_service.clone(),
+            audit_service,
         ))
         .add_service(users::server(
             users_service,
@@ -273,8 +295,40 @@ pub(crate) async fn serve_with_limits(
         }
         None => grpc_server.await?,
     }
+    drop(stats_sampler);
 
     Ok(())
+}
+
+/// How often [`sample_stats`] checks whether today's sample is taken: a
+/// sample is taken once a day, but the server may start at any hour and
+/// be restarted any number of times.
+const STATS_SAMPLE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Takes today's sample of the server-wide counters (`stats`) unless it's
+/// already taken, now and then every [`STATS_SAMPLE_INTERVAL`], forever.
+/// A failure is logged and retried at the next tick.
+async fn sample_stats(admin_service: Arc<dyn admin::AdminService>) {
+    let mut interval = tokio::time::interval(STATS_SAMPLE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        match admin_service.record_stats_sample().await {
+            Ok(true) => tracing::info!("recorded today's stats sample"),
+            Ok(false) => {}
+            Err(err) => tracing::error!(error = %err, "failed to record the stats sample"),
+        }
+    }
+}
+
+/// Aborts its task when dropped, so a background job never outlives the
+/// server it belongs to (nor runs on after `serve` fails).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Binds `addr` and serves the gRPC API on it, and the admin MCP server on

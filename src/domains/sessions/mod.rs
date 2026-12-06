@@ -5,8 +5,9 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeSession;
 pub use models::{
-    DeleteUserSessions, ListMyAccountSessions, ListUserSessions, NewSession, RevokeAdminSessions,
-    RevokeSessionById, RevokeUserSessions, Session,
+    DeleteUserSessions, ListAccountSessions, ListAllSessions, ListMyAccountSessions,
+    ListUserSessions, NewSession, RevokeAdminSessions, RevokeSessionById, RevokeUserSessions,
+    Session, SessionsPage,
 };
 pub use service::DefaultSessionsService;
 #[cfg(test)]
@@ -81,4 +82,12 @@ pub trait SessionsService: Send + Sync {
 
     /// Counts every open session, across every user.
     async fn count(&self) -> Result<u64>;
+
+    /// Lists every open session of every user of `input.account_id`,
+    /// oldest first.
+    async fn list_by_account(&self, input: ListAccountSessions) -> Result<Vec<Session>>;
+
+    /// Lists open sessions across every user, newest first, a page at a
+    /// time, filtered as [`ListAllSessions`] says.
+    async fn list(&self, input: ListAllSessions) -> Result<SessionsPage>;
 }

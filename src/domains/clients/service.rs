@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
 use super::{
-    Client, ClientsError, ClientsService, GetClient, Result, SetClient,
+    Client, ClientsError, ClientsService, DeleteClient, GetClient, Result, SetClient,
     storage_postgres::ClientsStorage,
 };
 
@@ -56,6 +56,16 @@ impl ClientsService for DefaultClientsService {
         };
         self.storage.upsert(&client).await?;
         Ok(client)
+    }
+
+    async fn delete(&self, input: DeleteClient) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+
+        if self.storage.delete(&input.id).await? {
+            Ok(())
+        } else {
+            Err(ClientsError::NotFound("client not found".to_string()))
+        }
     }
 }
 
@@ -230,5 +240,59 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, ClientsError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn deletes_a_client() {
+        // Init
+        let mut storage = MockClientsStorage::new();
+
+        // Mocks
+        storage
+            .expect_delete()
+            .with(eq("fyde-tv"))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        DefaultClientsService::new(Arc::new(storage))
+            .delete(DeleteClient {
+                id: "fyde-tv".to_string(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_client_fails_with_not_found() {
+        // Init
+        let mut storage = MockClientsStorage::new();
+
+        // Mocks
+        storage.expect_delete().times(1).return_once(|_| Ok(false));
+
+        // Run
+        let err = DefaultClientsService::new(Arc::new(storage))
+            .delete(DeleteClient {
+                id: "fyde-tv".to_string(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ClientsError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_a_malformed_id() {
+        // No expectations: nothing must be deleted.
+        let err = DefaultClientsService::new(Arc::new(MockClientsStorage::new()))
+            .delete(DeleteClient {
+                id: "Not An Id".to_string(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ClientsError::InvalidInput(_)));
     }
 }

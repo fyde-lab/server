@@ -9,7 +9,7 @@ use crate::tools::transactor::{self, Connection};
 
 use uuid::Uuid;
 
-use super::{Result, Session, SessionsError};
+use super::{ListAllSessions, Result, Session, SessionsError};
 
 fn storage_err(err: impl std::fmt::Display) -> SessionsError {
     SessionsError::Storage(err.to_string())
@@ -77,6 +77,15 @@ pub trait SessionsStorage: Send + Sync {
 
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
+
+    /// Lists every session of every user of `account_id`, oldest first.
+    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>>;
+
+    /// Lists up to `input.limit` of the sessions whose name contains
+    /// `input.device_name_contains` (every session if `None`), ignoring
+    /// case, after skipping `input.offset`, newest first. Returns them
+    /// alongside how many match in total.
+    async fn list(&self, input: &ListAllSessions) -> Result<(Vec<Session>, u64)>;
 }
 
 /// A [`SessionsStorage`] backed by a Postgres database.
@@ -273,6 +282,61 @@ impl SessionsStorage for PostgresSessionsStorage {
 
         let count: i64 = row.try_get("count").map_err(storage_err)?;
         Ok(count as u64)
+    }
+
+    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>> {
+        let mut conn = self.connection().await?;
+        // `id` breaks ties, as in `list_by_user_account`.
+        let rows = sqlx::query(
+            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at, s.admin FROM sessions s \
+             JOIN users u ON u.id = s.user_id \
+             WHERE u.account_id = $1 AND s.revoked_at IS NULL \
+             ORDER BY s.created_at, s.id",
+        )
+        .bind(account_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!(
+                "failed to list sessions of account {account_id}: {err}"
+            ))
+        })?;
+
+        rows.into_iter().map(row_to_session).collect()
+    }
+
+    async fn list(&self, input: &ListAllSessions) -> Result<(Vec<Session>, u64)> {
+        let offset = i64::try_from(input.offset).map_err(storage_err)?;
+        let mut conn = self.connection().await?;
+        // `strpos` rather than `LIKE`, so `_` and `%` match themselves.
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sessions \
+             WHERE revoked_at IS NULL \
+             AND ($1::TEXT IS NULL OR strpos(lower(name), lower($1)) > 0)",
+        )
+        .bind(&input.device_name_contains)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| SessionsError::Storage(format!("failed to count sessions: {err}")))?;
+
+        let rows = sqlx::query(
+            "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions \
+             WHERE revoked_at IS NULL \
+             AND ($1::TEXT IS NULL OR strpos(lower(name), lower($1)) > 0) \
+             ORDER BY created_at DESC, id DESC OFFSET $2 LIMIT $3",
+        )
+        .bind(&input.device_name_contains)
+        .bind(offset)
+        .bind(i64::from(input.limit))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| SessionsError::Storage(format!("failed to list sessions: {err}")))?;
+
+        let sessions = rows
+            .into_iter()
+            .map(row_to_session)
+            .collect::<Result<_>>()?;
+        Ok((sessions, total as u64))
     }
 }
 
@@ -630,5 +694,75 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         assert_eq!(storage.count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn lists_an_accounts_sessions_oldest_first() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_id).await;
+        let first = session("first", user_id);
+        let second = admin_session("second", user_id);
+        let revoked = session("revoked", user_id);
+        for session in [&first, &second, &revoked, &session("other", other_id)] {
+            storage.insert(session).await.unwrap();
+        }
+        storage
+            .revoke_by_id(revoked.id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
+
+        // `insert_fixture_user` gives the user an account sharing its id.
+        let listed = storage.list_by_account(user_id).await.unwrap();
+
+        let ids: Vec<_> = listed.iter().map(|session| session.id).collect();
+        assert_eq!(ids, vec![first.id, second.id]);
+    }
+
+    #[tokio::test]
+    async fn lists_every_session_newest_first_filtered_by_device_name() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let mut old = session("old", user_id);
+        old.name = "Pixel_8".to_string();
+        let mut new = session("new", user_id);
+        new.name = "MacBook".to_string();
+        new.created_at = from_unix_secs(1_700_000_100);
+        let mut newest = session("newest", user_id);
+        newest.name = "my pixel_8 pro".to_string();
+        newest.created_at = from_unix_secs(1_700_000_200);
+        let mut revoked = session("revoked", user_id);
+        revoked.name = "Pixel_8 (signed out)".to_string();
+        for session in [&old, &new, &newest, &revoked] {
+            storage.insert(session).await.unwrap();
+        }
+        storage
+            .revoke_by_id(revoked.id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
+        let ids = |sessions: Vec<Session>| sessions.iter().map(|s| s.id).collect::<Vec<_>>();
+
+        let (page, total) = storage
+            .list(&ListAllSessions {
+                offset: 1,
+                limit: 1,
+                device_name_contains: None,
+            })
+            .await
+            .unwrap();
+        let (pixels, pixel_total) = storage
+            .list(&ListAllSessions {
+                offset: 0,
+                limit: 10,
+                device_name_contains: Some("PIXEL_8".to_string()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!((ids(page), total), (vec![new.id], 3));
+        assert_eq!((ids(pixels), pixel_total), (vec![newest.id, old.id], 2));
     }
 }

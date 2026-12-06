@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use super::{Client, ClientsError, ClientsService, GetClient, SetClient};
+use super::{Client, ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
+use crate::tools::auth;
 
 pub mod proto {
     tonic::include_proto!("clients.v1");
 }
 
 use proto::{
-    GetClientRequest, GetClientResponse, ListClientsRequest, ListClientsResponse, SetClientRequest,
-    SetClientResponse,
+    DeleteClientRequest, DeleteClientResponse, GetClientRequest, GetClientResponse,
+    ListClientsRequest, ListClientsResponse, SetClientRequest, SetClientResponse,
     clients_service_server::{ClientsService as ClientsServiceTrait, ClientsServiceServer},
 };
 
@@ -92,6 +93,9 @@ impl ClientsServiceTrait for GrpcService {
         &self,
         request: Request<SetClientRequest>,
     ) -> Result<Response<SetClientResponse>, Status> {
+        if let Some(client) = &request.get_ref().client {
+            auth::audit_target(&request, &client.id);
+        }
         let client = request
             .into_inner()
             .client
@@ -108,6 +112,22 @@ impl ClientsServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "set client"))?;
 
         Ok(Response::new(SetClientResponse {}))
+    }
+
+    async fn delete_client(
+        &self,
+        request: Request<DeleteClientRequest>,
+    ) -> Result<Response<DeleteClientResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().id);
+
+        self.service
+            .delete(DeleteClient {
+                id: request.into_inner().id,
+            })
+            .await
+            .map_err(|err| to_status(err, "delete client"))?;
+
+        Ok(Response::new(DeleteClientResponse {}))
     }
 }
 
@@ -240,6 +260,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_admin_deletes_a_client() {
+        let (url, database) = start_server().await;
+        let token = insert_user(&database, "root", "admin").await;
+        let mut grpc = client(&url).await;
+
+        grpc.delete_client(authorized(
+            DeleteClientRequest {
+                id: "fyde-cli".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+        let again = grpc
+            .delete_client(authorized(
+                DeleteClientRequest {
+                    id: "fyde-cli".to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(again.code(), tonic::Code::NotFound);
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM clients ORDER BY id")
+            .fetch_all(&*database)
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["fyde-android", "fyde-desktop", "fyde-ios"]);
+    }
+
+    #[tokio::test]
     async fn getting_an_unknown_client_is_not_found() {
         let (url, database) = start_server().await;
         let token = insert_user(&database, "root", "admin").await;
@@ -314,9 +366,20 @@ mod tests {
             .await
             .unwrap_err();
 
+        let delete = grpc
+            .delete_client(authorized(
+                DeleteClientRequest {
+                    id: "fyde-cli".to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+
         assert_eq!(list.code(), tonic::Code::PermissionDenied);
         assert_eq!(get.code(), tonic::Code::PermissionDenied);
         assert_eq!(set.code(), tonic::Code::PermissionDenied);
+        assert_eq!(delete.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

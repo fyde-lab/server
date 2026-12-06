@@ -43,6 +43,12 @@ pub trait AttributesStorage: Send + Sync {
     /// Deletes every attribute `user_id` defined, returning how many were
     /// deleted.
     async fn delete_all_for_user(&self, user_id: Uuid) -> Result<u64>;
+
+    /// Lists only the attributes `user_id` defined, by name.
+    async fn list_own(&self, user_id: Uuid) -> Result<Vec<Attribute>>;
+
+    /// Counts the users who defined an attribute of their own named `name`.
+    async fn count_users_defining(&self, name: &str) -> Result<u64>;
 }
 
 /// An [`AttributesStorage`] backed by a Postgres database.
@@ -161,6 +167,32 @@ impl AttributesStorage for PostgresAttributesStorage {
             .map_err(|err| storage_err("failed to delete user attributes", err))?;
 
         Ok(result.rows_affected())
+    }
+
+    async fn list_own(&self, user_id: Uuid) -> Result<Vec<Attribute>> {
+        let mut conn = self.connection().await?;
+        let rows = sqlx::query(
+            "SELECT id, user_id, name, type, description FROM attributes WHERE user_id = $1 ORDER BY name",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to list user attributes", err))?;
+
+        rows.into_iter().map(row_to_attribute).collect()
+    }
+
+    async fn count_users_defining(&self, name: &str) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attributes WHERE user_id IS NOT NULL AND name = $1",
+        )
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to count user attributes by name", err))?;
+
+        Ok(count as u64)
     }
 }
 
@@ -392,5 +424,33 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn lists_only_a_users_own_attributes_and_counts_who_defined_a_name() {
+        let (storage, pool) = storage().await;
+        let alice = insert_user(&pool).await;
+        let bob = insert_user(&pool).await;
+        let zeta = FakeAttribute::new()
+            .with_user_id(Some(alice))
+            .with_name("zeta")
+            .build();
+        let alpha = FakeAttribute::new()
+            .with_user_id(Some(alice))
+            .with_name("alpha")
+            .build();
+        let bobs = FakeAttribute::new()
+            .with_user_id(Some(bob))
+            .with_name("alpha")
+            .build();
+        for attribute in [&zeta, &alpha, &bobs] {
+            storage.insert(attribute).await.unwrap();
+        }
+
+        assert_eq!(storage.list_own(alice).await.unwrap(), vec![alpha, zeta]);
+        assert_eq!(storage.count_users_defining("alpha").await.unwrap(), 2);
+        assert_eq!(storage.count_users_defining("zeta").await.unwrap(), 1);
+        // Defaults don't count.
+        assert_eq!(storage.count_users_defining("issuer").await.unwrap(), 0);
     }
 }

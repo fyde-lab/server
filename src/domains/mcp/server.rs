@@ -419,24 +419,33 @@ mod tests {
             [
                 "create_icon",
                 "create_script",
+                "delete_client",
                 "delete_script",
                 "delete_user",
+                "get_account",
                 "get_client",
                 "get_icon",
                 "get_report",
                 "get_script",
                 "get_stats",
+                "get_stats_history",
                 "get_user",
+                "list_accounts",
                 "list_attributes",
+                "list_audit_events",
                 "list_clients",
                 "list_plans",
                 "list_reports",
                 "list_scripts",
+                "list_sessions",
+                "list_user_attributes",
                 "list_users",
                 "revoke_session",
                 "revoke_user_sessions",
                 "set_account_plan",
                 "set_client",
+                "set_default_attribute",
+                "set_plan",
                 "set_script_visibility",
                 "set_user_role",
                 "update_script",
@@ -562,6 +571,142 @@ mod tests {
         let users = output(call(&root, "list_users", json!({ "username_contains": "oth" })).await);
         assert_eq!(users["total"], 1);
         assert_eq!(users["users"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn the_tools_that_change_something_are_audited() {
+        let (url, database) = start_server().await;
+        let (admin_id, token) = insert_user(&database, "root", "admin").await;
+        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let client = connect(&url, &token).await;
+
+        output(
+            call(
+                &client,
+                "set_user_role",
+                json!({ "user_id": other_id.to_string(), "role": "admin" }),
+            )
+            .await,
+        );
+        error_message(
+            call(
+                &client,
+                "delete_user",
+                json!({ "user_id": admin_id.to_string() }),
+            )
+            .await,
+        );
+        // Reads aren't recorded.
+        output(call(&client, "list_users", json!({})).await);
+
+        let page = output(call(&client, "list_audit_events", json!({})).await);
+        assert_eq!(page["total"], 2, "{page}");
+        let events = page["events"].as_array().unwrap();
+        // Newest first.
+        assert_eq!(events[0]["method"], "mcp/delete_user");
+        assert_eq!(events[0]["target_id"], admin_id.to_string());
+        assert_eq!(events[0]["status_code"], "ERROR");
+        assert_eq!(events[1]["method"], "mcp/set_user_role");
+        assert_eq!(events[1]["actor_user_id"], admin_id.to_string());
+        assert_eq!(events[1]["target_id"], other_id.to_string());
+        assert_eq!(events[1]["status_code"], "OK");
+
+        let page = output(
+            call(
+                &client,
+                "list_audit_events",
+                json!({ "target_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(page["total"], 1, "{page}");
+    }
+
+    #[tokio::test]
+    async fn an_admin_reads_accounts_sessions_and_sets_plans() {
+        let (url, database) = start_server().await;
+        let (_, token) = insert_user(&database, "root", "admin").await;
+        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let client = connect(&url, &token).await;
+
+        let user = output(
+            call(
+                &client,
+                "get_user",
+                json!({ "user_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        let account_id = user["user"]["account_id"].as_str().unwrap().to_string();
+
+        let account = output(
+            call(
+                &client,
+                "get_account",
+                json!({ "account_id": account_id.clone() }),
+            )
+            .await,
+        );
+        assert_eq!(account["users"][0]["username"], "other", "{account}");
+        assert_eq!(account["open_sessions"], 1, "{account}");
+
+        let accounts = output(call(&client, "list_accounts", json!({})).await);
+        assert_eq!(accounts["total"], 2, "{accounts}");
+
+        let sessions = output(call(&client, "list_sessions", json!({})).await);
+        assert_eq!(sessions["total"], 2, "{sessions}");
+
+        let plan = output(
+            call(
+                &client,
+                "set_plan",
+                json!({
+                    "id": "pro",
+                    "max_users": 1,
+                    "max_scripts": 50,
+                    "max_sessions": 10,
+                    "max_size": 1_000_000_000u64,
+                }),
+            )
+            .await,
+        );
+        assert_eq!(plan["id"], "pro", "{plan}");
+        let plans = output(call(&client, "list_plans", json!({})).await);
+        assert!(
+            plans["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|plan| plan["id"] == "pro"),
+            "{plans}"
+        );
+
+        let attribute = output(
+            call(
+                &client,
+                "set_default_attribute",
+                json!({ "name": "policy_number", "type": "string", "description": "Policy" }),
+            )
+            .await,
+        );
+        assert_eq!(attribute["is_default"], true, "{attribute}");
+        let attributes = output(
+            call(
+                &client,
+                "list_user_attributes",
+                json!({ "user_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(attributes["attributes"], json!([]), "{attributes}");
+
+        // The server's background job samples the stats as it starts, at
+        // most once a day.
+        let history = output(call(&client, "get_stats_history", json!({})).await);
+        assert!(
+            history["samples"].as_array().unwrap().len() <= 1,
+            "{history}"
+        );
     }
 
     #[tokio::test]

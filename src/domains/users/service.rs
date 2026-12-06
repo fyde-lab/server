@@ -778,13 +778,7 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn list(&self, input: ListUsers) -> Result<UsersPage> {
-        let ListUsers {
-            offset,
-            limit,
-            username_contains,
-        } = input;
-
-        let (users, total) = self.storage.list(offset, limit, username_contains).await?;
+        let (users, total) = self.storage.list(&input).await?;
 
         Ok(UsersPage { users, total })
     }
@@ -816,9 +810,9 @@ mod tests {
     use crate::domains::errors::DefaultErrorsService;
     use crate::domains::plans::FakePlan;
     use crate::domains::sessions::{FakeSession, MockSessionsService, Session};
-    use crate::domains::users::FakeUser;
     use crate::domains::users::models::FakeRecoveryKey;
     use crate::domains::users::storage_postgres::MockUsersStorage;
+    use crate::domains::users::{FakeUser, UserSort};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::opaque::MockOpaqueServer;
     use crate::tools::transactor::FakeTransactor;
@@ -3693,13 +3687,23 @@ mod tests {
         // Variables
         let users = vec![FakeUser::new().build(), FakeUser::new().build()];
 
+        let input = ListUsers {
+            offset: 10,
+            limit: 2,
+            username_contains: Some("ali".to_string()),
+            role: Some(Role::Admin),
+            plan_id: Some("basic".to_string()),
+            account_id: None,
+            sort: UserSort::TotalSizeDesc,
+        };
+
         // Mocks
         let returned = users.clone();
         storage
             .expect_list()
-            .with(eq(10), eq(2), eq(Some("ali".to_string())))
+            .with(eq(input.clone()))
             .times(1)
-            .return_once(move |_, _, _| Ok((returned, 12)));
+            .return_once(move |_| Ok((returned, 12)));
 
         // Run
         let page = service(
@@ -3710,11 +3714,7 @@ mod tests {
             MockClockProvider::new(),
             MockOpaqueServer::new(),
         )
-        .list(ListUsers {
-            offset: 10,
-            limit: 2,
-            username_contains: Some("ali".to_string()),
-        })
+        .list(input)
         .await
         .unwrap();
 

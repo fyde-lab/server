@@ -25,6 +25,9 @@ pub trait ClientsStorage: Send + Sync {
     /// Inserts `client`, or overwrites every field of the existing row with
     /// the same id.
     async fn upsert(&self, client: &Client) -> Result<()>;
+
+    /// Deletes the client `id`, returning whether one was actually deleted.
+    async fn delete(&self, id: &str) -> Result<bool>;
 }
 
 /// A [`ClientsStorage`] backed by a Postgres database.
@@ -96,6 +99,17 @@ impl ClientsStorage for PostgresClientsStorage {
         .map_err(|err| storage_err("failed to upsert client", err))?;
 
         Ok(())
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("DELETE FROM clients WHERE id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| storage_err("failed to delete client", err))?;
+
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -184,5 +198,15 @@ mod tests {
 
         assert_eq!(storage.fetch_by_id("fyde-cli").await.unwrap(), Some(client));
         assert_eq!(storage.list().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn deletes_a_client() {
+        let (storage, _pool) = storage().await;
+
+        assert!(storage.delete("fyde-cli").await.unwrap());
+
+        assert_eq!(storage.fetch_by_id("fyde-cli").await.unwrap(), None);
+        assert!(!storage.delete("fyde-cli").await.unwrap());
     }
 }

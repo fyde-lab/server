@@ -105,6 +105,33 @@ pub struct RevokeAdminSessions {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::SessionsService::list_by_account`]. Not validated
+/// here: only reachable through `admin::AdminService::get_account`, which
+/// parses `account_id` from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAccountSessions {
+    pub account_id: Uuid,
+}
+
+/// Input to [`super::SessionsService::list`]. Not validated here: only
+/// reachable through `admin::AdminService::list_sessions`, which validates
+/// its own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAllSessions {
+    pub offset: u64,
+    pub limit: u32,
+    /// Only lists sessions whose device name contains this, ignoring case.
+    pub device_name_contains: Option<String>,
+}
+
+/// A page of sessions returned by [`super::SessionsService::list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionsPage {
+    pub sessions: Vec<Session>,
+    /// How many sessions match the listing in total, across every page.
+    pub total: u64,
+}
+
 /// Builds a [`Session`] filled with random-but-plausible data, overridable
 /// field by field, for use in tests.
 #[cfg(test)]

@@ -3,12 +3,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{Result, Script, ScriptMetadata, ScriptSettings, ScriptsCursor, ScriptsError};
+use super::{
+    ListScripts, Result, Script, ScriptMetadata, ScriptSettings, ScriptsCursor, ScriptsError,
+};
 
 fn storage_err(err: impl std::fmt::Display) -> ScriptsError {
     ScriptsError::Storage(err.to_string())
@@ -63,6 +65,9 @@ pub trait ScriptsStorage: Send + Sync {
     /// `account_id`.
     async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64>;
 
+    /// Counts the users who currently have `script_id` enabled.
+    async fn count_enabled_by(&self, script_id: Uuid) -> Result<u64>;
+
     /// Removes the record of `user_id` having enabled `script_id`, if any.
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
@@ -90,10 +95,10 @@ pub trait ScriptsStorage: Send + Sync {
         limit: u32,
     ) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>>;
 
-    /// Lists up to `limit` scripts, public or not, after skipping `offset`,
-    /// most recently updated first. Returns them alongside how many scripts
-    /// exist in total.
-    async fn list_all(&self, offset: u64, limit: u32) -> Result<(Vec<Script>, u64)>;
+    /// Lists up to `input.limit` of the scripts matching `input`'s filters,
+    /// public or not, after skipping `input.offset`, most recently updated
+    /// first. Returns them alongside how many match in total.
+    async fn list_all(&self, input: &ListScripts) -> Result<(Vec<Script>, u64)>;
 
     /// Sets whether `script_id` is public, leaving every other column
     /// untouched. Returns whether a script was actually updated.
@@ -224,6 +229,18 @@ impl ScriptsStorage for PostgresScriptsStorage {
         Ok(count as u64)
     }
 
+    async fn count_enabled_by(&self, script_id: Uuid) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_scripts WHERE script_id = $1")
+                .bind(script_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(storage_err)?;
+
+        Ok(count as u64)
+    }
+
     async fn disable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query("DELETE FROM user_scripts WHERE user_id = $1 AND script_id = $2")
@@ -322,27 +339,34 @@ impl ScriptsStorage for PostgresScriptsStorage {
         rows.into_iter().map(row_to_listed_metadata).collect()
     }
 
-    async fn list_all(&self, offset: u64, limit: u32) -> Result<(Vec<Script>, u64)> {
+    async fn list_all(&self, input: &ListScripts) -> Result<(Vec<Script>, u64)> {
+        let offset = i64::try_from(input.offset).map_err(storage_err)?;
         let mut conn = self.connection().await?;
-        let row = sqlx::query("SELECT COUNT(*) AS count FROM scripts")
+
+        let mut count = QueryBuilder::new("SELECT COUNT(*) FROM scripts");
+        push_script_filters(&mut count, input);
+        let total: i64 = count
+            .build_query_scalar()
             .fetch_one(&mut *conn)
             .await
             .map_err(|err| ScriptsError::Storage(format!("failed to count scripts: {err}")))?;
-        let total: i64 = row.try_get("count").map_err(storage_err)?;
 
         // `id` breaks ties between scripts updated within the same second,
         // so pages never overlap.
-        let rows = sqlx::query(
+        let mut list = QueryBuilder::new(
             "SELECT id, user_id, name, description, short_description, is_public, icon_id, version, script, settings, checksum, last_updated, type, uses_browser \
-             FROM scripts \
-             ORDER BY last_updated DESC, id DESC \
-             OFFSET $1 LIMIT $2",
-        )
-        .bind(offset as i64)
-        .bind(i64::from(limit))
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| ScriptsError::Storage(format!("failed to list scripts: {err}")))?;
+             FROM scripts",
+        );
+        push_script_filters(&mut list, input);
+        list.push(" ORDER BY last_updated DESC, id DESC OFFSET ")
+            .push_bind(offset)
+            .push(" LIMIT ")
+            .push_bind(i64::from(input.limit));
+        let rows = list
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|err| ScriptsError::Storage(format!("failed to list scripts: {err}")))?;
 
         let scripts = rows.into_iter().map(row_to_script).collect::<Result<_>>()?;
         Ok((scripts, total as u64))
@@ -425,6 +449,28 @@ impl ScriptsStorage for PostgresScriptsStorage {
         let count: i64 = row.try_get("count").map_err(storage_err)?;
         let public_count: i64 = row.try_get("public_count").map_err(storage_err)?;
         Ok((count as u64, public_count as u64))
+    }
+}
+
+/// Appends `input`'s filters to `query` (over `scripts`), as a `WHERE`
+/// clause.
+fn push_script_filters(query: &mut QueryBuilder<Postgres>, input: &ListScripts) {
+    query.push(" WHERE TRUE");
+    if let Some(owner_user_id) = input.owner_user_id {
+        query.push(" AND user_id = ").push_bind(owner_user_id);
+    }
+    if let Some(script_type) = &input.script_type {
+        query.push(" AND type = ").push_bind(script_type.clone());
+    }
+    if let Some(is_public) = input.is_public {
+        query.push(" AND is_public = ").push_bind(is_public);
+    }
+    if let Some(name_contains) = &input.name_contains {
+        // `strpos` rather than `LIKE`, so `_` and `%` match themselves.
+        query
+            .push(" AND strpos(lower(name), lower(")
+            .push_bind(name_contains.clone())
+            .push(")) > 0");
     }
 }
 
@@ -649,7 +695,7 @@ mod tests {
         let fetched = storage.fetch_by_id(script.id).await.unwrap().unwrap();
         let enabled = metadatas(storage.list_enabled(user_id, None, 10).await.unwrap());
         let public = metadatas(storage.list_public(None, 10).await.unwrap());
-        let (all, _) = storage.list_all(0, 10).await.unwrap();
+        let (all, _) = storage.list_all(&ListScripts::all(0, 10)).await.unwrap();
 
         assert!(fetched.uses_browser);
         assert_eq!(enabled, vec![metadata(&script)]);
@@ -1002,10 +1048,72 @@ mod tests {
             storage.insert(script).await.unwrap();
         }
 
-        let (scripts, total) = storage.list_all(1, 5).await.unwrap();
+        let (scripts, total) = storage.list_all(&ListScripts::all(1, 5)).await.unwrap();
 
         assert_eq!(scripts, vec![middle, oldest]);
         assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn lists_scripts_by_owner_type_visibility_and_name() {
+        let (storage, pool) = storage().await;
+        let owner = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        insert_user(&pool, owner).await;
+        insert_user(&pool, other).await;
+        let mut matching = script(Uuid::now_v7(), owner);
+        matching.name = "Ameli_Scraper".to_string();
+        matching.r#type = "scraper".to_string();
+        matching.is_public = true;
+        let mut private = matching.clone();
+        private.id = Uuid::now_v7();
+        private.is_public = false;
+        let mut parser = matching.clone();
+        parser.id = Uuid::now_v7();
+        parser.r#type = "parser".to_string();
+        let mut others = matching.clone();
+        others.id = Uuid::now_v7();
+        others.user_id = other;
+        let mut renamed = matching.clone();
+        renamed.id = Uuid::now_v7();
+        renamed.name = "Impots".to_string();
+        for script in [&matching, &private, &parser, &others, &renamed] {
+            storage.insert(script).await.unwrap();
+        }
+
+        let (scripts, total) = storage
+            .list_all(&ListScripts {
+                owner_user_id: Some(owner),
+                script_type: Some("scraper".to_string()),
+                is_public: Some(true),
+                name_contains: Some("i_s".to_string()),
+                ..ListScripts::all(0, 10)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(scripts, vec![matching]);
+        assert_eq!(total, 1);
+    }
+
+    #[tokio::test]
+    async fn counts_the_users_who_enabled_a_script() {
+        let (storage, pool) = storage().await;
+        let author = Uuid::now_v7();
+        insert_user(&pool, author).await;
+        let script = script(Uuid::now_v7(), author);
+        storage.insert(&script).await.unwrap();
+        for _ in 0..2 {
+            let user_id = Uuid::now_v7();
+            insert_user(&pool, user_id).await;
+            storage
+                .enable(user_id, script.id, from_unix_secs(1_700_000_000))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(storage.count_enabled_by(script.id).await.unwrap(), 2);
+        assert_eq!(storage.count_enabled_by(Uuid::now_v7()).await.unwrap(), 0);
     }
 
     #[tokio::test]

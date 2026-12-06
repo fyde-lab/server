@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::{FetchPlanById, Plan, PlansService, Result, storage_postgres::PlansStorage};
+use super::{FetchPlanById, Plan, PlansService, Result, SetPlan, storage_postgres::PlansStorage};
 
 /// The default [`PlansService`] implementation, delegating persistence to
 /// an injected [`PlansStorage`].
@@ -24,6 +24,25 @@ impl PlansService for DefaultPlansService {
 
     async fn list(&self) -> Result<Vec<Plan>> {
         self.storage.list().await
+    }
+
+    async fn set(&self, input: SetPlan) -> Result<Plan> {
+        let SetPlan {
+            id,
+            max_users,
+            max_scripts,
+            max_sessions,
+            max_size,
+        } = input;
+        let plan = Plan {
+            id,
+            max_users,
+            max_scripts,
+            max_sessions,
+            max_size,
+        };
+        self.storage.upsert(&plan).await?;
+        Ok(plan)
     }
 }
 
@@ -131,5 +150,36 @@ mod tests {
 
         // Asserts
         assert_eq!(listed, plans);
+    }
+
+    #[tokio::test]
+    async fn sets_a_plan() {
+        // Init
+        let mut storage = MockPlansStorage::new();
+
+        // Variables
+        let plan = FakePlan::new().with_id("gold").build();
+
+        // Mocks
+        storage
+            .expect_upsert()
+            .with(eq(plan.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let set = DefaultPlansService::new(Arc::new(storage))
+            .set(SetPlan {
+                id: "gold".to_string(),
+                max_users: plan.max_users(),
+                max_scripts: plan.max_scripts(),
+                max_sessions: plan.max_sessions(),
+                max_size: plan.max_size(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(set, plan);
     }
 }

@@ -9,7 +9,7 @@ pub use models::{
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery,
     ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted,
     RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
-    StartLogin, StartRecovery, StartRegistration, User, UsersPage, UsersStats,
+    StartLogin, StartRecovery, StartRegistration, User, UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -210,7 +210,8 @@ pub trait UsersService: Send + Sync {
     /// account's session.
     async fn revoke_session(&self, input: RevokeSession) -> Result<()>;
 
-    /// Lists users, oldest first, a page at a time — see [`ListUsers`].
+    /// Lists users a page at a time, filtered and ordered as
+    /// [`ListUsers`] says.
     async fn list(&self, input: ListUsers) -> Result<UsersPage>;
 
     /// Counts every user, and how many of them are admins.

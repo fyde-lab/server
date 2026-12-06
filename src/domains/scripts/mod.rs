@@ -5,10 +5,10 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Script, ScriptMetadata, ScriptMetadataPage, ScriptParameter,
-    ScriptParameterChoice, ScriptParameterType, ScriptSettings, ScriptsCursor, ScriptsPage,
-    ScriptsStats, SetScriptVisibility, UpdateScript,
+    CountAccountEnabledScripts, CountScriptEnabledBy, DeleteScript, DeleteUserScripts,
+    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
+    ScriptMetadataPage, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
+    ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
 };
 #[cfg(test)]
 pub(crate) use models::{FakeScript, FakeScriptMetadata};
@@ -83,8 +83,8 @@ pub trait ScriptsService: Send + Sync {
     /// if `input.page_token` isn't one a previous page returned.
     async fn list_public(&self, input: ListPublicScripts) -> Result<ScriptMetadataPage>;
 
-    /// Lists every script, public or not, most recently updated first, a
-    /// page at a time — see [`ListScripts`].
+    /// Lists scripts, public or not, most recently updated first, a page at
+    /// a time, filtered as [`ListScripts`] says.
     async fn list_all(&self, input: ListScripts) -> Result<ScriptsPage>;
 
     /// Publishes or unpublishes `input.script_id`, whoever owns it, without
@@ -108,4 +108,7 @@ pub trait ScriptsService: Send + Sync {
     /// Counts the scripts enabled across every user of `input.account_id`,
     /// the figure its plan's `max_scripts` bounds.
     async fn count_enabled_for_account(&self, input: CountAccountEnabledScripts) -> Result<u64>;
+
+    /// Counts the users who have `input.script_id` enabled.
+    async fn count_enabled_by(&self, input: CountScriptEnabledBy) -> Result<u64>;
 }

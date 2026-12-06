@@ -1,6 +1,7 @@
 pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod attributes;
+pub(crate) mod audit;
 pub(crate) mod changelog;
 pub(crate) mod clients;
 pub(crate) mod errors;
@@ -10,6 +11,7 @@ pub(crate) mod plans;
 pub(crate) mod reports;
 pub(crate) mod scripts;
 pub(crate) mod sessions;
+pub(crate) mod stats;
 pub(crate) mod status;
 pub(crate) mod usage;
 pub(crate) mod users;

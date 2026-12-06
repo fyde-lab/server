@@ -5,8 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
 pub use models::{
-    Account, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan, ListAccountsByIds,
-    NewAccount, ReleaseSize, ReserveSize, SetAccountPlan,
+    Account, AccountsPage, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan,
+    ListAccounts, ListAccountsByIds, NewAccount, ReleaseSize, ReserveSize, SetAccountPlan,
 };
 pub use service::DefaultAccountsService;
 pub use storage_postgres::PostgresAccountsStorage;
@@ -97,4 +97,8 @@ pub trait AccountsService: Send + Sync {
 
     /// Counts every account, and sums what they store.
     async fn stats(&self) -> Result<AccountsStats>;
+
+    /// Lists accounts, oldest first, a page at a time, filtered as
+    /// [`ListAccounts`] says.
+    async fn list(&self, input: ListAccounts) -> Result<AccountsPage>;
 }

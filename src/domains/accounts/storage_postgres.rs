@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{Account, AccountsError, Result};
+use super::{Account, AccountsError, ListAccounts, Result};
 
 fn storage_err(context: &str, err: impl std::fmt::Display) -> AccountsError {
     AccountsError::Storage(format!("{context}: {err}"))
@@ -71,6 +71,11 @@ pub trait AccountsStorage: Send + Sync {
 
     /// Counts every account, and sums their `total_size`.
     async fn stats(&self) -> Result<(u64, u64)>;
+
+    /// Lists up to `input.limit` of the accounts on `input.plan_id` (every
+    /// account if `None`) after skipping `input.offset`, oldest first.
+    /// Returns them alongside how many match in total.
+    async fn list(&self, input: &ListAccounts) -> Result<(Vec<Account>, u64)>;
 }
 
 /// An [`AccountsStorage`] backed by a Postgres database.
@@ -212,6 +217,39 @@ impl AccountsStorage for PostgresAccountsStorage {
         let count: i64 = row.try_get("count").map_err(decode_err)?;
         let total_size: i64 = row.try_get("total_size").map_err(decode_err)?;
         Ok((count as u64, total_size as u64))
+    }
+
+    async fn list(&self, input: &ListAccounts) -> Result<(Vec<Account>, u64)> {
+        let offset =
+            i64::try_from(input.offset).map_err(|err| storage_err("invalid offset", err))?;
+        let mut conn = self.connection().await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM accounts WHERE ($1::TEXT IS NULL OR plan_id = $1)",
+        )
+        .bind(&input.plan_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to count accounts", err))?;
+
+        // `id` breaks ties between accounts created within the same second:
+        // ids are UUIDv7, so they sort by creation time too.
+        let rows = sqlx::query(
+            "SELECT id, total_size, plan_id, created_at, principal_user_id FROM accounts \
+             WHERE ($1::TEXT IS NULL OR plan_id = $1) \
+             ORDER BY created_at, id OFFSET $2 LIMIT $3",
+        )
+        .bind(&input.plan_id)
+        .bind(offset)
+        .bind(i64::from(input.limit))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| storage_err("failed to list accounts", err))?;
+
+        let accounts = rows
+            .into_iter()
+            .map(row_to_account)
+            .collect::<Result<_>>()?;
+        Ok((accounts, total as u64))
     }
 }
 
@@ -439,5 +477,39 @@ mod tests {
         storage.insert(&second).await.unwrap();
 
         assert_eq!(storage.stats().await.unwrap(), (2, 42));
+    }
+
+    #[tokio::test]
+    async fn lists_accounts_oldest_first_filtered_by_plan() {
+        let (storage, _pool) = storage().await;
+        let first = account();
+        let basic = FakeAccount::new()
+            .with_created_at(from_unix_secs(1_700_000_100))
+            .with_plan_id("basic")
+            .build();
+        let last = FakeAccount::new()
+            .with_created_at(from_unix_secs(1_700_000_200))
+            .with_plan_id("free")
+            .build();
+        for account in [&last, &basic, &first] {
+            storage.insert(account).await.unwrap();
+        }
+        let all = |offset, limit| ListAccounts {
+            offset,
+            limit,
+            plan_id: None,
+        };
+
+        let (page, total) = storage.list(&all(1, 5)).await.unwrap();
+        let (on_basic, basic_total) = storage
+            .list(&ListAccounts {
+                plan_id: Some("basic".to_string()),
+                ..all(0, 5)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!((page, total), (vec![basic.clone(), last], 3));
+        assert_eq!((on_basic, basic_total), (vec![basic], 1));
     }
 }
