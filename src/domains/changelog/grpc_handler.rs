@@ -4,7 +4,9 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{ChangelogEntry, ChangelogError, ConsumeSince, CountSince, PruneEntries, Service};
+use super::{
+    ChangelogEntry, ChangelogError, ConsumeSince, CountSince, PruneEntries, RecordEntry, Service,
+};
 use crate::tools::auth;
 
 pub mod proto {
@@ -40,10 +42,19 @@ impl ChangelogServiceTrait for GrpcService {
         &self,
         request: Request<RecordEventRequest>,
     ) -> Result<Response<RecordEventResponse>, Status> {
-        let user_id = auth::session(&request)?.user_id();
+        let session = auth::session(&request)?;
+        let (user_id, session_id) = (session.user_id(), session.id());
         let encrypted_content = request.into_inner().encrypted_content;
 
-        match self.service.record(user_id, encrypted_content).await {
+        match self
+            .service
+            .record(RecordEntry {
+                user_id,
+                session_id,
+                encrypted_content,
+            })
+            .await
+        {
             Ok(entry) => Ok(Response::new(RecordEventResponse {
                 id: entry.id().to_string(),
             })),
@@ -164,6 +175,11 @@ impl From<ChangelogEntry> for ConsumeSinceResponse {
         Self {
             id: entry.id().to_string(),
             encrypted_content: entry.encrypted_content().to_vec(),
+            // Empty only for entries recorded before sessions were kept.
+            session_id: entry
+                .session_id()
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
         }
     }
 }
@@ -214,6 +230,32 @@ mod tests {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 
+    /// Inserts `session`'s row, so entries it records satisfy the
+    /// `changelog.session_id` foreign key.
+    async fn insert_session(pool: &PgPool, session: &Session) {
+        crate::testing::insert_fixture_session(pool, session.id(), session.user_id()).await;
+    }
+
+    /// Records `content` as `user_id` (whose row must exist), from a fresh
+    /// session of theirs.
+    async fn record(
+        grpc: &GrpcService,
+        pool: &PgPool,
+        user_id: Uuid,
+        content: &[u8],
+    ) -> ChangelogEntry {
+        let session_id = Uuid::now_v7();
+        crate::testing::insert_fixture_session(pool, session_id, user_id).await;
+        grpc.service
+            .record(RecordEntry {
+                user_id,
+                session_id,
+                encrypted_content: content.to_vec(),
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn record_event_rejects_an_empty_event() {
         let (grpc, pool) = grpc_service().await;
@@ -240,6 +282,7 @@ mod tests {
 
         let first_session = FakeSession::new().build();
         insert_user(&pool, first_session.user_id()).await;
+        insert_session(&pool, &first_session).await;
         let mut first_request = Request::new(RecordEventRequest {
             encrypted_content: b"one".to_vec(),
         });
@@ -248,6 +291,7 @@ mod tests {
 
         let second_session = FakeSession::new().build();
         insert_user(&pool, second_session.user_id()).await;
+        insert_session(&pool, &second_session).await;
         let mut second_request = Request::new(RecordEventRequest {
             encrypted_content: b"two".to_vec(),
         });
@@ -309,8 +353,8 @@ mod tests {
         let session = FakeSession::new().build();
         let user_id = session.user_id();
         insert_user(&pool, user_id).await;
-        grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
-        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+        record(&grpc, &pool, user_id, b"one").await;
+        record(&grpc, &pool, user_id, b"two").await;
 
         let mut stream = grpc
             .consume_since(consume_request(&session, ""))
@@ -326,13 +370,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consume_since_names_the_session_that_recorded_each_entry() {
+        let (grpc, pool) = grpc_service().await;
+        let laptop = FakeSession::new().build();
+        let user_id = laptop.user_id();
+        let phone = FakeSession::new().with_user_id(user_id).build();
+        insert_user(&pool, user_id).await;
+        insert_session(&pool, &laptop).await;
+        insert_session(&pool, &phone).await;
+        for (session, content) in [(&laptop, b"from the laptop"), (&phone, b"from the phone ")] {
+            let mut request = Request::new(RecordEventRequest {
+                encrypted_content: content.to_vec(),
+            });
+            request.extensions_mut().insert(session.clone());
+            grpc.record_event(request).await.unwrap();
+        }
+
+        let mut stream = grpc
+            .consume_since(consume_request(&laptop, ""))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = stream.next().await.unwrap().unwrap();
+        let second = stream.next().await.unwrap().unwrap();
+
+        assert_eq!(first.session_id, laptop.id().to_string());
+        assert_eq!(second.session_id, phone.id().to_string());
+    }
+
+    #[tokio::test]
     async fn consume_since_excludes_the_requested_id_and_earlier_entries() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         let user_id = session.user_id();
         insert_user(&pool, user_id).await;
-        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
-        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+        let first = record(&grpc, &pool, user_id, b"one").await;
+        record(&grpc, &pool, user_id, b"two").await;
 
         let mut stream = grpc
             .consume_since(consume_request(&session, first.id().to_string()))
@@ -350,7 +423,7 @@ mod tests {
         let session = FakeSession::new().build();
         let user_id = session.user_id();
         insert_user(&pool, user_id).await;
-        grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
+        record(&grpc, &pool, user_id, b"one").await;
 
         let mut stream = grpc
             .consume_since(consume_request(&session, ""))
@@ -361,7 +434,7 @@ mod tests {
         let replayed = stream.next().await.unwrap().unwrap();
         assert_eq!(replayed.encrypted_content, b"one");
 
-        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+        record(&grpc, &pool, user_id, b"two").await;
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"two");
@@ -401,14 +474,8 @@ mod tests {
         let other_user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
         insert_user(&pool, other_user_id).await;
-        grpc.service
-            .record(other_user_id, b"theirs".to_vec())
-            .await
-            .unwrap();
-        grpc.service
-            .record(user_id, b"mine".to_vec())
-            .await
-            .unwrap();
+        record(&grpc, &pool, other_user_id, b"theirs").await;
+        record(&grpc, &pool, user_id, b"mine").await;
 
         let mut stream = grpc
             .consume_since(consume_request(&session, ""))
@@ -420,14 +487,8 @@ mod tests {
         assert_eq!(replayed.encrypted_content, b"mine");
 
         // Live too: another user's entry is skipped, the caller's comes through.
-        grpc.service
-            .record(other_user_id, b"theirs, live".to_vec())
-            .await
-            .unwrap();
-        grpc.service
-            .record(user_id, b"mine, live".to_vec())
-            .await
-            .unwrap();
+        record(&grpc, &pool, other_user_id, b"theirs, live").await;
+        record(&grpc, &pool, user_id, b"mine, live").await;
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"mine, live");
@@ -473,17 +534,10 @@ mod tests {
         let other_user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
         insert_user(&pool, other_user_id).await;
-        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
-        grpc.service
-            .record(other_user_id, b"theirs".to_vec())
-            .await
-            .unwrap();
-        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
-        let last = grpc
-            .service
-            .record(user_id, b"three".to_vec())
-            .await
-            .unwrap();
+        let first = record(&grpc, &pool, user_id, b"one").await;
+        record(&grpc, &pool, other_user_id, b"theirs").await;
+        record(&grpc, &pool, user_id, b"two").await;
+        let last = record(&grpc, &pool, user_id, b"three").await;
 
         let count_after = |id: String| {
             let request = count_request(&session, id);
@@ -511,13 +565,9 @@ mod tests {
         let other_user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
         insert_user(&pool, other_user_id).await;
-        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
-        let theirs = grpc
-            .service
-            .record(other_user_id, b"theirs".to_vec())
-            .await
-            .unwrap();
-        let kept = grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+        let first = record(&grpc, &pool, user_id, b"one").await;
+        let theirs = record(&grpc, &pool, other_user_id, b"theirs").await;
+        let kept = record(&grpc, &pool, user_id, b"two").await;
 
         let response = grpc
             .prune_entries(prune_request(

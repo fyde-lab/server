@@ -118,3 +118,20 @@ pub(crate) async fn insert_fixture_user(pool: &sqlx::PgPool, id: Uuid) {
     .await
     .unwrap();
 }
+
+/// Inserts a fixture open `sessions` row of user `user_id` (whose row must
+/// exist), so rows in other tables referencing session `id` satisfy their
+/// `session_id` foreign key.
+pub(crate) async fn insert_fixture_session(pool: &sqlx::PgPool, id: Uuid, user_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, name, token_digest, created_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind("fixture device")
+    .bind(random_hex(32))
+    .bind(1_700_000_000_i64)
+    .execute(pool)
+    .await
+    .unwrap();
+}

@@ -6,7 +6,7 @@ use validator::Validate;
 /// carrying more could never reach the service through anyway. Checked
 /// in the service all the same, so the bound doesn't hang on a transport
 /// default.
-pub const MAX_ENCRYPTED_CONTENT_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_ENCRYPTED_CONTENT_SIZE: u64 = 4 * 1024 * 1024;
 
 /// A single logged, opaque write event. The server never reads
 /// `encrypted_content` — only the client that wrote it and clients
@@ -28,6 +28,13 @@ pub struct ChangelogEntry {
     /// by `DefaultService::record` from the request's session, not supplied
     /// by the client.
     pub(super) user_id: Uuid,
+    /// The session that recorded this entry, filled in by
+    /// `DefaultService::record` from the request's session, not supplied
+    /// by the client. Clients order and dedupe entries per session (by a
+    /// sequence number inside `encrypted_content`). Sessions are
+    /// soft-deleted, so it stays a valid reference once the session is
+    /// closed. `None` only for entries recorded before the column existed.
+    pub(super) session_id: Option<Uuid>,
     pub(super) encrypted_content: Vec<u8>,
     /// The size, in bytes, of `encrypted_content`. Filled in by
     /// `DefaultService::record` from `encrypted_content.len()` when the
@@ -47,9 +54,27 @@ impl ChangelogEntry {
         self.user_id
     }
 
+    pub fn session_id(&self) -> Option<Uuid> {
+        self.session_id
+    }
+
     pub fn encrypted_content(&self) -> &[u8] {
         &self.encrypted_content
     }
+}
+
+/// Input to [`super::Service::record`]. `user_id` and `session_id` come
+/// from the caller's authenticated session (see `tools::auth`);
+/// `encrypted_content` is the request's, validated by the service.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct RecordEntry {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    /// Every entry costs a row whatever its size, and only its content
+    /// counts against the plan's size quota: an empty one would let a user
+    /// store unbounded rows for free.
+    #[validate(length(min = 1, max = MAX_ENCRYPTED_CONTENT_SIZE))]
+    pub encrypted_content: Vec<u8>,
 }
 
 /// Input to [`super::Service::consume_since`]. Not validated: `user_id`
@@ -132,6 +157,7 @@ impl FakeChangelogEntry {
             entry: ChangelogEntry {
                 id: Uuid::now_v7(),
                 user_id: Uuid::new_v4(),
+                session_id: Some(Uuid::now_v7()),
                 encrypted_content,
                 size_byte,
             },
@@ -145,6 +171,11 @@ impl FakeChangelogEntry {
 
     pub(crate) fn with_user_id(mut self, user_id: Uuid) -> Self {
         self.entry.user_id = user_id;
+        self
+    }
+
+    pub(crate) fn with_session_id(mut self, session_id: Uuid) -> Self {
+        self.entry.session_id = Some(session_id);
         self
     }
 
@@ -174,10 +205,12 @@ mod tests {
     fn with_methods_override_defaults() {
         let id = Uuid::now_v7();
         let user_id = Uuid::new_v4();
+        let session_id = Uuid::now_v7();
 
         let entry = FakeChangelogEntry::new()
             .with_id(id)
             .with_user_id(user_id)
+            .with_session_id(session_id)
             .with_encrypted_content(vec![1, 2, 3])
             .build();
 
@@ -186,6 +219,7 @@ mod tests {
             ChangelogEntry {
                 id,
                 user_id,
+                session_id: Some(session_id),
                 encrypted_content: vec![1, 2, 3],
                 size_byte: 3,
             }

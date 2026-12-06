@@ -77,10 +77,11 @@ impl ChangelogStorage for PostgresChangelogStorage {
     async fn insert(&self, entry: &ChangelogEntry) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO changelog (id, user_id, session_id, encrypted_content, size_byte) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(entry.id)
         .bind(entry.user_id)
+        .bind(entry.session_id)
         .bind(&entry.encrypted_content)
         .bind(entry.size_byte as i64)
         .execute(&mut *conn)
@@ -98,7 +99,7 @@ impl ChangelogStorage for PostgresChangelogStorage {
     ) -> Result<Vec<ChangelogEntry>> {
         let mut conn = self.connection().await?;
         let rows = sqlx::query(
-            "SELECT id, user_id, encrypted_content, size_byte FROM changelog
+            "SELECT id, user_id, session_id, encrypted_content, size_byte FROM changelog
              WHERE user_id = $1 AND id > $2 ORDER BY id ASC LIMIT $3",
         )
         .bind(user_id)
@@ -114,6 +115,7 @@ impl ChangelogStorage for PostgresChangelogStorage {
                 Ok(ChangelogEntry {
                     id: row.try_get("id").map_err(storage_err)?,
                     user_id: row.try_get("user_id").map_err(storage_err)?,
+                    session_id: row.try_get("session_id").map_err(storage_err)?,
                     encrypted_content: row.try_get("encrypted_content").map_err(storage_err)?,
                     size_byte: size_byte as u64,
                 })
@@ -210,9 +212,51 @@ mod tests {
         ChangelogEntry {
             id,
             user_id,
+            session_id: None,
             size_byte: encrypted_content.len() as u64,
             encrypted_content: encrypted_content.to_vec(),
         }
+    }
+
+    #[tokio::test]
+    async fn keeps_the_session_that_recorded_an_entry_once_it_is_revoked() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        let session_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        crate::testing::insert_fixture_session(&pool, session_id, user_id).await;
+        let inserted = ChangelogEntry {
+            session_id: Some(session_id),
+            ..entry(Uuid::now_v7(), user_id, b"hello")
+        };
+        storage.insert(&inserted).await.unwrap();
+
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = 1700000500, token_digest = NULL WHERE id = $1",
+        )
+        .bind(session_id)
+        .execute(&*pool)
+        .await
+        .unwrap();
+
+        let page = storage.list_since(user_id, None, 10).await.unwrap();
+        assert_eq!(page, vec![inserted]);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_entry_naming_an_unknown_session() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+
+        let result = storage
+            .insert(&ChangelogEntry {
+                session_id: Some(Uuid::now_v7()),
+                ..entry(Uuid::now_v7(), user_id, b"hello")
+            })
+            .await;
+
+        assert!(matches!(result, Err(ChangelogError::Storage(_))));
     }
 
     #[tokio::test]

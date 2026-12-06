@@ -16,10 +16,9 @@ use crate::domains::users::{AddToTotalSize, RemoveFromTotalSize, UsersError, Use
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
-use super::models::MAX_ENCRYPTED_CONTENT_SIZE;
 use super::{
     ChangelogEntry, ChangelogError, ConsumeSince, CountSince, DeleteUserEntries, PruneEntries,
-    PrunedEntries, Result, Service, storage_postgres::ChangelogStorage,
+    PrunedEntries, RecordEntry, Result, Service, storage_postgres::ChangelogStorage,
 };
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
@@ -395,17 +394,16 @@ async fn stream_entries(
 
 #[async_trait]
 impl Service for DefaultService {
-    async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry> {
-        // Every entry costs a row whatever its size, and only its content
-        // counts against the plan's size quota: an empty one would let a
-        // user store unbounded rows for free. Checked before any lock or
-        // storage call.
-        if encrypted_content.is_empty() || encrypted_content.len() > MAX_ENCRYPTED_CONTENT_SIZE {
-            return Err(ChangelogError::InvalidInput(format!(
-                "encrypted_content must be 1 to {MAX_ENCRYPTED_CONTENT_SIZE} bytes, got {}",
-                encrypted_content.len()
-            )));
-        }
+    async fn record(&self, input: RecordEntry) -> Result<ChangelogEntry> {
+        // Checked before any lock or storage call.
+        input
+            .validate()
+            .map_err(|errors| ChangelogError::InvalidInput(errors.to_string()))?;
+        let RecordEntry {
+            user_id,
+            session_id,
+            encrypted_content,
+        } = input;
 
         // Held until the entry is broadcast — see `record_locks`. Taken
         // before the transaction begins, and released only once it's
@@ -445,6 +443,7 @@ impl Service for DefaultService {
                 let entry = ChangelogEntry {
                     id: self.uuid_provider.generate(),
                     user_id,
+                    session_id: Some(session_id),
                     size_byte,
                     encrypted_content,
                 };
@@ -562,7 +561,7 @@ impl Service for DefaultService {
 
 #[cfg(test)]
 mod tests {
-    use super::super::models::MAX_PRUNED_IDS;
+    use super::super::models::{MAX_ENCRYPTED_CONTENT_SIZE, MAX_PRUNED_IDS};
     use super::*;
     use crate::domains::changelog::FakeChangelogEntry;
     use crate::domains::changelog::storage_postgres::MockChangelogStorage;
@@ -583,6 +582,24 @@ mod tests {
             user_id,
             session_token: "the-session-token".to_string(),
             since,
+        }
+    }
+
+    /// What a `record` call producing `entry` is given.
+    fn recording(entry: &ChangelogEntry) -> RecordEntry {
+        RecordEntry {
+            user_id: entry.user_id(),
+            session_id: entry.session_id().unwrap(),
+            encrypted_content: entry.encrypted_content().to_vec(),
+        }
+    }
+
+    /// A `record` input from some session of `user_id`.
+    fn input(user_id: Uuid, encrypted_content: Vec<u8>) -> RecordEntry {
+        RecordEntry {
+            user_id,
+            session_id: Uuid::now_v7(),
+            encrypted_content,
         }
     }
 
@@ -623,7 +640,7 @@ mod tests {
             Arc::new(MockSessionsService::new()),
             Arc::new(FakeTransactor::new()),
         )
-        .record(entry.user_id(), entry.encrypted_content().to_vec())
+        .record(recording(&entry))
         .await
         .unwrap();
 
@@ -644,8 +661,8 @@ mod tests {
         let user_id = Uuid::now_v7();
         let mut subscriber = service.live.subscribe(user_id);
 
-        for content in [Vec::new(), vec![0; MAX_ENCRYPTED_CONTENT_SIZE + 1]] {
-            let err = service.record(user_id, content).await.unwrap_err();
+        for content in [Vec::new(), vec![0; MAX_ENCRYPTED_CONTENT_SIZE as usize + 1]] {
+            let err = service.record(input(user_id, content)).await.unwrap_err();
             assert!(matches!(err, ChangelogError::InvalidInput(_)), "{err:?}");
         }
         assert!(subscriber.try_recv().is_err());
@@ -686,10 +703,7 @@ mod tests {
             Arc::new(FakeTransactor::new()),
         );
 
-        service
-            .record(entry.user_id(), entry.encrypted_content().to_vec())
-            .await
-            .unwrap();
+        service.record(recording(&entry)).await.unwrap();
 
         assert_eq!(record_lock_count(&service), 0);
     }
@@ -710,7 +724,7 @@ mod tests {
         );
 
         service
-            .record(Uuid::now_v7(), b"content".to_vec())
+            .record(input(Uuid::now_v7(), b"content".to_vec()))
             .await
             .unwrap_err();
 
@@ -734,11 +748,7 @@ mod tests {
         let waiting = tokio::spawn({
             let service = service.clone();
             let entry = entry.clone();
-            async move {
-                service
-                    .record(entry.user_id(), entry.encrypted_content().to_vec())
-                    .await
-            }
+            async move { service.record(recording(&entry)).await }
         });
         // Let the spawned record reach the lock and queue on it.
         while Arc::strong_count(
@@ -788,10 +798,7 @@ mod tests {
             transactor.clone(),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
-        let err = service
-            .record(entry.user_id(), entry.encrypted_content().to_vec())
-            .await
-            .unwrap_err();
+        let err = service.record(recording(&entry)).await.unwrap_err();
 
         // Asserts
         assert!(matches!(err, ChangelogError::Storage(_)));
@@ -829,10 +836,7 @@ mod tests {
             transactor.clone(),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
-        let err = service
-            .record(entry.user_id(), entry.encrypted_content().to_vec())
-            .await
-            .unwrap_err();
+        let err = service.record(recording(&entry)).await.unwrap_err();
 
         // Asserts
         assert!(matches!(err, ChangelogError::QuotaExceeded(_)));
@@ -878,10 +882,7 @@ mod tests {
             Arc::new(FakeTransactor::new()),
         );
         let mut subscriber = service.live.subscribe(entry.user_id());
-        let recorded = service
-            .record(entry.user_id(), entry.encrypted_content().to_vec())
-            .await
-            .unwrap();
+        let recorded = service.record(recording(&entry)).await.unwrap();
         let received = subscriber.recv().await.unwrap();
 
         // Asserts
@@ -1316,13 +1317,7 @@ mod tests {
         );
         let mut stream = service.consume_since(consume(user_id, None)).await.unwrap();
         let replayed = stream.next().await.unwrap().unwrap();
-        service
-            .record(
-                live_entry.user_id(),
-                live_entry.encrypted_content().to_vec(),
-            )
-            .await
-            .unwrap();
+        service.record(recording(&live_entry)).await.unwrap();
         let live = stream.next().await.unwrap().unwrap();
 
         // Asserts
@@ -1364,7 +1359,7 @@ mod tests {
         // buffer is full, the live subscription fills up behind it.
         for i in 0..EVENTS_CHANNEL_CAPACITY + STREAM_BUFFER + 2 {
             service
-                .record(user_id, i.to_string().into_bytes())
+                .record(input(user_id, i.to_string().into_bytes()))
                 .await
                 .unwrap();
         }
@@ -1405,11 +1400,14 @@ mod tests {
         // More than a whole channel's worth from someone else, unread.
         for i in 0..EVENTS_CHANNEL_CAPACITY + STREAM_BUFFER + 2 {
             service
-                .record(busy_user_id, i.to_string().into_bytes())
+                .record(input(busy_user_id, i.to_string().into_bytes()))
                 .await
                 .unwrap();
         }
-        let mine = service.record(user_id, b"mine".to_vec()).await.unwrap();
+        let mine = service
+            .record(input(user_id, b"mine".to_vec()))
+            .await
+            .unwrap();
 
         assert_eq!(stream.next().await.unwrap().unwrap(), mine);
         // Nobody streams the busy user's entries: no channel kept for them.
