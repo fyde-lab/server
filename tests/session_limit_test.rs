@@ -1,7 +1,8 @@
 //! End-to-end coverage of the per-plan session limit: a login on an account
 //! already at its limit opens no session and lists the open ones instead,
 //! and logging in again replacing one of them closes it — the device that
-//! held it is logged out on its next call — driven through `fyde-sdk`'s
+//! held it is logged out (by its next call, or its changelog stream's
+//! session check if that comes first) — driven through `fyde-sdk`'s
 //! public API against a real server (see `tests/common/mod.rs`).
 
 mod common;
@@ -112,9 +113,23 @@ async fn logging_in_past_the_session_limit_replaces_a_chosen_session() {
             .await
             .err()
             .context("upload from the replaced session should fail")?;
+        // The laptop's changelog stream re-checks its session every 15 s
+        // and, once the server rejects it, ends the session on the laptop
+        // (wiping its keys). If that already happened, the upload fails on
+        // the laptop itself, unable to encrypt without a master key, before
+        // reaching the server; otherwise the server rejects it.
+        let connected = laptop
+            .is_connected()
+            .await
+            .context("failed to check the laptop's session")?;
         ensure!(
-            err.code() == ErrorCode::SessionExpired,
+            err.code() == ErrorCode::SessionExpired
+                || (err.code() == ErrorCode::Encryption && !connected),
             "unexpected error from the replaced session: {err}"
+        );
+        ensure!(
+            !connected,
+            "the replaced session is still open on the laptop"
         );
 
         anyhow::Ok(())
