@@ -165,10 +165,19 @@ impl DefaultUsersService {
         self
     }
 
+    /// Locks the pending logins. A panic while the lock was held leaves the
+    /// map whole (every change to it is a single insert, remove or retain),
+    /// so a poisoned lock is recovered instead of failing every later login.
+    fn pending_logins(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingLogin>> {
+        self.pending_logins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Stores `login` under `login_id`, first dropping every expired
     /// pending login, then the oldest ones while the map is still full.
     fn add_pending_login(&self, login_id: String, login: PendingLogin) {
-        let mut pending = self.pending_logins.lock().unwrap();
+        let mut pending = self.pending_logins();
         let ttl = self.pending_login_ttl;
         pending.retain(|_, login| login.started_at.elapsed() < ttl);
         while pending.len() >= self.max_pending_logins {
@@ -186,7 +195,7 @@ impl DefaultUsersService {
     /// gone whatever happens next), or `None` if there's none or it has
     /// expired.
     fn take_pending_login(&self, login_id: &str) -> Option<PendingLogin> {
-        let login = self.pending_logins.lock().unwrap().remove(login_id)?;
+        let login = self.pending_logins().remove(login_id)?;
         (login.started_at.elapsed() < self.pending_login_ttl).then_some(login)
     }
 

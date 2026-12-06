@@ -576,7 +576,7 @@ fn anonymous_user() -> User {
         opaque_record: Vec::new(),
         encrypted_master_key: Vec::new(),
         total_size: 0,
-        language: "en".parse().expect("\"en\" is a well-formed BCP 47 tag"),
+        language: unic_langid::langid!("en"),
         created_at: std::time::UNIX_EPOCH,
         role: Role::User,
         account_id: Uuid::nil(),

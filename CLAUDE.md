@@ -10,13 +10,15 @@ for the protobuf definitions every client uses (`protos/`). Sibling checkouts: `
 cargo build                 # also compiles protos/ (tonic-prost-build in build.rs)
 cargo test [name]           # needs a reachable Postgres (see below)
 cargo fmt
-cargo clippy --all-targets -- -D warnings   # what CI runs
+cargo clippy --all-targets -- -D warnings   # what CI runs (also: cargo deny check, see deny.toml)
 cargo run                   # gRPC on 0.0.0.0:40051, admin MCP on 0.0.0.0:40052/mcp
 task lint-protos            # = cd protos && buf lint
 ```
 
 - Dev shell: `shell.nix` via direnv (`rustc`, `protoc`, `buf`, and the sdk's native build deps:
-  webkitgtk, BoringSSL's toolchain...). The tests' `fyde-sdk` dev-dependency is the sdk repo's
+  webkitgtk, BoringSSL's toolchain...). nixpkgs and rust-overlay are pinned by commit and hash in
+  `shell.nix`; the Rust version is `rust-toolchain.toml`'s (kept on `../sdk`'s), which `shell.nix`,
+  CI and the `Dockerfile` all use. The tests' `fyde-sdk` dev-dependency is the sdk repo's
   `master`, pinned to a commit in `Cargo.lock` (`cargo update -p fyde-sdk` to bump it); building it
   needs network access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
@@ -192,6 +194,8 @@ and constraint.
 **Errors.** Each domain has its own `thiserror` enum with a `Storage(String)` variant. Wrap
 with context: `UsersError::Storage(format!("failed to insert user: {err}"))`, not
 `err.to_string()`. Some `storage_err` helpers still take no context — don't copy that.
+`unwrap`/`expect` (and `dbg!`, `todo!`) are denied outside tests (`[lints.clippy]`); a real
+invariant gets a local `#[allow(.., reason = "..")]`.
 
 **Logging** (`tools/logging.rs`). Every RPC gets one span (`rpc{id, method, user_id,
 latency_ms}`) and one `rpc finished` line from the `TraceLayer` in `serve`; health checks are

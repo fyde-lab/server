@@ -1,0 +1,72 @@
+# cargo-deny (`cargo deny check`, run by CI's `deny` job): known
+# vulnerabilities, licenses, banned crates and where crates may come from.
+# Dev-dependencies (fyde-sdk and its tree, for tests/) are checked too.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec. Every entry in `ignore` needs a reason and an issue to remove it.
+yanked = "deny"
+ignore = [
+    # Only reachable from the tests/ suite (dev-dependencies), never from the
+    # fyde-server binary: `cargo tree -e normal -i <crate>` prints nothing.
+    # The fixes belong upstream (and in ../sdk, whose dependency they are);
+    # remove each entry once the lockfile no longer has the crate.
+    { id = "RUSTSEC-2026-0187", reason = "lopdf: dev-only, tests/ parses PDFs it built itself" },
+    { id = "RUSTSEC-2026-0367", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0368", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0369", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0429", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0545", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0546", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0547", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0548", reason = "zip via fyde-sdk's oar-ocr: dev-only, tests never extract archives" },
+    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite via fyde-sdk's sqlx-sqlite: dev-only; sqlx-sqlite 0.9.1, the latest, still requires libsqlite3-sys 0.37" },
+    # Reachable from the binary, but not exploitable here:
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via opaque-ke's elliptic-curve: used for NIST curves only; FydeCipherSuite is ristretto255 (curve25519-dalek). No 0.5 fix; needs opaque-ke on elliptic-curve 0.14" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek's AVX-512 backend is only compiled on nightly (`cfg(nightly)`); rust-toolchain.toml pins stable. Fixed in 5.x, which needs opaque-ke 5" },
+]
+
+[licenses]
+# Permissive licenses only, plus the weak-copyleft ones listed in
+# `exceptions` for the crates that need them.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[licenses.private]
+# fyde-server itself (`publish = false`) has no license field.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # rustls runs on `ring` everywhere (see Cargo.toml and ../sdk/CLAUDE.md):
+    # aws-lc-rs brings back a slow C build and a second crypto provider.
+    { crate = "aws-lc-rs", reason = "rustls must use ring" },
+    { crate = "aws-lc-sys", reason = "rustls must use ring" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# fyde-sdk, the tests/ suite's dev-dependency.
+allow-git = ["https://github.com/fyde-lab/sdk.git"]
