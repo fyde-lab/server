@@ -147,7 +147,14 @@ pub fn random_username() -> String {
 /// Builds a minimal, single-page PDF containing `text`, for tests that need
 /// real PDF bytes to upload (`Service::upload` only accepts `.pdf` files)
 /// and a transcript to extract. Mirrors `fyde-sdk`'s own
-/// `transcript::tests::build_pdf` fixture, which is private to that crate.
+/// `transcript::tests::build_pdf` fixture, which is private to that crate,
+/// but in 24pt rather than 48pt Courier (0.6 em a glyph), so a line of up to
+/// 34 characters fits on the page from x = 100.
+///
+/// The SDK reads the page's text layer only if it has at least 20 letters
+/// or digits; below that it treats the page as a scan and OCRs it, which
+/// needs the OCR model and reads only what's drawn on the page. A
+/// transcript a test checks must come from a `text` above that.
 pub fn build_pdf(text: &str) -> Vec<u8> {
     let mut doc = lopdf::Document::with_version("1.5");
 
@@ -167,7 +174,7 @@ pub fn build_pdf(text: &str) -> Vec<u8> {
     let content = Content {
         operations: vec![
             Operation::new("BT", vec![]),
-            Operation::new("Tf", vec!["F1".into(), 48.into()]),
+            Operation::new("Tf", vec!["F1".into(), 24.into()]),
             Operation::new("Td", vec![100.into(), 600.into()]),
             Operation::new("Tj", vec![Object::string_literal(text)]),
             Operation::new("ET", vec![]),

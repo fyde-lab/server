@@ -15,6 +15,11 @@ use uuid::Uuid;
 
 use common::{Scenario, TEST_PASSWORD, build_pdf, random_username, wait_for};
 
+/// The uploaded PDF's text: 26 letters, over the 20 the SDK needs to read a
+/// page's text layer rather than OCR it (see `build_pdf`), so the transcript
+/// never depends on the OCR model.
+const UPLOADED_TEXT: &str = "hello end-to-end test document";
+
 // `#[serial(e2e)]`: this suite must not run concurrently with any other
 // `tests/` suite — see CLAUDE.md's "must run serially" note under
 // Testing.
@@ -48,7 +53,7 @@ async fn document_lifecycle() {
 
     scenario
         .step("upload document", || async {
-            let file = common::write_temp_pdf("hello end-to-end test");
+            let file = common::write_temp_pdf(UPLOADED_TEXT);
             let id = scenario
                 .client
                 .documents()
@@ -70,7 +75,7 @@ async fn document_lifecycle() {
 
             ensure!(document.id() == id, "synced document has the wrong id");
             ensure!(
-                document.content() == build_pdf("hello end-to-end test").as_slice(),
+                document.content() == build_pdf(UPLOADED_TEXT).as_slice(),
                 "synced document content doesn't match what was uploaded"
             );
             ensure!(
@@ -78,10 +83,7 @@ async fn document_lifecycle() {
                 "unexpected content type"
             );
             ensure!(
-                document
-                    .metadata()
-                    .transcript()
-                    .contains("hello end-to-end test"),
+                document.metadata().transcript().contains(UPLOADED_TEXT),
                 "transcript missing the uploaded text"
             );
             *original_name.borrow_mut() = document.metadata().original_name().to_string();
@@ -208,7 +210,7 @@ async fn document_lifecycle() {
             .await;
 
             ensure!(
-                document.content() == build_pdf("hello end-to-end test").as_slice(),
+                document.content() == build_pdf(UPLOADED_TEXT).as_slice(),
                 "restored document content doesn't match the original upload"
             );
             ensure!(
