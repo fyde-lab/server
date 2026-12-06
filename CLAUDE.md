@@ -180,8 +180,11 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `CountSince` (unary, `count_since`) counts, scoped the same way, the entries a
   `ConsumeSince` from the same cursor would replay as of now, so a client can show its
   replay's progress; both parse the id with the handler's `parse_since`.
-  Entries aren't chained: clients order and dedupe them by a per-device sequence number
-  inside the encrypted content. `record` holds the user's `record_locks` lock until its entry
+  Entries aren't chained: each carries the session that recorded it (`session_id`, set by
+  `record` from the request's session, never client-supplied, returned by `ConsumeSince`), and
+  clients order and dedupe each session's entries by a sequence number inside the encrypted
+  content. That's why sessions are soft-deleted: an id is never reused and still names its
+  entries once closed (`admin::delete_user` deletes the entries before the sessions). `record` holds the user's `record_locks` lock until its entry
   is broadcast, so live entries go out in id order (a stream drops one at or before the last
   it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
   given and releases their size (`users::remove_from_total_size`) in one unit of work: only

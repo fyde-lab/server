@@ -6,6 +6,7 @@ mod storage_postgres;
 pub use grpc_handler::server;
 pub use models::{
     ChangelogEntry, ConsumeSince, CountSince, DeleteUserEntries, PruneEntries, PrunedEntries,
+    RecordEntry,
 };
 pub use service::DefaultService;
 pub use storage_postgres::PostgresChangelogStorage;
@@ -19,7 +20,6 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 use tokio_stream::Stream;
-use uuid::Uuid;
 
 use crate::tools::transactor::TransactorError;
 
@@ -58,7 +58,7 @@ pub trait Service: Send + Sync {
     /// [`ChangelogError::QuotaExceeded`], recording nothing, if storing
     /// `encrypted_content` would take the user's account over its plan's
     /// size limit.
-    async fn record(&self, user_id: Uuid, encrypted_content: Vec<u8>) -> Result<ChangelogEntry>;
+    async fn record(&self, input: RecordEntry) -> Result<ChangelogEntry>;
 
     /// Streams every entry `input.user_id` recorded with an id strictly
     /// greater than `input.since`, oldest first — so a client can resume from the id of the

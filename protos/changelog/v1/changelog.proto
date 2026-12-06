@@ -61,6 +61,13 @@ message ConsumeSinceResponse {
   string id = 1;
   // See RecordEventRequest.encrypted_content.
   bytes encrypted_content = 2;
+  // The id of the session that recorded the entry, set by the server from
+  // the `RecordEvent` call's session (never client-supplied). Clients order
+  // and dedupe entries per session, by a sequence number inside the
+  // encrypted content. Sessions are never reused, and still name their
+  // entries once closed. Empty only for entries recorded before the server
+  // kept it.
+  string session_id = 3;
 }
 
 message CountSinceRequest {
