@@ -89,6 +89,14 @@ pub struct RevokeUserSessions {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::SessionsService::delete_all_for_user`]. Not
+/// validated here: only reachable through `admin::AdminService`'s
+/// `delete_user`, which parses `user_id` from its request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUserSessions {
+    pub user_id: Uuid,
+}
+
 /// Input to [`super::SessionsService::revoke_admin_sessions_for_user`]. Not
 /// validated here: only reachable through `admin::AdminService`, which
 /// parses `user_id` from its request.

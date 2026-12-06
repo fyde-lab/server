@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    ListMyAccountSessions, ListUserSessions, NewSession, Result, RevokeAdminSessions,
-    RevokeSessionById, RevokeUserSessions, Session, SessionsError, SessionsService,
-    storage_postgres::SessionsStorage,
+    DeleteUserSessions, ListMyAccountSessions, ListUserSessions, NewSession, Result,
+    RevokeAdminSessions, RevokeSessionById, RevokeUserSessions, Session, SessionsError,
+    SessionsService, storage_postgres::SessionsStorage,
 };
 
 /// What the database keeps in place of a session's `token`: its SHA-256,
@@ -92,7 +92,7 @@ impl SessionsService for DefaultSessionsService {
     async fn revoke(&self, token: &str) -> Result<()> {
         if self
             .storage
-            .delete_by_token_digest(&token_digest(token))
+            .revoke_by_token_digest(&token_digest(token), self.clock_provider.now())
             .await?
         {
             Ok(())
@@ -106,7 +106,11 @@ impl SessionsService for DefaultSessionsService {
     }
 
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()> {
-        if self.storage.delete_by_id(input.session_id).await? {
+        if self
+            .storage
+            .revoke_by_id(input.session_id, self.clock_provider.now())
+            .await?
+        {
             Ok(())
         } else {
             Err(SessionsError::NotFound)
@@ -118,11 +122,19 @@ impl SessionsService for DefaultSessionsService {
     }
 
     async fn revoke_all_for_user(&self, input: RevokeUserSessions) -> Result<u64> {
-        self.storage.delete_by_user(input.user_id).await
+        self.storage
+            .revoke_by_user(input.user_id, self.clock_provider.now())
+            .await
     }
 
     async fn revoke_admin_sessions_for_user(&self, input: RevokeAdminSessions) -> Result<u64> {
-        self.storage.delete_admin_by_user(input.user_id).await
+        self.storage
+            .revoke_admin_by_user(input.user_id, self.clock_provider.now())
+            .await
+    }
+
+    async fn delete_all_for_user(&self, input: DeleteUserSessions) -> Result<u64> {
+        self.storage.purge_by_user(input.user_id).await
     }
 
     async fn count(&self) -> Result<u64> {
@@ -283,17 +295,19 @@ mod tests {
         let mut storage = MockSessionsStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let token_provider = MockTokenProvider::new();
-        let clock_provider = MockClockProvider::new();
+        let mut clock_provider = MockClockProvider::new();
 
         // Variables
         let session = FakeSession::new().build();
+        let now = crate::testing::random_past_time();
 
         // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
         storage
-            .expect_delete_by_token_digest()
-            .with(eq(token_digest(session.token())))
+            .expect_revoke_by_token_digest()
+            .with(eq(token_digest(session.token())), eq(now))
             .times(1)
-            .return_once(|_| Ok(true));
+            .return_once(|_, _| Ok(true));
 
         // Run
         DefaultSessionsService::new(
@@ -313,14 +327,16 @@ mod tests {
         let mut storage = MockSessionsStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let token_provider = MockTokenProvider::new();
-        let clock_provider = MockClockProvider::new();
+        let mut clock_provider = MockClockProvider::new();
+        let now = crate::testing::random_past_time();
 
         // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
         storage
-            .expect_delete_by_token_digest()
-            .with(eq(token_digest("nope")))
+            .expect_revoke_by_token_digest()
+            .with(eq(token_digest("nope")), eq(now))
             .times(1)
-            .return_once(|_| Ok(false));
+            .return_once(|_, _| Ok(false));
 
         // Run
         let err = DefaultSessionsService::new(
@@ -378,17 +394,19 @@ mod tests {
         let mut storage = MockSessionsStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let token_provider = MockTokenProvider::new();
-        let clock_provider = MockClockProvider::new();
+        let mut clock_provider = MockClockProvider::new();
 
         // Variables
         let session = FakeSession::new().build();
+        let now = crate::testing::random_past_time();
 
         // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
         storage
-            .expect_delete_by_id()
-            .with(eq(session.id()))
+            .expect_revoke_by_id()
+            .with(eq(session.id()), eq(now))
             .times(1)
-            .return_once(|_| Ok(true));
+            .return_once(|_, _| Ok(true));
 
         // Run
         DefaultSessionsService::new(
@@ -410,13 +428,17 @@ mod tests {
         let mut storage = MockSessionsStorage::new();
         let uuid_provider = MockUuidProvider::new();
         let token_provider = MockTokenProvider::new();
-        let clock_provider = MockClockProvider::new();
+        let mut clock_provider = MockClockProvider::new();
 
         // Mocks
-        storage
-            .expect_delete_by_id()
+        clock_provider
+            .expect_now()
             .times(1)
-            .return_once(|_| Ok(false));
+            .return_const(crate::testing::random_past_time());
+        storage
+            .expect_revoke_by_id()
+            .times(1)
+            .return_once(|_, _| Ok(false));
 
         // Run
         let err = DefaultSessionsService::new(
@@ -436,11 +458,18 @@ mod tests {
     }
 
     fn service(storage: MockSessionsStorage) -> DefaultSessionsService {
+        service_at(storage, MockClockProvider::new())
+    }
+
+    fn service_at(
+        storage: MockSessionsStorage,
+        clock_provider: MockClockProvider,
+    ) -> DefaultSessionsService {
         DefaultSessionsService::new(
             Arc::new(storage),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockTokenProvider::new()),
-            Arc::new(MockClockProvider::new()),
+            Arc::new(clock_provider),
         )
     }
 
@@ -478,17 +507,20 @@ mod tests {
     async fn revokes_every_session_of_a_user() {
         // Init
         let mut storage = MockSessionsStorage::new();
+        let mut clock_provider = MockClockProvider::new();
         let user_id = Uuid::now_v7();
+        let now = crate::testing::random_past_time();
 
         // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
         storage
-            .expect_delete_by_user()
-            .with(eq(user_id))
+            .expect_revoke_by_user()
+            .with(eq(user_id), eq(now))
             .times(1)
-            .return_once(|_| Ok(3));
+            .return_once(|_, _| Ok(3));
 
         // Run
-        let revoked = service(storage)
+        let revoked = service_at(storage, clock_provider)
             .revoke_all_for_user(RevokeUserSessions { user_id })
             .await
             .unwrap();
@@ -516,27 +548,48 @@ mod tests {
     async fn revokes_a_users_admin_sessions() {
         // Init
         let mut storage = MockSessionsStorage::new();
+        let mut clock_provider = MockClockProvider::new();
+        let user_id = Uuid::now_v7();
+        let now = crate::testing::random_past_time();
+
+        // Mocks
+        clock_provider.expect_now().times(1).return_const(now);
+        storage
+            .expect_revoke_admin_by_user()
+            .with(eq(user_id), eq(now))
+            .times(1)
+            .return_once(|_, _| Ok(2));
+
+        // Run
+        let revoked = service_at(storage, clock_provider)
+            .revoke_admin_sessions_for_user(RevokeAdminSessions { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(revoked, 2);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_users_sessions_purges_their_rows() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
         let user_id = Uuid::now_v7();
 
         // Mocks
         storage
-            .expect_delete_admin_by_user()
+            .expect_purge_by_user()
             .with(eq(user_id))
             .times(1)
-            .return_once(|_| Ok(2));
+            .return_once(|_| Ok(5));
 
         // Run
-        let revoked = DefaultSessionsService::new(
-            Arc::new(storage),
-            Arc::new(MockUuidProvider::new()),
-            Arc::new(MockTokenProvider::new()),
-            Arc::new(MockClockProvider::new()),
-        )
-        .revoke_admin_sessions_for_user(RevokeAdminSessions { user_id })
-        .await
-        .unwrap();
+        let deleted = service(storage)
+            .delete_all_for_user(DeleteUserSessions { user_id })
+            .await
+            .unwrap();
 
         // Asserts
-        assert_eq!(revoked, 2);
+        assert_eq!(deleted, 5);
     }
 }

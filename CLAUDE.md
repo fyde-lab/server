@@ -103,6 +103,11 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `token_digest`): `create` returns the token itself once, `fetch_by_token` hands back the one
   presented, and listed sessions carry the digest. Test fixtures inserting a session row must
   store `token_digest(token)`.
+  Sessions are soft-deleted: logout and every revocation set `revoked_at` and drop the
+  token's digest (a CHECK keeps the two together), keeping the row, so a session id is never
+  reused and stays a valid reference. Every read sees open sessions only (`revoked_at IS
+  NULL`). Rows are hard-deleted only with their user (`delete_all_for_user`, the last child
+  `admin::delete_user` removes).
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
   don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
   demotes an admin. No session expires, admin or not: it lasts until logout or revocation.
