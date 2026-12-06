@@ -170,6 +170,16 @@ pub struct FinishPasswordCheck {
     pub opaque_upload: Vec<u8>,
 }
 
+/// Input to [`super::UsersService::remove_from_total_size`]. Not validated:
+/// `delta_bytes` is never client-supplied — it's
+/// `changelog::DefaultService::prune`'s own sum of the sizes of the entries
+/// it just deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveFromTotalSize {
+    pub user_id: Uuid,
+    pub delta_bytes: u64,
+}
+
 /// Input to [`super::UsersService::start_change_password`]. `user_id` comes
 /// from the caller's already-authenticated session (see `tools::auth`), not
 /// a request field, so it isn't validated here.
@@ -466,10 +476,11 @@ pub struct User {
     /// The user's master key, encrypted client-side. Opaque to the server:
     /// stored and returned as-is, never inspected or decrypted here.
     pub(super) encrypted_master_key: Vec<u8>,
-    /// The total size, in bytes, of every changelog entry this user has
-    /// recorded. `0` at account creation, and kept in sync by
+    /// The total size, in bytes, of the changelog entries this user has
+    /// stored. `0` at account creation, and kept in sync by
     /// `changelog::DefaultService::record` adding each new entry's size as
-    /// it's recorded — never computed here from a `SUM` query.
+    /// it's recorded and `changelog::DefaultService::prune` removing what it
+    /// deletes — never computed here from a `SUM` query.
     pub(super) total_size: u64,
     /// The user's preferred interface language, given by the SDK at account
     /// creation.

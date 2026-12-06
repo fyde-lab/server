@@ -4,7 +4,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-use super::{ChangelogEntry, ChangelogError, ConsumeSince, CountSince, Service};
+use super::{ChangelogEntry, ChangelogError, ConsumeSince, CountSince, PruneEntries, Service};
 use crate::tools::auth;
 
 pub mod proto {
@@ -13,7 +13,7 @@ pub mod proto {
 
 use proto::{
     ConsumeSinceRequest, ConsumeSinceResponse, CountSinceRequest, CountSinceResponse,
-    RecordEventRequest, RecordEventResponse,
+    PruneEntriesRequest, PruneEntriesResponse, RecordEventRequest, RecordEventResponse,
     changelog_service_server::{ChangelogService as ChangelogServiceTrait, ChangelogServiceServer},
 };
 
@@ -46,10 +46,6 @@ impl ChangelogServiceTrait for GrpcService {
         match self.service.record(user_id, encrypted_content).await {
             Ok(entry) => Ok(Response::new(RecordEventResponse {
                 id: entry.id().to_string(),
-                previous_id: entry
-                    .previous_id()
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
             })),
             Err(ChangelogError::QuotaExceeded(message)) => Err(Status::resource_exhausted(message)),
             Err(ChangelogError::InvalidInput(message)) => Err(Status::invalid_argument(message)),
@@ -122,6 +118,34 @@ impl ChangelogServiceTrait for GrpcService {
 
         Ok(Response::new(CountSinceResponse { count }))
     }
+
+    /// Hard-deletes the authenticated user's entries among the requested
+    /// ids. See [`Service::prune`].
+    async fn prune_entries(
+        &self,
+        request: Request<PruneEntriesRequest>,
+    ) -> Result<Response<PruneEntriesResponse>, Status> {
+        let user_id = auth::session(&request)?.user_id();
+        let ids = request
+            .into_inner()
+            .ids
+            .iter()
+            .map(|id| Uuid::parse_str(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| Status::invalid_argument(format!("invalid id: {err}")))?;
+
+        match self.service.prune(PruneEntries { user_id, ids }).await {
+            Ok(pruned) => Ok(Response::new(PruneEntriesResponse {
+                pruned: pruned.count,
+                released_bytes: pruned.released_bytes,
+            })),
+            Err(ChangelogError::InvalidInput(message)) => Err(Status::invalid_argument(message)),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to prune changelog entries");
+                Err(Status::internal("failed to prune changelog entries"))
+            }
+        }
+    }
 }
 
 /// Parses a request's cursor: a canonical UUID string, or empty for "from
@@ -140,10 +164,6 @@ impl From<ChangelogEntry> for ConsumeSinceResponse {
         Self {
             id: entry.id().to_string(),
             encrypted_content: entry.encrypted_content().to_vec(),
-            previous_id: entry
-                .previous_id()
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
         }
     }
 }
@@ -170,6 +190,7 @@ mod tests {
         let storage = PostgresChangelogStorage::new(pool.clone());
         let mut users = MockUsersService::new();
         users.expect_add_to_total_size().returning(|_| Ok(()));
+        users.expect_remove_from_total_size().returning(|_| Ok(()));
         let sessions = DefaultSessionsService::new(
             Arc::new(PostgresSessionsStorage::new(pool.clone())),
             Arc::new(DefaultUuidProvider),
@@ -242,45 +263,6 @@ mod tests {
 
         assert_eq!(first_id.get_version_num(), 7);
         assert!(second_id > first_id);
-    }
-
-    #[tokio::test]
-    async fn record_event_chains_previous_id_per_user() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let mut first_request = Request::new(RecordEventRequest {
-            encrypted_content: b"one".to_vec(),
-        });
-        first_request.extensions_mut().insert(session.clone());
-        let first = grpc.record_event(first_request).await.unwrap().into_inner();
-
-        let mut second_request = Request::new(RecordEventRequest {
-            encrypted_content: b"two".to_vec(),
-        });
-        second_request.extensions_mut().insert(session.clone());
-        let second = grpc
-            .record_event(second_request)
-            .await
-            .unwrap()
-            .into_inner();
-
-        let other_session = FakeSession::new().build();
-        insert_user(&pool, other_session.user_id()).await;
-        let mut other_user_request = Request::new(RecordEventRequest {
-            encrypted_content: b"three".to_vec(),
-        });
-        other_user_request.extensions_mut().insert(other_session);
-        let other_user = grpc
-            .record_event(other_user_request)
-            .await
-            .unwrap()
-            .into_inner();
-
-        assert!(first.previous_id.is_empty());
-        assert_eq!(second.previous_id, first.id);
-        assert!(other_user.previous_id.is_empty());
     }
 
     /// A `ConsumeSince` request from `session`'s user, after `id`.
@@ -383,48 +365,6 @@ mod tests {
 
         let live = stream.next().await.unwrap().unwrap();
         assert_eq!(live.encrypted_content, b"two");
-    }
-
-    #[tokio::test]
-    async fn consume_since_chains_each_entry_to_the_same_users_previous_one() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        let user_id = session.user_id();
-        let other_user_id = Uuid::new_v4();
-        insert_user(&pool, user_id).await;
-        insert_user(&pool, other_user_id).await;
-        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
-        // Recorded in between: never what the caller's next entry chains to.
-        grpc.service
-            .record(other_user_id, b"theirs".to_vec())
-            .await
-            .unwrap();
-        grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
-
-        let mut stream = grpc
-            .consume_since(consume_request(&session, ""))
-            .await
-            .unwrap()
-            .into_inner();
-
-        let replayed_first = stream.next().await.unwrap().unwrap();
-        let replayed_second = stream.next().await.unwrap().unwrap();
-
-        assert!(replayed_first.previous_id.is_empty());
-        assert_eq!(replayed_second.previous_id, first.id().to_string());
-
-        // Live entries too.
-        grpc.service
-            .record(other_user_id, b"theirs, live".to_vec())
-            .await
-            .unwrap();
-        grpc.service
-            .record(user_id, b"three".to_vec())
-            .await
-            .unwrap();
-
-        let live = stream.next().await.unwrap().unwrap();
-        assert_eq!(live.previous_id, replayed_second.id);
     }
 
     /// The handler's side of a revoked session (see the service's tests for
@@ -554,6 +494,85 @@ mod tests {
         assert_eq!(count_after(String::new()).await, 3);
         assert_eq!(count_after(first.id().to_string()).await, 2);
         assert_eq!(count_after(last.id().to_string()).await, 0);
+    }
+
+    /// A `PruneEntries` request from `session`'s user, for `ids`.
+    fn prune_request(session: &Session, ids: &[String]) -> Request<PruneEntriesRequest> {
+        let mut request = Request::new(PruneEntriesRequest { ids: ids.to_vec() });
+        request.extensions_mut().insert(session.clone());
+        request
+    }
+
+    #[tokio::test]
+    async fn prune_entries_deletes_only_the_callers_named_entries() {
+        let (grpc, pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+        let user_id = session.user_id();
+        let other_user_id = Uuid::new_v4();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let first = grpc.service.record(user_id, b"one".to_vec()).await.unwrap();
+        let theirs = grpc
+            .service
+            .record(other_user_id, b"theirs".to_vec())
+            .await
+            .unwrap();
+        let kept = grpc.service.record(user_id, b"two".to_vec()).await.unwrap();
+
+        let response = grpc
+            .prune_entries(prune_request(
+                &session,
+                &[first.id().to_string(), theirs.id().to_string()],
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.pruned, 1);
+        assert_eq!(response.released_bytes, 3);
+        let mut stream = grpc
+            .consume_since(consume_request(&session, ""))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().id,
+            kept.id().to_string()
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM changelog")
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn prune_entries_rejects_a_malformed_id_or_no_id() {
+        let (grpc, _pool) = grpc_service().await;
+        let session = FakeSession::new().build();
+
+        for ids in [vec!["not-a-uuid".to_string()], Vec::new()] {
+            let status = grpc
+                .prune_entries(prune_request(&session, &ids))
+                .await
+                .unwrap_err();
+
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_entries_requires_a_session() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let status = grpc
+            .prune_entries(Request::new(PruneEntriesRequest {
+                ids: vec![Uuid::now_v7().to_string()],
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 
     /// The server's request timeout (`ServerLimits::request_timeout`)

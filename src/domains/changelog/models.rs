@@ -1,4 +1,5 @@
 use uuid::Uuid;
+use validator::Validate;
 
 /// The largest an entry's `encrypted_content` may be, in bytes: tonic's
 /// default limit on a decoded request (4 MiB), which a `RecordEvent`
@@ -32,14 +33,6 @@ pub struct ChangelogEntry {
     /// `DefaultService::record` from `encrypted_content.len()` when the
     /// entry is created, not supplied by the client.
     pub(super) size_byte: u64,
-    /// The id of the entry immediately preceding this one *for the same
-    /// user* (see `user_id`), or `None` if this is the first entry this
-    /// user ever recorded. Filled in by `DefaultService::record` from
-    /// `ChangelogStorage::latest_id_for_user`, not supplied by the client.
-    /// Lets a consumer detect a gap in that user's entries — a
-    /// `previous_id` that doesn't match the last entry id it saw for that
-    /// user means an entry was skipped.
-    pub(super) previous_id: Option<Uuid>,
 }
 
 impl ChangelogEntry {
@@ -56,10 +49,6 @@ impl ChangelogEntry {
 
     pub fn encrypted_content(&self) -> &[u8] {
         &self.encrypted_content
-    }
-
-    pub fn previous_id(&self) -> Option<Uuid> {
-        self.previous_id
     }
 }
 
@@ -104,6 +93,29 @@ pub struct DeleteUserEntries {
     pub user_id: Uuid,
 }
 
+/// The most ids one [`super::Service::prune`] call deletes.
+pub const MAX_PRUNED_IDS: u64 = 1000;
+
+/// Input to [`super::Service::prune`]. `user_id` comes from the caller's
+/// authenticated session (see `tools::auth`); `ids` is the request's,
+/// validated by the service.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct PruneEntries {
+    pub user_id: Uuid,
+    /// The entries to delete: 1 to [`MAX_PRUNED_IDS`] of them.
+    #[validate(length(min = 1, max = MAX_PRUNED_IDS))]
+    pub ids: Vec<Uuid>,
+}
+
+/// What a [`super::Service::prune`] call deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrunedEntries {
+    /// How many entries were deleted.
+    pub count: u64,
+    /// The size they took, released from the user's and its account's.
+    pub released_bytes: u64,
+}
+
 /// Builds a [`ChangelogEntry`] filled with random-but-plausible data,
 /// overridable field by field, for use in tests.
 #[cfg(test)]
@@ -122,7 +134,6 @@ impl FakeChangelogEntry {
                 user_id: Uuid::new_v4(),
                 encrypted_content,
                 size_byte,
-                previous_id: Some(Uuid::now_v7()),
             },
         }
     }
@@ -140,11 +151,6 @@ impl FakeChangelogEntry {
     pub(crate) fn with_encrypted_content(mut self, encrypted_content: Vec<u8>) -> Self {
         self.entry.size_byte = encrypted_content.len() as u64;
         self.entry.encrypted_content = encrypted_content;
-        self
-    }
-
-    pub(crate) fn with_previous_id(mut self, previous_id: Option<Uuid>) -> Self {
-        self.entry.previous_id = previous_id;
         self
     }
 
@@ -173,7 +179,6 @@ mod tests {
             .with_id(id)
             .with_user_id(user_id)
             .with_encrypted_content(vec![1, 2, 3])
-            .with_previous_id(None)
             .build();
 
         assert_eq!(
@@ -183,7 +188,6 @@ mod tests {
                 user_id,
                 encrypted_content: vec![1, 2, 3],
                 size_byte: 3,
-                previous_id: None,
             }
         );
     }

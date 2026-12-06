@@ -26,6 +26,14 @@ service ChangelogService {
   // changelog"; a malformed one fails with INVALID_ARGUMENT, as with
   // ConsumeSince.
   rpc CountSince(CountSinceRequest) returns (CountSinceResponse);
+
+  // Hard-deletes the signed-in user's entries named by `ids` (ids that
+  // aren't theirs, or no longer exist, are ignored), releasing the size
+  // they took on the account. Clients prune entries they've found dead
+  // (superseded or about a deleted subject): only they can read events.
+  // Fails with INVALID_ARGUMENT if `ids` is empty, holds more than 1000 ids
+  // or a malformed one.
+  rpc PruneEntries(PruneEntriesRequest) returns (PruneEntriesResponse);
 }
 
 message RecordEventRequest {
@@ -41,12 +49,6 @@ message RecordEventResponse {
   // they were recorded, so clients can rely on id order as chronological
   // order.
   string id = 1;
-  // Canonical string form of the id of the entry immediately preceding this
-  // one *for the same user*, or empty if this is the first entry that user
-  // ever recorded. Lets clients detect a gap in that user's entries (a
-  // previous_id that doesn't match the last entry id they saw for that
-  // user) meaning an entry was skipped.
-  string previous_id = 2;
 }
 
 message ConsumeSinceRequest {
@@ -59,8 +61,6 @@ message ConsumeSinceResponse {
   string id = 1;
   // See RecordEventRequest.encrypted_content.
   bytes encrypted_content = 2;
-  // See RecordEventResponse.previous_id.
-  string previous_id = 3;
 }
 
 message CountSinceRequest {
@@ -71,4 +71,16 @@ message CountSinceRequest {
 message CountSinceResponse {
   // How many of the signed-in user's entries come after the requested id.
   uint64 count = 1;
+}
+
+message PruneEntriesRequest {
+  // Canonical string forms of the ids of the entries to delete.
+  repeated string ids = 1;
+}
+
+message PruneEntriesResponse {
+  // How many entries were deleted.
+  uint64 pruned = 1;
+  // How many bytes of the account's size they released.
+  uint64 released_bytes = 2;
 }

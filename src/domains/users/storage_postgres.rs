@@ -64,6 +64,10 @@ pub trait UsersStorage: Send + Sync {
     /// Atomically adds `delta_bytes` to `user_id`'s `total_size`.
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 
+    /// Atomically subtracts `delta_bytes` from `user_id`'s `total_size`,
+    /// never going below `0`.
+    async fn remove_from_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
+
     /// Replaces `user_id`'s `opaque_record` and `encrypted_master_key` in
     /// place, leaving every other column untouched. Fails with
     /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
@@ -229,6 +233,22 @@ impl UsersStorage for PostgresUsersStorage {
             .execute(&mut *conn)
             .await
             .map_err(storage_err)?;
+
+        Ok(())
+    }
+
+    async fn remove_from_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
+        let mut conn = self.connection().await?;
+        sqlx::query("UPDATE users SET total_size = GREATEST(total_size - $1, 0) WHERE id = $2")
+            .bind(delta_bytes as i64)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!(
+                    "failed to remove {delta_bytes} bytes from user {user_id}'s total size: {err}"
+                ))
+            })?;
 
         Ok(())
     }
@@ -745,6 +765,36 @@ mod tests {
         assert_eq!(
             storage.fetch_recovery_key(user.id).await.unwrap(),
             Some(recovery_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_from_total_size_subtracts_without_going_below_zero() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        storage.add_to_total_size(user.id, 10).await.unwrap();
+
+        storage.remove_from_total_size(user.id, 4).await.unwrap();
+        assert_eq!(
+            storage
+                .fetch_by_username("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .total_size,
+            6
+        );
+
+        storage.remove_from_total_size(user.id, 100).await.unwrap();
+        assert_eq!(
+            storage
+                .fetch_by_username("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .total_size,
+            0
         );
     }
 

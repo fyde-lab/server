@@ -8,9 +8,10 @@ pub use models::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
     FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RevokeSession,
-    Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
-    StartPasswordCheck, StartRecovery, StartRegistration, User, UserSort, UsersPage, UsersStats,
+    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted,
+    RemoveFromTotalSize, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
+    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
+    UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -166,6 +167,14 @@ pub trait UsersService: Send + Sync {
     /// `changelog::DefaultService::record` before each new entry is
     /// recorded, never computed by summing changelog entries on read.
     async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()>;
+
+    /// Atomically subtracts `input.delta_bytes` from `input.user_id`'s
+    /// [`User::total_size`] and from its account's (see
+    /// `accounts::AccountsService::release_size`), neither going below `0`:
+    /// the reverse of [`Self::add_to_total_size`], called by
+    /// `changelog::DefaultService::prune` once it has deleted entries. Fails
+    /// with [`UsersError::NotFound`] if the user doesn't exist.
+    async fn remove_from_total_size(&self, input: RemoveFromTotalSize) -> Result<()>;
 
     /// Computes the server's registration response for `input.user_id`'s
     /// account from the client's serialized OPAQUE `RegistrationRequest`

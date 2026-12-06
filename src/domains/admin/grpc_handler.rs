@@ -1199,13 +1199,12 @@ mod tests {
         .unwrap();
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
-        for (id, previous_id) in [(first, None), (second, Some(first))] {
+        for id in [first, second] {
             sqlx::query(
-                "INSERT INTO changelog (id, user_id, encrypted_content, size_byte, previous_id) VALUES ($1, $2, 'x', 1, $3)",
+                "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, 'x', 1)",
             )
             .bind(id)
             .bind(user_id)
-            .bind(previous_id)
             .execute(&*database)
             .await
             .unwrap();
