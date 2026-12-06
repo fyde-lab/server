@@ -68,6 +68,9 @@ pub(crate) struct ServerLimits {
     /// gone out of coverage) don't hold a live tail open forever.
     pub(crate) keepalive_interval: Duration,
     pub(crate) keepalive_timeout: Duration,
+    /// How often `account_deletion`'s purge job erases the users marked
+    /// deleted.
+    pub(crate) purge_interval: Duration,
 }
 
 impl Default for ServerLimits {
@@ -78,6 +81,7 @@ impl Default for ServerLimits {
             max_concurrent_streams: 128,
             keepalive_interval: Duration::from_secs(30),
             keepalive_timeout: Duration::from_secs(10),
+            purge_interval: account_deletion::PURGE_INTERVAL,
         }
     }
 }
@@ -230,6 +234,10 @@ pub(crate) async fn serve_with_limits(
             attributes_service.clone(),
             transactor.clone(),
         ));
+
+    // Stopped when `serve` returns.
+    let _purge_job =
+        account_deletion::start_purge_job(account_deletion_service.clone(), limits.purge_interval);
 
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),

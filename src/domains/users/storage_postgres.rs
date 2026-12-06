@@ -44,7 +44,9 @@ pub trait UsersStorage: Send + Sync {
     /// [`UsersError::UsernameTaken`] if the username is already in use.
     async fn insert(&self, user: &User) -> Result<()>;
 
-    /// Fetches a user by username, or `None` if it doesn't exist.
+    /// Fetches a user by username, or `None` if it doesn't exist or is
+    /// marked deleted (see [`UsersStorage::mark_deleted`]): a marked user
+    /// can't sign in nor recover its account.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
     /// Whether a user's username equals `username` ignoring ASCII case.
@@ -101,6 +103,15 @@ pub trait UsersStorage: Send + Sync {
     /// actually deleted. Every row referencing it (sessions, scripts,
     /// changelog entries, ...) must already be gone.
     async fn delete(&self, user_id: Uuid) -> Result<bool>;
+
+    /// Marks `user_id` deleted as of `at`, keeping the first mark if it's
+    /// already marked. Fails with [`UsersError::NotFound`] if `user_id`
+    /// doesn't match a known account.
+    async fn mark_deleted(&self, user_id: Uuid, at: SystemTime) -> Result<()>;
+
+    /// Lists the ids of up to `limit` users marked deleted, earliest mark
+    /// first.
+    async fn list_deleted(&self, limit: u32) -> Result<Vec<Uuid>>;
 }
 
 /// A [`UsersStorage`] backed by a Postgres database.
@@ -157,7 +168,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE username = $1",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id, deleted_at FROM users WHERE username = $1 AND deleted_at IS NULL",
         )
         .bind(username)
         .fetch_optional(&mut *conn)
@@ -174,7 +185,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id FROM users WHERE id = $1",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id, deleted_at FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -343,7 +354,7 @@ impl UsersStorage for PostgresUsersStorage {
         };
         let mut list = QueryBuilder::new(
             "SELECT u.id, u.username, u.opaque_record, u.encrypted_master_key, u.total_size, \
-             u.language, u.created_at, u.role, u.account_id \
+             u.language, u.created_at, u.role, u.account_id, u.deleted_at \
              FROM users u JOIN accounts a ON a.id = u.account_id",
         );
         push_user_filters(&mut list, input);
@@ -403,6 +414,36 @@ impl UsersStorage for PostgresUsersStorage {
 
         Ok(result.rows_affected() > 0)
     }
+
+    async fn mark_deleted(&self, user_id: Uuid, at: SystemTime) -> Result<()> {
+        let at = to_unix_secs(at)?;
+        let mut conn = self.connection().await?;
+        let result =
+            sqlx::query("UPDATE users SET deleted_at = COALESCE(deleted_at, $1) WHERE id = $2")
+                .bind(at)
+                .bind(user_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(|err| {
+                    UsersError::Storage(format!("failed to mark user {user_id} deleted: {err}"))
+                })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn list_deleted(&self, limit: u32) -> Result<Vec<Uuid>> {
+        let mut conn = self.connection().await?;
+        sqlx::query_scalar(
+            "SELECT id FROM users WHERE deleted_at IS NOT NULL ORDER BY deleted_at, id LIMIT $1",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|err| UsersError::Storage(format!("failed to list deleted users: {err}")))
+    }
 }
 
 /// Appends `input`'s filters to `query` (over `users u` joined with
@@ -442,6 +483,10 @@ fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
         created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         role: role.parse().map_err(storage_err)?,
         account_id: row.try_get("account_id").map_err(storage_err)?,
+        deleted_at: row
+            .try_get::<Option<i64>, _>("deleted_at")
+            .map_err(storage_err)?
+            .map(from_unix_secs),
     })
 }
 
@@ -484,6 +529,7 @@ mod tests {
             created_at: from_unix_secs(1_700_000_000),
             role: Role::User,
             account_id,
+            deleted_at: None,
         }
     }
 
@@ -930,5 +976,92 @@ mod tests {
 
         assert_eq!(storage.fetch_by_id(user.id).await.unwrap(), None);
         assert!(!storage.delete(user.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_user_marked_deleted_is_hidden_by_username_but_not_by_id() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+
+        storage
+            .mark_deleted(user.id, from_unix_secs(1_800_000_000))
+            .await
+            .unwrap();
+
+        assert_eq!(storage.fetch_by_username("alice").await.unwrap(), None);
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched.deleted_at, Some(from_unix_secs(1_800_000_000)));
+        // The username stays taken until the user is erased.
+        assert!(
+            storage
+                .username_exists_ignoring_case("alice")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn marking_a_user_deleted_twice_keeps_the_first_mark() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+
+        storage
+            .mark_deleted(user.id, from_unix_secs(1_800_000_000))
+            .await
+            .unwrap();
+        storage
+            .mark_deleted(user.id, from_unix_secs(1_900_000_000))
+            .await
+            .unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched.deleted_at, Some(from_unix_secs(1_800_000_000)));
+    }
+
+    #[tokio::test]
+    async fn marking_an_unknown_user_deleted_fails_with_not_found() {
+        let (storage, _pool) = storage().await;
+
+        let err = storage
+            .mark_deleted(Uuid::now_v7(), from_unix_secs(1_800_000_000))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn lists_only_the_users_marked_deleted_earliest_first() {
+        let (storage, pool) = storage().await;
+        let kept = user(&pool, "alice").await;
+        let later = user(&pool, "bobby").await;
+        let earlier = user(&pool, "carol").await;
+        let third = user(&pool, "david").await;
+        for user in [&kept, &later, &earlier, &third] {
+            storage.insert(user).await.unwrap();
+        }
+        storage
+            .mark_deleted(later.id, from_unix_secs(1_800_000_100))
+            .await
+            .unwrap();
+        storage
+            .mark_deleted(earlier.id, from_unix_secs(1_800_000_000))
+            .await
+            .unwrap();
+        storage
+            .mark_deleted(third.id, from_unix_secs(1_800_000_200))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage.list_deleted(10).await.unwrap(),
+            vec![earlier.id, later.id, third.id]
+        );
+        assert_eq!(
+            storage.list_deleted(2).await.unwrap(),
+            vec![earlier.id, later.id]
+        );
     }
 }

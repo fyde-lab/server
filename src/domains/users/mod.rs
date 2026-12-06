@@ -7,10 +7,10 @@ pub use grpc_handler::server;
 pub use models::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
-    FinishRecovery, ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey,
-    RecoveryStarted, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
-    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
-    UserSort, UsersPage, UsersStats,
+    FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
+    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RevokeSession, Role,
+    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
+    StartPasswordCheck, StartRecovery, StartRegistration, User, UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -21,6 +21,7 @@ pub(crate) use models::FakeUser;
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
+use uuid::Uuid;
 
 use crate::domains::errors;
 use crate::domains::sessions::Session;
@@ -245,4 +246,16 @@ pub trait UsersService: Send + Sync {
     /// scripts, changelog entries) must be deleted first, by their own
     /// domains — see `admin::AdminService::delete_user`.
     async fn delete(&self, input: DeleteUser) -> Result<()>;
+
+    /// Marks `input.user_id` as having asked to delete its account: from
+    /// then on it can't sign in or recover its account (its username reads
+    /// as unknown) and `tools::auth` refuses its sessions, until
+    /// `account_deletion`'s purge job deletes it. A user marked already
+    /// keeps its first mark. Fails with [`UsersError::NotFound`] if the user
+    /// doesn't exist.
+    async fn mark_deleted(&self, input: MarkUserDeleted) -> Result<()>;
+
+    /// Lists the ids of up to `input.limit` users marked deleted, earliest
+    /// mark first.
+    async fn list_deleted(&self, input: ListDeletedUsers) -> Result<Vec<Uuid>>;
 }

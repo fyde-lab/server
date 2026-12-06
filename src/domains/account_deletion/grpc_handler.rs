@@ -96,7 +96,7 @@ impl AccountDeletionServiceTrait for GrpcService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::account_deletion::DefaultAccountDeletionService;
+    use crate::domains::account_deletion::{DefaultAccountDeletionService, PurgeDeletedAccounts};
     use crate::domains::accounts::{
         AccountsService, DefaultAccountsService, PostgresAccountsStorage,
     };
@@ -332,8 +332,18 @@ mod tests {
             .is_some()
     }
 
+    async fn user_by_id(harness: &Harness, session: &Session) -> Option<users::User> {
+        harness
+            .users
+            .fetch_by_id(users::FetchUserById {
+                user_id: session.user_id(),
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn deleting_ones_account_removes_the_user_and_signs_every_device_out() {
+    async fn deleting_ones_account_marks_it_then_the_purge_erases_it() {
         let harness = harness().await;
         let session = register(&harness, "alice", "correct horse").await;
 
@@ -341,7 +351,19 @@ mod tests {
             .await
             .unwrap();
 
+        // Marked: it can't sign in anymore, nothing is erased yet.
         assert!(!user_exists(&harness, "alice").await);
+        assert!(user_by_id(&harness, &session).await.unwrap().is_deleted());
+
+        let purged = harness
+            .grpc
+            .service
+            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .await
+            .unwrap();
+
+        assert_eq!(purged, 1);
+        assert!(user_by_id(&harness, &session).await.is_none());
         assert!(
             harness
                 .sessions

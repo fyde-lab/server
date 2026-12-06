@@ -25,12 +25,15 @@ service AccountDeletionService {
   // Second and final step: the client sends the OPAQUE credential
   // finalization proving knowledge of the password for the exchange
   // `deletion_id` names (single-use, consumed whatever the outcome), and the
-  // server deletes the account in one transaction: either everything is
-  // deleted or nothing is. Fails with PERMISSION_DENIED, deleting nothing,
-  // if the password doesn't check out or `deletion_id` is unknown, expired
-  // or another user's; with FAILED_PRECONDITION for an admin. Once it
-  // succeeds, the calling session is closed like every other one: the
-  // client wipes its local state.
+  // server marks the account deleted. From then on the account can't sign
+  // in or be recovered, and every session of it, the calling one included,
+  // is refused with UNAUTHENTICATED: each device wipes its local state. The
+  // server then erases everything listed above in the background, shortly
+  // after (each account in one transaction: all of it or nothing, retried
+  // until it's done); the username stays taken until then. Fails with
+  // PERMISSION_DENIED, marking nothing, if the password doesn't check out
+  // or `deletion_id` is unknown, expired or another user's; with
+  // FAILED_PRECONDITION for an admin.
   rpc FinishDeleteAccount(FinishDeleteAccountRequest) returns (FinishDeleteAccountResponse);
 }
 
