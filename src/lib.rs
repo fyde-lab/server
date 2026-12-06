@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tower_http::trace::TraceLayer;
 
+use domains::account_deletion::{self, DefaultAccountDeletionService};
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
 use domains::attributes::{self, DefaultAttributesService, PostgresAttributesStorage};
@@ -219,6 +220,17 @@ pub(crate) async fn serve_with_limits(
         scripts_service.clone(),
     ));
 
+    let account_deletion_service: Arc<dyn account_deletion::AccountDeletionService> =
+        Arc::new(DefaultAccountDeletionService::new(
+            users_service.clone(),
+            accounts_service.clone(),
+            sessions_service.clone(),
+            scripts_service.clone(),
+            changelog_service.clone(),
+            attributes_service.clone(),
+            transactor.clone(),
+        ));
+
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),
         accounts_service,
@@ -229,6 +241,7 @@ pub(crate) async fn serve_with_limits(
         changelog_service.clone(),
         attributes_service.clone(),
         reports_service.clone(),
+        account_deletion_service.clone(),
         audit_service.clone(),
         stats_service,
         transactor,
@@ -277,6 +290,7 @@ pub(crate) async fn serve_with_limits(
             sessions_service,
             errors_service,
         ))
+        .add_service(account_deletion::server(account_deletion_service))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
         .add_service(icons::server(icons_service))

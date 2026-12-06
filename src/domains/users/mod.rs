@@ -6,10 +6,11 @@ mod storage_postgres;
 pub use grpc_handler::server;
 pub use models::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
-    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery,
-    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted,
-    RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
-    StartLogin, StartRecovery, StartRegistration, User, UserSort, UsersPage, UsersStats,
+    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
+    FinishRecovery, ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey,
+    RecoveryStarted, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
+    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
+    UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -136,6 +137,24 @@ pub trait UsersService: Send + Sync {
     /// close in favor of the new session, atomically; it fails with
     /// [`UsersError::NotFound`] if it isn't one of the account's sessions.
     async fn finish_login(&self, input: FinishLogin) -> Result<LoginOutcome>;
+
+    /// First step of checking the password of `input.user_id`, already
+    /// signed in, before an action that needs it proven again (deleting the
+    /// account): an OPAQUE login exchange like `start_login`'s, for the
+    /// session's own user rather than a username field. Returns the
+    /// `login_id` correlating it with `finish_password_check`, and the
+    /// server's credential response. Its `login_id` can't finish a login,
+    /// so the check never opens a session. Fails with
+    /// [`UsersError::NotFound`] if `user_id` doesn't exist.
+    async fn start_password_check(&self, input: StartPasswordCheck) -> Result<(String, Vec<u8>)>;
+
+    /// Verifies the client's final OPAQUE message against the exchange
+    /// `input.login_id` names, which must be a `start_password_check` of
+    /// the same `input.user_id`. Single-use, like `finish_login`'s. Fails
+    /// with [`UsersError::InvalidCredentials`] if the `login_id` is unknown,
+    /// expired, another user's or a login's, or the password doesn't check
+    /// out. Writes nothing.
+    async fn finish_password_check(&self, input: FinishPasswordCheck) -> Result<()>;
 
     /// Atomically adds `input.delta_bytes` to `input.user_id`'s
     /// [`User::total_size`] and to its account's, after checking the

@@ -25,11 +25,11 @@ use crate::tools::uuid::UuidProvider;
 
 use super::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
-    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishRecovery,
-    ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey, RecoveryStarted,
-    Result, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
-    StartLogin, StartRecovery, StartRegistration, User, UsersError, UsersPage, UsersService,
-    UsersStats, storage_postgres::UsersStorage,
+    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
+    FinishRecovery, ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey,
+    RecoveryStarted, Result, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
+    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
+    UsersError, UsersPage, UsersService, UsersStats, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -83,6 +83,10 @@ fn recovery_verifier(recovery_auth_key: &[u8]) -> Vec<u8> {
 /// names its `login_id` first.
 struct PendingLogin {
     username: String,
+    /// The user a `start_password_check` was for, `None` for a
+    /// `start_login`: each `finish_*` only takes its own kind, so a password
+    /// check never opens a session.
+    password_check_of: Option<uuid::Uuid>,
     opaque_state: Vec<u8>,
     /// When `start_login` created it: a monotonic instant rather than the
     /// injected clock, since the entry only ever lives in this process's
@@ -391,6 +395,7 @@ impl UsersService for DefaultUsersService {
             login_id.clone(),
             PendingLogin {
                 username,
+                password_check_of: None,
                 opaque_state,
                 started_at: Instant::now(),
             },
@@ -411,6 +416,7 @@ impl UsersService for DefaultUsersService {
 
         let pending = self
             .take_pending_login(&login_id)
+            .filter(|pending| pending.password_check_of.is_none())
             .ok_or(UsersError::InvalidCredentials)?;
 
         self.opaque
@@ -546,6 +552,62 @@ impl UsersService for DefaultUsersService {
                 self.storage.add_to_total_size(user_id, delta_bytes).await
             })
             .await
+    }
+
+    async fn start_password_check(&self, input: StartPasswordCheck) -> Result<(String, Vec<u8>)> {
+        validate(self.errors_service.as_ref(), &input)?;
+        let StartPasswordCheck {
+            user_id,
+            opaque_request,
+        } = input;
+
+        let user = self
+            .storage
+            .fetch_by_id(user_id)
+            .await?
+            .ok_or(UsersError::NotFound)?;
+
+        let (response, opaque_state) = self
+            .opaque
+            .login_start(
+                user.username().as_bytes(),
+                Some(user.opaque_record()),
+                &opaque_request,
+            )
+            .map_err(|err| opaque_err("failed to start password check", "opaque_request", err))?;
+
+        let login_id = self.uuid_provider.generate().to_string();
+        self.add_pending_login(
+            login_id.clone(),
+            PendingLogin {
+                username: user.username().to_string(),
+                password_check_of: Some(user_id),
+                opaque_state,
+                started_at: Instant::now(),
+            },
+        );
+
+        Ok((login_id, response))
+    }
+
+    async fn finish_password_check(&self, input: FinishPasswordCheck) -> Result<()> {
+        validate(self.errors_service.as_ref(), &input)?;
+        let FinishPasswordCheck {
+            user_id,
+            login_id,
+            opaque_upload,
+        } = input;
+
+        // Only this user's own check: another user's (or a login's) can't
+        // vouch for this one.
+        let pending = self
+            .take_pending_login(&login_id)
+            .filter(|pending| pending.password_check_of == Some(user_id))
+            .ok_or(UsersError::InvalidCredentials)?;
+
+        self.opaque
+            .login_finish(&pending.opaque_state, &opaque_upload)
+            .map_err(|_| UsersError::InvalidCredentials)
     }
 
     async fn start_change_password(&self, input: StartChangePassword) -> Result<Vec<u8>> {
@@ -2513,6 +2575,173 @@ mod tests {
             .revoke_session(RevokeSession {
                 user_id,
                 session_id: target.id(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    /// A service set up for one `start_password_check` by `user`, whose
+    /// OPAQUE finish answers `finish_ok` (`None`: never reached).
+    fn password_check_service(user: &User, finish_ok: Option<bool>) -> DefaultUsersService {
+        let mut storage = MockUsersStorage::new();
+        let fetched = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(fetched)));
+        let mut uuid_provider = MockUuidProvider::new();
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+        let mut opaque = MockOpaqueServer::new();
+        let (username, record) = (user.username().to_string(), user.opaque_record().to_vec());
+        opaque
+            .expect_login_start()
+            .withf(move |name, stored, request| {
+                name == username.as_bytes()
+                    && *stored == Some(record.as_slice())
+                    && request == b"the-request"
+            })
+            .times(1)
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        if let Some(ok) = finish_ok {
+            opaque
+                .expect_login_finish()
+                .withf(|state, finalization| state == b"the-state" && finalization == b"the-upload")
+                .times(1)
+                .returning(move |_, _| {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(OpaqueError::InvalidLogin)
+                    }
+                });
+        }
+        // No session is ever opened or listed, and nothing written.
+        service(
+            storage,
+            uuid_provider,
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        )
+    }
+
+    async fn start_check(service: &DefaultUsersService, user: &User) -> String {
+        let (login_id, response) = service
+            .start_password_check(StartPasswordCheck {
+                user_id: user.id(),
+                opaque_request: b"the-request".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response, b"the-response");
+        login_id
+    }
+
+    async fn finish_check(
+        service: &DefaultUsersService,
+        user_id: Uuid,
+        login_id: String,
+    ) -> Result<()> {
+        service
+            .finish_password_check(FinishPasswordCheck {
+                user_id,
+                login_id,
+                opaque_upload: b"the-upload".to_vec(),
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_password_check_passes_with_the_right_password() {
+        let user = FakeUser::new().build();
+        let service = password_check_service(&user, Some(true));
+
+        let login_id = start_check(&service, &user).await;
+
+        finish_check(&service, user.id(), login_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_password_check_fails_with_the_wrong_password() {
+        let user = FakeUser::new().build();
+        let service = password_check_service(&user, Some(false));
+
+        let login_id = start_check(&service, &user).await;
+        let err = finish_check(&service, user.id(), login_id)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn a_password_check_cant_vouch_for_another_user() {
+        let user = FakeUser::new().build();
+        let service = password_check_service(&user, None);
+
+        let login_id = start_check(&service, &user).await;
+        let err = finish_check(&service, Uuid::now_v7(), login_id.clone())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+        // Consumed by the failed attempt: single-use, like a login's.
+        let err = finish_check(&service, user.id(), login_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn a_password_check_never_finishes_a_login() {
+        let user = FakeUser::new().build();
+        let service = password_check_service(&user, None);
+
+        let login_id = start_check(&service, &user).await;
+        let err = finish(&service, login_id).await.unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn a_login_never_finishes_a_password_check() {
+        let service = starting_service(PENDING_LOGIN_TTL, MAX_PENDING_LOGINS);
+
+        let login_id = start(&service).await;
+        let err = finish_check(&service, Uuid::now_v7(), login_id)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
+    async fn a_password_check_of_an_unknown_user_fails_with_not_found() {
+        let mut storage = MockUsersStorage::new();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+        let service = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        );
+
+        let err = service
+            .start_password_check(StartPasswordCheck {
+                user_id: Uuid::now_v7(),
+                opaque_request: b"the-request".to_vec(),
             })
             .await
             .unwrap_err();

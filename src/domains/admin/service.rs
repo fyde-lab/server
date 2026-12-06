@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
+use crate::domains::account_deletion::{self, AccountDeletionError, AccountDeletionService};
 use crate::domains::accounts::{self, AccountsError, AccountsPage, AccountsService};
 use crate::domains::attributes::{self, Attribute, AttributesError, AttributesService};
 use crate::domains::audit::{self, AuditEventsPage, AuditService};
@@ -74,6 +75,7 @@ pub struct DefaultAdminService {
     changelog: Arc<dyn changelog::Service>,
     attributes: Arc<dyn AttributesService>,
     reports: Arc<dyn ReportsService>,
+    account_deletion: Arc<dyn AccountDeletionService>,
     audit: Arc<dyn AuditService>,
     stats: Arc<dyn StatsService>,
     transactor: Arc<dyn Transactor>,
@@ -91,6 +93,7 @@ impl DefaultAdminService {
         changelog: Arc<dyn changelog::Service>,
         attributes: Arc<dyn AttributesService>,
         reports: Arc<dyn ReportsService>,
+        account_deletion: Arc<dyn AccountDeletionService>,
         audit: Arc<dyn AuditService>,
         stats: Arc<dyn StatsService>,
         transactor: Arc<dyn Transactor>,
@@ -105,6 +108,7 @@ impl DefaultAdminService {
             changelog,
             attributes,
             reports,
+            account_deletion,
             audit,
             stats,
             transactor,
@@ -315,86 +319,16 @@ impl AdminService for DefaultAdminService {
             ));
         }
 
-        // Everything goes in one unit of work, so a failure partway through
-        // never leaves a user that can't log in anymore but still holds
-        // half its data. Children first: every table below references
-        // `users`.
-        self.transactor
-            .transaction(async {
-                let user = self.fetch_user(user_id).await?;
-                let account_id = user.account_id();
-
-                self.scripts
-                    .delete_all_for_user(scripts::DeleteUserScripts { user_id })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to delete the scripts of user {user_id}"
-                    )))?;
-                self.changelog
-                    .delete_all_for_user(changelog::DeleteUserEntries { user_id })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to delete the changelog entries of user {user_id}"
-                    )))?;
-                self.attributes
-                    .delete_all_for_user(attributes::DeleteUserAttributes { user_id })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to delete the attributes of user {user_id}"
-                    )))?;
-                // Last of the children: sessions are soft-deleted, so rows
-                // elsewhere may still name one (revoked or not), and their
-                // rows go only with their user.
-                self.sessions
-                    .delete_all_for_user(sessions::DeleteUserSessions { user_id })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to delete the sessions of user {user_id}"
-                    )))?;
-                self.users
-                    .delete(users::DeleteUser { user_id })
-                    .await
-                    .map_err(|err| match err {
-                        UsersError::NotFound => user_not_found(),
-                        err => {
-                            AdminError::Storage(format!("failed to delete user {user_id}: {err}"))
-                        }
-                    })?;
-
-                // What the user stored no longer counts against its
-                // account, in case the account outlives it.
-                self.accounts
-                    .release_size(accounts::ReleaseSize {
-                        account_id,
-                        delta_bytes: user.total_size(),
-                    })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to release user {user_id}'s size from account {account_id}"
-                    )))?;
-
-                // Nested, so the failed `DELETE` an account that still has
-                // users makes only rolls back to its own savepoint, rather
-                // than aborting the whole unit of work. Every account has a
-                // single user today, so this always deletes it. If another
-                // user ever kept it alive, it would keep pointing at the
-                // deleted user as its principal.
-                let deleted = self
-                    .transactor
-                    .transaction(async {
-                        self.accounts
-                            .delete(accounts::DeleteAccount { account_id })
-                            .await
-                    })
-                    .await;
-                match deleted {
-                    Ok(()) | Err(AccountsError::HasUsers) => Ok(()),
-                    Err(err) => Err(AdminError::Storage(format!(
-                        "failed to delete account {account_id}: {err}"
-                    ))),
-                }
-            })
+        // The deletion itself (everything the user holds, in one unit of
+        // work) is `account_deletion`'s, shared with users deleting their
+        // own account.
+        self.account_deletion
+            .delete_user(account_deletion::DeleteUserData { user_id })
             .await
+            .map_err(|err| match err {
+                AccountDeletionError::NotFound => user_not_found(),
+                err => AdminError::Storage(format!("failed to delete user {user_id}: {err}")),
+            })
     }
 
     async fn list_plans(&self) -> Result<Vec<Plan>> {
@@ -849,6 +783,7 @@ impl AdminService for DefaultAdminService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::account_deletion::MockAccountDeletionService;
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::attributes::MockAttributesService;
     use crate::domains::audit::{FakeAuditEvent, MockAuditService};
@@ -876,6 +811,7 @@ mod tests {
         changelog: MockChangelogService,
         attributes: MockAttributesService,
         reports: MockReportsService,
+        account_deletion: MockAccountDeletionService,
         audit: MockAuditService,
         stats: MockStatsService,
     }
@@ -892,6 +828,7 @@ mod tests {
                 changelog: MockChangelogService::new(),
                 attributes: MockAttributesService::new(),
                 reports: MockReportsService::new(),
+                account_deletion: MockAccountDeletionService::new(),
                 audit: MockAuditService::new(),
                 stats: MockStatsService::new(),
             }
@@ -908,6 +845,7 @@ mod tests {
                 Arc::new(self.changelog),
                 Arc::new(self.attributes),
                 Arc::new(self.reports),
+                Arc::new(self.account_deletion),
                 Arc::new(self.audit),
                 Arc::new(self.stats),
                 transactor,
@@ -1328,169 +1266,48 @@ mod tests {
         assert!(matches!(err, AdminError::NotFound(_)));
     }
 
-    /// Sets up every step of deleting `user` up to (and including) deleting
-    /// the user row itself and releasing its size from its account.
-    fn expect_user_deletion(mocks: &mut Mocks, user: &User) {
-        let user_id = user.id();
-        expect_user(&mut mocks.users, user);
-        mocks
-            .scripts
-            .expect_delete_all_for_user()
-            .with(eq(scripts::DeleteUserScripts { user_id }))
-            .times(1)
-            .return_once(|_| Ok(1));
-        mocks
-            .changelog
-            .expect_delete_all_for_user()
-            .with(eq(changelog::DeleteUserEntries { user_id }))
-            .times(1)
-            .return_once(|_| Ok(12));
-        mocks
-            .attributes
-            .expect_delete_all_for_user()
-            .with(eq(attributes::DeleteUserAttributes { user_id }))
-            .times(1)
-            .return_once(|_| Ok(3));
-        mocks
-            .sessions
-            .expect_delete_all_for_user()
-            .with(eq(sessions::DeleteUserSessions { user_id }))
-            .times(1)
-            .return_once(|_| Ok(2));
-        mocks
-            .users
-            .expect_delete()
-            .with(eq(users::DeleteUser { user_id }))
-            .times(1)
-            .return_once(|_| Ok(()));
-        mocks
-            .accounts
-            .expect_release_size()
-            .with(eq(accounts::ReleaseSize {
-                account_id: user.account_id(),
-                delta_bytes: user.total_size(),
-            }))
-            .times(1)
-            .return_once(|_| Ok(()));
-    }
-
     #[tokio::test]
-    async fn deletes_a_user_everything_it_owns_and_its_account_in_one_unit_of_work() {
+    async fn deleting_a_user_deletes_it_through_account_deletion() {
         // Init
         let mut mocks = Mocks::new();
-        let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let user = FakeUser::new().with_total_size(1024).build();
+        let user_id = Uuid::now_v7();
 
         // Mocks
-        expect_user_deletion(&mut mocks, &user);
         mocks
-            .accounts
-            .expect_delete()
-            .with(eq(accounts::DeleteAccount {
-                account_id: user.account_id(),
-            }))
+            .account_deletion
+            .expect_delete_user()
+            .with(eq(account_deletion::DeleteUserData { user_id }))
             .times(1)
             .return_once(|_| Ok(()));
 
         // Run
         mocks
-            .service(transactor.clone())
+            .service(Arc::new(FakeTransactor::new()))
             .delete_user(DeleteUser {
                 actor_id: Uuid::now_v7(),
-                user_id: user.id(),
+                user_id,
             })
             .await
             .unwrap();
-
-        // Asserts: the account deletion's savepoint, then the whole unit.
-        assert_eq!(transactor.commits(), 2);
-        assert_eq!(transactor.rollbacks(), 0);
-    }
-
-    #[tokio::test]
-    async fn deleting_a_user_keeps_an_account_another_user_still_belongs_to() {
-        // Init
-        let mut mocks = Mocks::new();
-        let transactor = Arc::new(FakeTransactor::new());
-
-        // Variables
-        let user = FakeUser::new().build();
-
-        // Mocks
-        expect_user_deletion(&mut mocks, &user);
-        mocks
-            .accounts
-            .expect_delete()
-            .times(1)
-            .return_once(|_| Err(AccountsError::HasUsers));
-
-        // Run
-        mocks
-            .service(transactor.clone())
-            .delete_user(DeleteUser {
-                actor_id: Uuid::now_v7(),
-                user_id: user.id(),
-            })
-            .await
-            .unwrap();
-
-        // Asserts: only the account deletion's savepoint is rolled back.
-        assert_eq!(transactor.rollbacks(), 1);
-        assert_eq!(transactor.commits(), 1);
-    }
-
-    #[tokio::test]
-    async fn deleting_a_user_rolls_everything_back_if_a_step_fails() {
-        // Init
-        let mut mocks = Mocks::new();
-        let transactor = Arc::new(FakeTransactor::new());
-
-        // Variables
-        let user = FakeUser::new().build();
-
-        // Mocks
-        expect_user(&mut mocks.users, &user);
-        mocks
-            .scripts
-            .expect_delete_all_for_user()
-            .times(1)
-            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
-        // No further expectations: nothing after the failure must run.
-
-        // Run
-        let err = mocks
-            .service(transactor.clone())
-            .delete_user(DeleteUser {
-                actor_id: Uuid::now_v7(),
-                user_id: user.id(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::Storage(_)));
-        assert_eq!(transactor.rollbacks(), 1);
-        assert_eq!(transactor.commits(), 0);
     }
 
     #[tokio::test]
     async fn deleting_an_unknown_user_fails_with_not_found() {
         // Init
         let mut mocks = Mocks::new();
-        let transactor = Arc::new(FakeTransactor::new());
 
         // Mocks
         mocks
-            .users
-            .expect_fetch_by_id()
+            .account_deletion
+            .expect_delete_user()
             .times(1)
-            .return_once(|_| Ok(None));
+            .return_once(|_| Err(AccountDeletionError::NotFound));
 
         // Run
         let err = mocks
-            .service(transactor.clone())
+            .service(Arc::new(FakeTransactor::new()))
             .delete_user(DeleteUser {
                 actor_id: Uuid::now_v7(),
                 user_id: Uuid::now_v7(),
@@ -1500,7 +1317,6 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AdminError::NotFound(_)));
-        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]

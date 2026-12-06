@@ -18,6 +18,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::compile_protos(proto_dir.join("attributes/v1/attributes.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("icons/v1/icons.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("reports/v1/reports.proto"))?;
+    tonic_prost_build::compile_protos(
+        proto_dir.join("account_deletion/v1/account_deletion.proto"),
+    )?;
 
     Ok(())
 }
