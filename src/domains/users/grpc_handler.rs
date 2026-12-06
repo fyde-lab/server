@@ -1086,10 +1086,11 @@ mod tests {
             .unwrap();
         assert_eq!(session.name(), "Bob's phone");
         // Admin's session plus bob's new one.
-        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
-            .fetch_one(&*pool)
-            .await
-            .unwrap();
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL")
+                .fetch_one(&*pool)
+                .await
+                .unwrap();
         assert_eq!(sessions, 2);
     }
 
@@ -1446,7 +1447,7 @@ mod tests {
         grpc.finish_change_password(finish_request).await.unwrap();
 
         let remaining: Vec<uuid::Uuid> =
-            sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = $1")
+            sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = $1 AND revoked_at IS NULL")
                 .bind(user_id)
                 .fetch_all(&*pool)
                 .await

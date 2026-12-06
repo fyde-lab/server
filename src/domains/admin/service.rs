@@ -304,12 +304,6 @@ impl AdminService for DefaultAdminService {
                 let user = self.fetch_user(user_id).await?;
                 let account_id = user.account_id();
 
-                self.sessions
-                    .revoke_all_for_user(sessions::RevokeUserSessions { user_id })
-                    .await
-                    .map_err(storage_err(format!(
-                        "failed to revoke the sessions of user {user_id}"
-                    )))?;
                 self.scripts
                     .delete_all_for_user(scripts::DeleteUserScripts { user_id })
                     .await
@@ -327,6 +321,15 @@ impl AdminService for DefaultAdminService {
                     .await
                     .map_err(storage_err(format!(
                         "failed to delete the attributes of user {user_id}"
+                    )))?;
+                // Last of the children: sessions are soft-deleted, so rows
+                // elsewhere may still name one (revoked or not), and their
+                // rows go only with their user.
+                self.sessions
+                    .delete_all_for_user(sessions::DeleteUserSessions { user_id })
+                    .await
+                    .map_err(storage_err(format!(
+                        "failed to delete the sessions of user {user_id}"
                     )))?;
                 self.users
                     .delete(users::DeleteUser { user_id })
@@ -1072,12 +1075,6 @@ mod tests {
         let user_id = user.id();
         expect_user(&mut mocks.users, user);
         mocks
-            .sessions
-            .expect_revoke_all_for_user()
-            .with(eq(sessions::RevokeUserSessions { user_id }))
-            .times(1)
-            .return_once(|_| Ok(2));
-        mocks
             .scripts
             .expect_delete_all_for_user()
             .with(eq(scripts::DeleteUserScripts { user_id }))
@@ -1095,6 +1092,12 @@ mod tests {
             .with(eq(attributes::DeleteUserAttributes { user_id }))
             .times(1)
             .return_once(|_| Ok(3));
+        mocks
+            .sessions
+            .expect_delete_all_for_user()
+            .with(eq(sessions::DeleteUserSessions { user_id }))
+            .times(1)
+            .return_once(|_| Ok(2));
         mocks
             .users
             .expect_delete()
@@ -1190,11 +1193,6 @@ mod tests {
 
         // Mocks
         expect_user(&mut mocks.users, &user);
-        mocks
-            .sessions
-            .expect_revoke_all_for_user()
-            .times(1)
-            .return_once(|_| Ok(0));
         mocks
             .scripts
             .expect_delete_all_for_user()

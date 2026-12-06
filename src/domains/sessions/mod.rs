@@ -5,8 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeSession;
 pub use models::{
-    ListMyAccountSessions, ListUserSessions, NewSession, RevokeAdminSessions, RevokeSessionById,
-    RevokeUserSessions, Session,
+    DeleteUserSessions, ListMyAccountSessions, ListUserSessions, NewSession, RevokeAdminSessions,
+    RevokeSessionById, RevokeUserSessions, Session,
 };
 pub use service::DefaultSessionsService;
 #[cfg(test)]
@@ -30,6 +30,11 @@ pub type Result<T> = std::result::Result<T, SessionsError>;
 /// Manages device sessions: creating them at login, authenticating requests
 /// by token, and revoking them at logout.
 ///
+/// Sessions are soft-deleted: a revoked session keeps its row (its id is
+/// never reused and stays a valid reference), but not its token, and is
+/// left out of every read. Rows go away only with their user
+/// ([`SessionsService::delete_all_for_user`]).
+///
 /// Not exposed as its own gRPC service: exposing `create`/`revoke` directly
 /// would let any caller mint or drop a session for an arbitrary user without
 /// proving their identity first. Instead, other code (e.g. `users` at
@@ -46,28 +51,33 @@ pub trait SessionsService: Send + Sync {
     /// (e.g. it was revoked).
     async fn fetch_by_token(&self, token: &str) -> Result<Option<Session>>;
 
-    /// Revokes (logs out) the session matching `token`. Fails with
-    /// [`SessionsError::NotFound`] if it doesn't exist.
+    /// Revokes (logs out) the open session matching `token`. Fails with
+    /// [`SessionsError::NotFound`] if there's none.
     async fn revoke(&self, token: &str) -> Result<()>;
 
     /// Lists every open session of every user of the account the
     /// authenticated `input.user_id` belongs to, oldest first.
     async fn list_my_account(&self, input: ListMyAccountSessions) -> Result<Vec<Session>>;
 
-    /// Revokes the session identified by `input.session_id`. Fails with
-    /// [`SessionsError::NotFound`] if it doesn't exist.
+    /// Revokes the open session identified by `input.session_id`. Fails
+    /// with [`SessionsError::NotFound`] if there's none.
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()>;
 
     /// Lists every open session of `input.user_id`, oldest first.
     async fn list_by_user(&self, input: ListUserSessions) -> Result<Vec<Session>>;
 
-    /// Revokes every session of `input.user_id`, returning how many were
-    /// revoked (possibly none).
+    /// Revokes every open session of `input.user_id`, returning how many
+    /// were revoked (possibly none).
     async fn revoke_all_for_user(&self, input: RevokeUserSessions) -> Result<u64>;
 
     /// Revokes every admin session (see [`Session::is_admin`]) of
     /// `input.user_id`, returning how many were revoked (possibly none).
     async fn revoke_admin_sessions_for_user(&self, input: RevokeAdminSessions) -> Result<u64>;
+
+    /// Deletes every session of `input.user_id`, revoked ones included,
+    /// returning how many were deleted. Only for deleting the user, once
+    /// every row referencing their sessions is gone.
+    async fn delete_all_for_user(&self, input: DeleteUserSessions) -> Result<u64>;
 
     /// Counts every open session, across every user.
     async fn count(&self) -> Result<u64>;

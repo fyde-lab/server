@@ -31,6 +31,10 @@ fn from_unix_secs(secs: i64) -> SystemTime {
 
 /// Low-level persistence operations for sessions, independent of any
 /// business logic (token/id generation, ...).
+///
+/// Sessions are soft-deleted: revoking one keeps its row, with `revoked_at`
+/// set and its token's digest dropped. Every read but the purge sees open
+/// sessions only.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait SessionsStorage: Send + Sync {
@@ -38,32 +42,38 @@ pub trait SessionsStorage: Send + Sync {
     /// token's digest.
     async fn insert(&self, session: &Session) -> Result<()>;
 
-    /// Fetches the session whose token has `digest` (see
-    /// [`super::token_digest`]), or `None` if it doesn't exist. The
-    /// returned session's `token` is that digest.
+    /// Fetches the open session whose token has `digest` (see
+    /// [`super::token_digest`]), or `None` if there's none. The returned
+    /// session's `token` is that digest.
     async fn fetch_by_token_digest(&self, digest: &str) -> Result<Option<Session>>;
 
-    /// Deletes the session whose token has `digest`, returning whether a session was
-    /// actually deleted.
-    async fn delete_by_token_digest(&self, digest: &str) -> Result<bool>;
+    /// Revokes, as of `at`, the open session whose token has `digest`,
+    /// returning whether one was.
+    async fn revoke_by_token_digest(&self, digest: &str, at: SystemTime) -> Result<bool>;
 
-    /// Lists every session of every user of the account `user_id` belongs
-    /// to, oldest first.
+    /// Lists every open session of every user of the account `user_id`
+    /// belongs to, oldest first.
     async fn list_by_user_account(&self, user_id: Uuid) -> Result<Vec<Session>>;
 
-    /// Deletes the session matching `id`, returning whether a session was
-    /// actually deleted.
-    async fn delete_by_id(&self, id: Uuid) -> Result<bool>;
+    /// Revokes, as of `at`, the open session matching `id`, returning
+    /// whether one was.
+    async fn revoke_by_id(&self, id: Uuid, at: SystemTime) -> Result<bool>;
 
-    /// Lists every session of `user_id`, oldest first.
+    /// Lists every open session of `user_id`, oldest first.
     async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<Session>>;
 
-    /// Deletes every session of `user_id`, returning how many were deleted.
-    async fn delete_by_user(&self, user_id: Uuid) -> Result<u64>;
+    /// Revokes, as of `at`, every open session of `user_id`, returning how
+    /// many were.
+    async fn revoke_by_user(&self, user_id: Uuid, at: SystemTime) -> Result<u64>;
 
-    /// Deletes every admin session of `user_id`, returning how many were
-    /// deleted.
-    async fn delete_admin_by_user(&self, user_id: Uuid) -> Result<u64>;
+    /// Revokes, as of `at`, every open admin session of `user_id`,
+    /// returning how many were.
+    async fn revoke_admin_by_user(&self, user_id: Uuid, at: SystemTime) -> Result<u64>;
+
+    /// Hard-deletes every session of `user_id`, revoked ones included,
+    /// returning how many rows were deleted. Only for deleting the user:
+    /// every row referencing them must already be gone.
+    async fn purge_by_user(&self, user_id: Uuid) -> Result<u64>;
 
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
@@ -114,7 +124,8 @@ impl SessionsStorage for PostgresSessionsStorage {
     async fn fetch_by_token_digest(&self, digest: &str) -> Result<Option<Session>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions WHERE token_digest = $1",
+            "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions \
+             WHERE token_digest = $1 AND revoked_at IS NULL",
         )
         .bind(digest)
         .fetch_optional(&mut *conn)
@@ -128,13 +139,19 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(Some(row_to_session(row)?))
     }
 
-    async fn delete_by_token_digest(&self, digest: &str) -> Result<bool> {
+    async fn revoke_by_token_digest(&self, digest: &str, at: SystemTime) -> Result<bool> {
         let mut conn = self.connection().await?;
-        let result = sqlx::query("DELETE FROM sessions WHERE token_digest = $1")
-            .bind(digest)
-            .execute(&mut *conn)
-            .await
-            .map_err(storage_err)?;
+        let result = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, token_digest = NULL \
+             WHERE token_digest = $1 AND revoked_at IS NULL",
+        )
+        .bind(digest)
+        .bind(to_unix_secs(at)?)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!("failed to revoke a session by token: {err}"))
+        })?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -147,6 +164,7 @@ impl SessionsStorage for PostgresSessionsStorage {
             "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at, s.admin FROM sessions s \
              JOIN users u ON u.id = s.user_id \
              WHERE u.account_id = (SELECT account_id FROM users WHERE id = $1) \
+             AND s.revoked_at IS NULL \
              ORDER BY s.created_at, s.id",
         )
         .bind(user_id)
@@ -161,13 +179,17 @@ impl SessionsStorage for PostgresSessionsStorage {
         rows.into_iter().map(row_to_session).collect()
     }
 
-    async fn delete_by_id(&self, id: Uuid) -> Result<bool> {
+    async fn revoke_by_id(&self, id: Uuid, at: SystemTime) -> Result<bool> {
         let mut conn = self.connection().await?;
-        let result = sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| SessionsError::Storage(format!("failed to delete session: {err}")))?;
+        let result = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, token_digest = NULL \
+             WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(to_unix_secs(at)?)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| SessionsError::Storage(format!("failed to revoke session {id}: {err}")))?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -177,7 +199,7 @@ impl SessionsStorage for PostgresSessionsStorage {
         // `id` breaks ties, as in `list_by_user_account`.
         let rows = sqlx::query(
             "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions \
-             WHERE user_id = $1 ORDER BY created_at, id",
+             WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at, id",
         )
         .bind(user_id)
         .fetch_all(&mut *conn)
@@ -189,7 +211,45 @@ impl SessionsStorage for PostgresSessionsStorage {
         rows.into_iter().map(row_to_session).collect()
     }
 
-    async fn delete_by_user(&self, user_id: Uuid) -> Result<u64> {
+    async fn revoke_by_user(&self, user_id: Uuid, at: SystemTime) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, token_digest = NULL \
+             WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(to_unix_secs(at)?)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!(
+                "failed to revoke sessions of user {user_id}: {err}"
+            ))
+        })?;
+
+        Ok(result.rows_affected())
+    }
+
+    async fn revoke_admin_by_user(&self, user_id: Uuid, at: SystemTime) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query(
+            "UPDATE sessions SET revoked_at = $2, token_digest = NULL \
+             WHERE user_id = $1 AND admin AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(to_unix_secs(at)?)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            SessionsError::Storage(format!(
+                "failed to revoke admin sessions of user {user_id}: {err}"
+            ))
+        })?;
+
+        Ok(result.rows_affected())
+    }
+
+    async fn purge_by_user(&self, user_id: Uuid) -> Result<u64> {
         let mut conn = self.connection().await?;
         let result = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
             .bind(user_id)
@@ -204,24 +264,9 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(result.rows_affected())
     }
 
-    async fn delete_admin_by_user(&self, user_id: Uuid) -> Result<u64> {
-        let mut conn = self.connection().await?;
-        let result = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND admin")
-            .bind(user_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| {
-                SessionsError::Storage(format!(
-                    "failed to delete admin sessions of user {user_id}: {err}"
-                ))
-            })?;
-
-        Ok(result.rows_affected())
-    }
-
     async fn count(&self) -> Result<u64> {
         let mut conn = self.connection().await?;
-        let row = sqlx::query("SELECT COUNT(*) AS count FROM sessions")
+        let row = sqlx::query("SELECT COUNT(*) AS count FROM sessions WHERE revoked_at IS NULL")
             .fetch_one(&mut *conn)
             .await
             .map_err(|err| SessionsError::Storage(format!("failed to count sessions: {err}")))?;
@@ -270,6 +315,18 @@ mod tests {
         }
     }
 
+    /// When the tests' revocations happen.
+    const REVOKED_AT: i64 = 1_700_000_500;
+
+    /// The row `id` left behind: its `revoked_at` and token digest.
+    async fn stored_row(pool: &PgPool, id: Uuid) -> (Option<i64>, Option<String>) {
+        sqlx::query_as("SELECT revoked_at, token_digest FROM sessions WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     fn admin_session(token: &str, user_id: Uuid) -> Session {
         Session {
             admin: true,
@@ -301,28 +358,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_session_by_token() {
+    async fn revokes_a_session_by_token_keeping_its_row_without_the_token() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
-        storage.insert(&session("a-token", user_id)).await.unwrap();
+        let session = session("a-token", user_id);
+        storage.insert(&session).await.unwrap();
 
-        let deleted = storage.delete_by_token_digest("a-token").await.unwrap();
+        let revoked = storage
+            .revoke_by_token_digest("a-token", from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert!(deleted);
+        assert!(revoked);
         assert_eq!(
             storage.fetch_by_token_digest("a-token").await.unwrap(),
             None
         );
+        assert_eq!(
+            stored_row(&pool, session.id).await,
+            (Some(REVOKED_AT), None)
+        );
+        assert!(storage.list_by_user(user_id).await.unwrap().is_empty());
+        assert!(
+            storage
+                .list_by_user_account(user_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(storage.count().await.unwrap(), 0);
+        // Revoked once: a second revocation finds nothing open.
+        assert!(
+            !storage
+                .revoke_by_id(session.id, from_unix_secs(REVOKED_AT + 1))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            stored_row(&pool, session.id).await,
+            (Some(REVOKED_AT), None)
+        );
     }
 
     #[tokio::test]
-    async fn deleting_an_unknown_token_returns_false() {
+    async fn revoking_an_unknown_token_returns_false() {
         let (storage, _pool) = storage().await;
 
-        let deleted = storage.delete_by_token_digest("nope").await.unwrap();
+        let revoked = storage
+            .revoke_by_token_digest("nope", from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert!(!deleted);
+        assert!(!revoked);
     }
 
     #[tokio::test]
@@ -365,29 +453,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_session_by_id() {
+    async fn revokes_a_session_by_id_keeping_its_row_without_the_token() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
         insert_user(&pool, user_id).await;
         let session = session("a-token", user_id);
         storage.insert(&session).await.unwrap();
 
-        let deleted = storage.delete_by_id(session.id).await.unwrap();
+        let revoked = storage
+            .revoke_by_id(session.id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert!(deleted);
+        assert!(revoked);
         assert_eq!(
             storage.fetch_by_token_digest("a-token").await.unwrap(),
             None
         );
+        assert_eq!(
+            stored_row(&pool, session.id).await,
+            (Some(REVOKED_AT), None)
+        );
     }
 
     #[tokio::test]
-    async fn deleting_an_unknown_id_returns_false() {
+    async fn revoking_an_unknown_id_returns_false() {
         let (storage, _pool) = storage().await;
 
-        let deleted = storage.delete_by_id(Uuid::now_v7()).await.unwrap();
+        let revoked = storage
+            .revoke_by_id(Uuid::now_v7(), from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert!(!deleted);
+        assert!(!revoked);
     }
 
     #[tokio::test]
@@ -413,7 +511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_every_session_of_a_user_and_counts_the_rest() {
+    async fn revokes_every_open_session_of_a_user_and_counts_the_rest() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
         let other_user_id = Uuid::now_v7();
@@ -427,10 +525,22 @@ mod tests {
             .unwrap();
         assert_eq!(storage.count().await.unwrap(), 3);
 
-        let deleted = storage.delete_by_user(user_id).await.unwrap();
+        let revoked = storage
+            .revoke_by_user(user_id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert_eq!(deleted, 2);
+        assert_eq!(revoked, 2);
         assert_eq!(storage.count().await.unwrap(), 1);
+        assert!(storage.list_by_user(user_id).await.unwrap().is_empty());
+        // Already revoked: none is revoked again.
+        assert_eq!(
+            storage
+                .revoke_by_user(user_id, from_unix_secs(REVOKED_AT))
+                .await
+                .unwrap(),
+            0
+        );
         assert!(
             storage
                 .fetch_by_token_digest("someone-elses")
@@ -459,7 +569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_only_a_users_admin_sessions() {
+    async fn revokes_only_a_users_admin_sessions() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
         let other_user_id = Uuid::now_v7();
@@ -479,12 +589,46 @@ mod tests {
             .await
             .unwrap();
 
-        let deleted = storage.delete_admin_by_user(user_id).await.unwrap();
+        let revoked = storage
+            .revoke_admin_by_user(user_id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
 
-        assert_eq!(deleted, 2);
+        assert_eq!(revoked, 2);
         let left = storage.list_by_user(user_id).await.unwrap();
         assert_eq!(left.len(), 1);
         assert!(!left[0].admin);
         assert_eq!(storage.list_by_user(other_user_id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn purging_a_users_sessions_deletes_their_rows_revoked_ones_included() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        let revoked = session("revoked", user_id);
+        storage.insert(&revoked).await.unwrap();
+        storage
+            .revoke_by_id(revoked.id, from_unix_secs(REVOKED_AT))
+            .await
+            .unwrap();
+        storage.insert(&session("open", user_id)).await.unwrap();
+        storage
+            .insert(&session("someone-elses", other_user_id))
+            .await
+            .unwrap();
+
+        let purged = storage.purge_by_user(user_id).await.unwrap();
+
+        assert_eq!(purged, 2);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(storage.count().await.unwrap(), 1);
     }
 }
