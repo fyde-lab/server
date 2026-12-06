@@ -1086,7 +1086,7 @@ impl ServerHandler for AdminTools {
     ) -> Result<CallToolResponse, ErrorData> {
         tracing::info!(tool = %request.name, "mcp tool called");
         let method = format!("mcp/{}", request.name);
-        let target_id = call_target(request.arguments.as_ref());
+        let mut target_id = call_target(request.arguments.as_ref());
         let actor_user_id = context
             .extensions
             .get::<Parts>()
@@ -1098,7 +1098,24 @@ impl ServerHandler for AdminTools {
 
         if let Some(actor_user_id) = actor_user_id {
             let status_code = match &result {
-                Ok(CallToolResponse::Complete(response)) if response.is_error != Some(true) => "OK",
+                Ok(CallToolResponse::Complete(response)) if response.is_error != Some(true) => {
+                    // What a creation targets only exists once it's done:
+                    // the new script's or icon's id, as the gRPC handlers
+                    // record it.
+                    let created = match method.as_str() {
+                        "mcp/create_script" => Some("id"),
+                        "mcp/create_icon" => Some("icon_id"),
+                        _ => None,
+                    };
+                    if let Some(key) = created {
+                        target_id = response
+                            .structured_content
+                            .as_ref()
+                            .and_then(|content| content.get(key)?.as_str())
+                            .map(str::to_string);
+                    }
+                    "OK"
+                }
                 _ => "ERROR",
             };
             let recorded = self

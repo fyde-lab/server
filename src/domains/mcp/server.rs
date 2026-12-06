@@ -744,6 +744,23 @@ mod tests {
         );
         assert_eq!(updated["version"], 2);
 
+        // Its creation is audited with the new script's id, as over gRPC.
+        let page = output(
+            call(
+                &client,
+                "list_audit_events",
+                json!({ "target_id": script_id }),
+            )
+            .await,
+        );
+        let methods: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["method"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(methods, ["mcp/update_script", "mcp/create_script"]);
+
         let fetched = output(call(&client, "get_script", json!({ "script_id": script_id })).await);
         assert_eq!(fetched["script"], "return 2");
         assert_eq!(fetched["type"], "scraper");
