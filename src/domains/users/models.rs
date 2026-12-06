@@ -379,6 +379,19 @@ pub struct DeleteUser {
     pub user_id: Uuid,
 }
 
+/// Input for [`super::UsersService::mark_deleted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkUserDeleted {
+    pub user_id: Uuid,
+}
+
+/// Input for [`super::UsersService::list_deleted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListDeletedUsers {
+    /// How many ids to return at most.
+    pub limit: u32,
+}
+
 /// Which newly registered account, if any, is made an admin (on the admin
 /// plan) by [`super::UsersService::finish_registration`]. Registration is
 /// open to anyone, so the server's operator has to name the admin: `main`
@@ -459,6 +472,10 @@ pub struct User {
     /// created alongside it at registration when the user is the account's
     /// principal (see [`super::UsersService::finish_registration`]).
     pub(super) account_id: Uuid,
+    /// When the user asked to delete its account, `None` until it does.
+    /// A marked user can no longer sign in nor use its sessions, until
+    /// `account_deletion`'s purge job deletes it.
+    pub(super) deleted_at: Option<SystemTime>,
 }
 
 impl User {
@@ -500,6 +517,12 @@ impl User {
 
     pub fn total_size(&self) -> u64 {
         self.total_size
+    }
+
+    /// Whether the user asked to delete its account (see
+    /// [`super::UsersService::mark_deleted`]).
+    pub fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
     }
 }
 
@@ -590,6 +613,7 @@ impl FakeUser {
                 created_at: crate::testing::random_past_time(),
                 role: Role::User,
                 account_id: Uuid::now_v7(),
+                deleted_at: None,
             },
         }
     }
@@ -638,6 +662,11 @@ impl FakeUser {
 
     pub fn with_account_id(mut self, account_id: Uuid) -> Self {
         self.user.account_id = account_id;
+        self
+    }
+
+    pub fn with_deleted_at(mut self, deleted_at: SystemTime) -> Self {
+        self.user.deleted_at = Some(deleted_at);
         self
     }
 
@@ -813,6 +842,7 @@ mod tests {
                 created_at,
                 role: Role::User,
                 account_id,
+                deleted_at: None,
             }
         );
     }

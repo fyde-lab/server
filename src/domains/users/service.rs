@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-#[cfg(test)]
 use uuid::Uuid;
 use validator::Validate;
 
@@ -26,10 +25,11 @@ use crate::tools::uuid::UuidProvider;
 use super::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
-    FinishRecovery, ListSessions, ListUsers, LoggedInUser, LoginOutcome, NewUser, RecoveryKey,
-    RecoveryStarted, Result, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
-    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
-    UsersError, UsersPage, UsersService, UsersStats, storage_postgres::UsersStorage,
+    FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
+    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, Result, RevokeSession, Role,
+    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
+    StartPasswordCheck, StartRecovery, StartRegistration, User, UsersError, UsersPage,
+    UsersService, UsersStats, storage_postgres::UsersStorage,
 };
 
 /// Runs `input` through `errors_service`, turning any non-empty
@@ -339,6 +339,7 @@ impl UsersService for DefaultUsersService {
                     created_at: self.clock_provider.now(),
                     role,
                     account_id: account.id(),
+                    deleted_at: None,
                 };
 
                 self.storage.insert(&user).await?;
@@ -862,6 +863,16 @@ impl UsersService for DefaultUsersService {
         } else {
             Err(UsersError::NotFound)
         }
+    }
+
+    async fn mark_deleted(&self, input: MarkUserDeleted) -> Result<()> {
+        self.storage
+            .mark_deleted(input.user_id, self.clock_provider.now())
+            .await
+    }
+
+    async fn list_deleted(&self, input: ListDeletedUsers) -> Result<Vec<Uuid>> {
+        self.storage.list_deleted(input.limit).await
     }
 }
 
@@ -3085,6 +3096,57 @@ mod tests {
         .delete_recovery_key(DeleteRecoveryKey { user_id })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mark_deleted_marks_the_user_as_of_now() {
+        let mut storage = MockUsersStorage::new();
+        let mut clock = MockClockProvider::new();
+        let user_id = Uuid::now_v7();
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        clock.expect_now().times(1).return_const(now);
+        storage
+            .expect_mark_deleted()
+            .with(eq(user_id), eq(now))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            clock,
+            MockOpaqueServer::new(),
+        )
+        .mark_deleted(MarkUserDeleted { user_id })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_deleted_lists_the_users_marked_deleted() {
+        let mut storage = MockUsersStorage::new();
+        let user_id = Uuid::now_v7();
+        storage
+            .expect_list_deleted()
+            .with(eq(25))
+            .times(1)
+            .return_once(move |_| Ok(vec![user_id]));
+
+        let listed = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .list_deleted(ListDeletedUsers { limit: 25 })
+        .await
+        .unwrap();
+
+        assert_eq!(listed, vec![user_id]);
     }
 
     #[tokio::test]

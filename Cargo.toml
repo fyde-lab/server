@@ -58,6 +58,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # `tests/` compiles into, not just threads within one binary.
 serial_test = "3.2.0"
 tempfile = "3.14.0"
+# Paused time, for the timer-driven purge job's tests.
+tokio = { version = "1.53.1", features = ["test-util"] }
 
 [lints.clippy]
 # Fallible code returns the domain's error with context instead of panicking

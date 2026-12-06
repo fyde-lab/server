@@ -582,6 +582,7 @@ fn anonymous_user() -> User {
         created_at: std::time::UNIX_EPOCH,
         role: Role::User,
         account_id: Uuid::nil(),
+        deleted_at: None,
     }
 }
 

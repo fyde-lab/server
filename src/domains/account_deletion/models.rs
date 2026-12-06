@@ -32,3 +32,10 @@ pub struct FinishDeleteAccount {
 pub struct DeleteUserData {
     pub user_id: Uuid,
 }
+
+/// Input for [`super::AccountDeletionService::purge_deleted_accounts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeDeletedAccounts {
+    /// How many accounts one pass erases at most.
+    pub limit: u32,
+}
