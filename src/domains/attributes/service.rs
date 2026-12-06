@@ -8,7 +8,7 @@ use crate::tools::{transactor::Transactor, uuid::UuidProvider};
 use super::storage_postgres::AttributesStorage;
 use super::{
     Attribute, AttributesError, AttributesService, DeleteUserAttributes, ListAttributes,
-    MAX_USER_ATTRIBUTES, Result, SetAttribute,
+    ListOwnAttributes, MAX_USER_ATTRIBUTES, Result, SetAttribute, SetDefaultAttribute,
 };
 
 fn invalid_input(errors: ValidationErrors) -> AttributesError {
@@ -104,6 +104,62 @@ impl AttributesService for DefaultAttributesService {
         let DeleteUserAttributes { user_id } = input;
 
         self.storage.delete_all_for_user(user_id).await
+    }
+
+    async fn list_own(&self, input: ListOwnAttributes) -> Result<Vec<Attribute>> {
+        self.storage.list_own(input.user_id).await
+    }
+
+    async fn set_default(&self, input: SetDefaultAttribute) -> Result<Attribute> {
+        input.validate().map_err(invalid_input)?;
+        let SetDefaultAttribute {
+            name,
+            r#type,
+            description,
+        } = input;
+        let r#type = r#type.ok_or_else(|| {
+            AttributesError::InvalidInput("an attribute type is required".to_string())
+        })?;
+
+        self.transactor
+            .transaction(async {
+                if let Some(existing) = self.storage.fetch_default_by_name(&name).await? {
+                    // Documents' encrypted metadata, which the server can't
+                    // see, may hold values of the current type.
+                    if existing.r#type != r#type {
+                        return Err(AttributesError::FailedPrecondition(format!(
+                            "the default attribute {name:?} is a {}: its type can't change",
+                            existing.r#type
+                        )));
+                    }
+                    let attribute = Attribute {
+                        description,
+                        ..existing
+                    };
+                    self.storage.update(&attribute).await?;
+                    return Ok(attribute);
+                }
+
+                // A default must mean the same thing to every user: one who
+                // already gave the name its own meaning would see it change.
+                let users = self.storage.count_users_defining(&name).await?;
+                if users > 0 {
+                    return Err(AttributesError::FailedPrecondition(format!(
+                        "{users} user(s) already defined an attribute named {name:?}"
+                    )));
+                }
+
+                let attribute = Attribute {
+                    id: self.uuid_provider.generate(),
+                    user_id: None,
+                    name,
+                    r#type,
+                    description,
+                };
+                self.storage.insert(&attribute).await?;
+                Ok(attribute)
+            })
+            .await
     }
 }
 
@@ -370,5 +426,218 @@ mod tests {
 
         // Asserts
         assert_eq!(deleted, 4);
+    }
+
+    fn set_default_input(name: &str, r#type: AttributeType) -> SetDefaultAttribute {
+        SetDefaultAttribute {
+            name: name.to_string(),
+            r#type: Some(r#type),
+            description: "When the warranty ends".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sets_a_new_default_attribute() {
+        // Init
+        let mut storage = MockAttributesStorage::new();
+        let mut uuids = MockUuidProvider::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let id = Uuid::new_v4();
+
+        // Mocks
+        storage
+            .expect_fetch_default_by_name()
+            .with(eq("warranty_end"))
+            .times(1)
+            .return_once(|_| Ok(None));
+        storage
+            .expect_count_users_defining()
+            .with(eq("warranty_end"))
+            .times(1)
+            .return_once(|_| Ok(0));
+        uuids.expect_generate().times(1).return_const(id);
+        let expected = FakeAttribute::new()
+            .with_id(id)
+            .with_user_id(None)
+            .with_name("warranty_end")
+            .with_type(AttributeType::Date)
+            .with_description("When the warranty ends")
+            .build();
+        storage
+            .expect_insert()
+            .with(eq(expected.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let attribute = service(storage, uuids, transactor.clone())
+            .set_default(set_default_input("warranty_end", AttributeType::Date))
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(attribute, expected);
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn changes_the_description_of_an_existing_default() {
+        // Init
+        let mut storage = MockAttributesStorage::new();
+
+        // Variables
+        let existing = FakeAttribute::new()
+            .with_user_id(None)
+            .with_name("issued_on")
+            .with_type(AttributeType::Date)
+            .with_description("old")
+            .build();
+        let expected = Attribute {
+            description: "When the warranty ends".to_string(),
+            ..existing.clone()
+        };
+
+        // Mocks
+        storage
+            .expect_fetch_default_by_name()
+            .times(1)
+            .return_once(move |_| Ok(Some(existing)));
+        storage
+            .expect_update()
+            .with(eq(expected.clone()))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        let attribute = service(
+            storage,
+            MockUuidProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_default(set_default_input("issued_on", AttributeType::Date))
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(attribute, expected);
+    }
+
+    #[tokio::test]
+    async fn refuses_to_change_a_defaults_type() {
+        // Init
+        let mut storage = MockAttributesStorage::new();
+
+        // Mocks
+        storage
+            .expect_fetch_default_by_name()
+            .times(1)
+            .return_once(|_| {
+                Ok(Some(
+                    FakeAttribute::new()
+                        .with_user_id(None)
+                        .with_type(AttributeType::String)
+                        .build(),
+                ))
+            });
+
+        // Run
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_default(set_default_input("issuer", AttributeType::Date))
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AttributesError::FailedPrecondition(_)));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_default_a_user_already_defined() {
+        // Init
+        let mut storage = MockAttributesStorage::new();
+
+        // Mocks
+        storage
+            .expect_fetch_default_by_name()
+            .times(1)
+            .return_once(|_| Ok(None));
+        storage
+            .expect_count_users_defining()
+            .times(1)
+            .return_once(|_| Ok(2));
+
+        // Run
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .set_default(set_default_input("net_pay", AttributeType::Amount))
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AttributesError::FailedPrecondition(_)));
+    }
+
+    #[tokio::test]
+    async fn set_default_rejects_a_missing_type_or_a_bad_name() {
+        // No expectations: nothing must be read or written.
+        let service = service(
+            MockAttributesStorage::new(),
+            MockUuidProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        );
+
+        let untyped = service
+            .set_default(SetDefaultAttribute {
+                r#type: None,
+                ..set_default_input("net_pay", AttributeType::Amount)
+            })
+            .await
+            .unwrap_err();
+        let misnamed = service
+            .set_default(set_default_input("Net Pay", AttributeType::Amount))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(untyped, AttributesError::InvalidInput(_)));
+        assert!(matches!(misnamed, AttributesError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn lists_a_users_own_attributes() {
+        // Init
+        let mut storage = MockAttributesStorage::new();
+
+        // Variables
+        let user_id = Uuid::new_v4();
+        let attributes = vec![FakeAttribute::new().with_user_id(Some(user_id)).build()];
+
+        // Mocks
+        let returned = attributes.clone();
+        storage
+            .expect_list_own()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = service(
+            storage,
+            MockUuidProvider::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .list_own(ListOwnAttributes { user_id })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(listed, attributes);
     }
 }

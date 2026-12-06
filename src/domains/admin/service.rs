@@ -4,25 +4,32 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
-use crate::domains::accounts::{self, AccountsError, AccountsService};
-use crate::domains::attributes::{self, AttributesService};
+use crate::domains::accounts::{self, AccountsError, AccountsPage, AccountsService};
+use crate::domains::attributes::{self, Attribute, AttributesError, AttributesService};
+use crate::domains::audit::{self, AuditEventsPage, AuditService};
 use crate::domains::changelog;
 use crate::domains::icons::{self, Icon, IconsError, IconsService};
-use crate::domains::plans::{Plan, PlansService};
+use crate::domains::plans::{self, Plan, PlansService};
 use crate::domains::reports::{self, ReportsError, ReportsPage, ReportsService, StoredReport};
 use crate::domains::scripts::{
     self, Script, ScriptSettings, ScriptsError, ScriptsPage, ScriptsService,
 };
-use crate::domains::sessions::{self, SessionsError, SessionsService};
+use crate::domains::sessions::{self, SessionsError, SessionsPage, SessionsService};
+use crate::domains::stats::{self, StatsSample, StatsService};
 use crate::domains::users::{self, User, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetScript, GetUser, ListReports, ListScripts, ListUsers, Result, RevokeSession,
-    RevokeUserSessions, ScriptContent, SetAccountPlan, SetScriptVisibility, SetUserRole, Stats,
-    UpdateScript, UserDetails, UserSummary, UsersPage,
+    AccountDetails, AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser,
+    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
+    ListReports, ListScripts, ListSessions, ListUserAttributes, ListUsers, Result, RevokeSession,
+    RevokeUserSessions, ScriptContent, ScriptDetails, SetAccountPlan, SetDefaultAttribute, SetPlan,
+    SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
 };
+
+/// The most users an account's details list: every account has a single
+/// user today.
+const MAX_ACCOUNT_USERS: u32 = 100;
 
 fn invalid_input(errors: ValidationErrors) -> AdminError {
     AdminError::InvalidInput(errors.to_string())
@@ -67,6 +74,8 @@ pub struct DefaultAdminService {
     changelog: Arc<dyn changelog::Service>,
     attributes: Arc<dyn AttributesService>,
     reports: Arc<dyn ReportsService>,
+    audit: Arc<dyn AuditService>,
+    stats: Arc<dyn StatsService>,
     transactor: Arc<dyn Transactor>,
 }
 
@@ -82,6 +91,8 @@ impl DefaultAdminService {
         changelog: Arc<dyn changelog::Service>,
         attributes: Arc<dyn AttributesService>,
         reports: Arc<dyn ReportsService>,
+        audit: Arc<dyn AuditService>,
+        stats: Arc<dyn StatsService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -94,6 +105,8 @@ impl DefaultAdminService {
             changelog,
             attributes,
             reports,
+            audit,
+            stats,
             transactor,
         }
     }
@@ -156,6 +169,9 @@ impl AdminService for DefaultAdminService {
             offset,
             limit,
             username_contains,
+            role,
+            plan_id,
+            sort,
         } = input;
 
         let page = self
@@ -164,6 +180,10 @@ impl AdminService for DefaultAdminService {
                 offset,
                 limit,
                 username_contains,
+                role,
+                plan_id,
+                account_id: None,
+                sort,
             })
             .await
             .map_err(storage_err("failed to list users"))?;
@@ -435,23 +455,50 @@ impl AdminService for DefaultAdminService {
 
     async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage> {
         input.validate().map_err(invalid_input)?;
-        let ListScripts { offset, limit } = input;
+        let ListScripts {
+            offset,
+            limit,
+            owner_user_id,
+            script_type,
+            is_public,
+            name_contains,
+        } = input;
 
         self.scripts
-            .list_all(scripts::ListScripts { offset, limit })
+            .list_all(scripts::ListScripts {
+                offset,
+                limit,
+                owner_user_id,
+                script_type,
+                is_public,
+                name_contains,
+            })
             .await
             .map_err(storage_err("failed to list scripts"))
     }
 
-    async fn get_script(&self, input: GetScript) -> Result<Script> {
+    async fn get_script(&self, input: GetScript) -> Result<ScriptDetails> {
         input.validate().map_err(invalid_input)?;
         let GetScript { script_id } = input;
 
-        self.scripts
+        let script = self
+            .scripts
             .fetch_by_id(script_id)
             .await
             .map_err(storage_err(format!("failed to fetch script {script_id}")))?
-            .ok_or_else(script_not_found)
+            .ok_or_else(script_not_found)?;
+        let enabled_by_count = self
+            .scripts
+            .count_enabled_by(scripts::CountScriptEnabledBy { script_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to count the users who enabled script {script_id}"
+            )))?;
+
+        Ok(ScriptDetails {
+            script,
+            enabled_by_count,
+        })
     }
 
     async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()> {
@@ -593,6 +640,210 @@ impl AdminService for DefaultAdminService {
             .map_err(storage_err(format!("failed to fetch report {report_id}")))?
             .ok_or_else(|| AdminError::NotFound("report not found".to_string()))
     }
+
+    async fn list_accounts(&self, input: ListAccounts) -> Result<AccountsPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListAccounts {
+            offset,
+            limit,
+            plan_id,
+        } = input;
+
+        self.accounts
+            .list(accounts::ListAccounts {
+                offset,
+                limit,
+                plan_id,
+            })
+            .await
+            .map_err(storage_err("failed to list accounts"))
+    }
+
+    async fn get_account(&self, input: GetAccount) -> Result<AccountDetails> {
+        input.validate().map_err(invalid_input)?;
+        let GetAccount { account_id } = input;
+
+        let account = self
+            .accounts
+            .fetch_by_id(accounts::FetchAccountById { account_id })
+            .await
+            .map_err(storage_err(format!("failed to fetch account {account_id}")))?
+            .ok_or_else(|| AdminError::NotFound("account not found".to_string()))?;
+        let plan = self
+            .accounts
+            .fetch_plan(accounts::FetchAccountPlan { account_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to fetch the plan of account {account_id}"
+            )))?;
+        // Every account has a single user today: one page holds them all.
+        let users = self
+            .users
+            .list(users::ListUsers {
+                offset: 0,
+                limit: MAX_ACCOUNT_USERS,
+                username_contains: None,
+                role: None,
+                plan_id: None,
+                account_id: Some(account_id),
+                sort: users::UserSort::CreatedAsc,
+            })
+            .await
+            .map_err(storage_err(format!(
+                "failed to list the users of account {account_id}"
+            )))?
+            .users;
+        let sessions = self
+            .sessions
+            .list_by_account(sessions::ListAccountSessions { account_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to list the sessions of account {account_id}"
+            )))?;
+        let enabled_scripts = self
+            .scripts
+            .count_enabled_for_account(scripts::CountAccountEnabledScripts { account_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to count the enabled scripts of account {account_id}"
+            )))?;
+
+        Ok(AccountDetails {
+            account,
+            plan,
+            users,
+            enabled_scripts,
+            // Admin sessions don't count toward the plan's session limit,
+            // as `usage` reports it.
+            open_sessions: sessions
+                .iter()
+                .filter(|session| !session.is_admin())
+                .count() as u64,
+            sessions,
+        })
+    }
+
+    async fn list_sessions(&self, input: ListSessions) -> Result<SessionsPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListSessions {
+            offset,
+            limit,
+            device_name_contains,
+        } = input;
+
+        self.sessions
+            .list(sessions::ListAllSessions {
+                offset,
+                limit,
+                device_name_contains,
+            })
+            .await
+            .map_err(storage_err("failed to list sessions"))
+    }
+
+    async fn set_plan(&self, input: SetPlan) -> Result<Plan> {
+        input.validate().map_err(invalid_input)?;
+        let SetPlan {
+            id,
+            max_users,
+            max_scripts,
+            max_sessions,
+            max_size,
+        } = input;
+
+        self.plans
+            .set(plans::SetPlan {
+                id: id.clone(),
+                max_users,
+                max_scripts,
+                max_sessions,
+                max_size,
+            })
+            .await
+            .map_err(storage_err(format!("failed to set plan {id}")))
+    }
+
+    async fn set_default_attribute(&self, input: SetDefaultAttribute) -> Result<Attribute> {
+        input.validate().map_err(invalid_input)?;
+        let SetDefaultAttribute {
+            name,
+            r#type,
+            description,
+        } = input;
+
+        self.attributes
+            .set_default(attributes::SetDefaultAttribute {
+                name,
+                r#type,
+                description,
+            })
+            .await
+            .map_err(|err| match err {
+                AttributesError::InvalidInput(message) => AdminError::InvalidInput(message),
+                AttributesError::FailedPrecondition(message)
+                | AttributesError::AlreadyExists(message) => {
+                    AdminError::FailedPrecondition(message)
+                }
+                err => AdminError::Storage(format!("failed to set default attribute: {err}")),
+            })
+    }
+
+    async fn list_user_attributes(&self, input: ListUserAttributes) -> Result<Vec<Attribute>> {
+        input.validate().map_err(invalid_input)?;
+        let ListUserAttributes { user_id } = input;
+
+        self.fetch_user(user_id).await?;
+
+        self.attributes
+            .list_own(attributes::ListOwnAttributes { user_id })
+            .await
+            .map_err(storage_err(format!(
+                "failed to list the attributes of user {user_id}"
+            )))
+    }
+
+    async fn list_audit_events(&self, input: ListAuditEvents) -> Result<AuditEventsPage> {
+        input.validate().map_err(invalid_input)?;
+        let ListAuditEvents {
+            offset,
+            limit,
+            actor_user_id,
+            target_id,
+            since,
+            until,
+        } = input;
+
+        self.audit
+            .list(audit::ListAuditEvents {
+                offset,
+                limit,
+                actor_user_id,
+                target_id,
+                since,
+                until,
+            })
+            .await
+            .map_err(storage_err("failed to list audit events"))
+    }
+
+    async fn stats_history(&self, input: GetStatsHistory) -> Result<Vec<StatsSample>> {
+        input.validate().map_err(invalid_input)?;
+        let GetStatsHistory { since, until } = input;
+
+        self.stats
+            .list(stats::ListStatsSamples { since, until })
+            .await
+            .map_err(storage_err("failed to list stats samples"))
+    }
+
+    async fn record_stats_sample(&self) -> Result<bool> {
+        let stats = self.stats().await?;
+
+        self.stats
+            .record(stats::RecordStatsSample { stats })
+            .await
+            .map_err(storage_err("failed to record a stats sample"))
+    }
 }
 
 #[cfg(test)]
@@ -600,12 +851,14 @@ mod tests {
     use super::*;
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::attributes::MockAttributesService;
+    use crate::domains::audit::{FakeAuditEvent, MockAuditService};
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::icons::{FakeIcon, MockIconsService};
     use crate::domains::plans::{FakePlan, MockPlansService};
     use crate::domains::reports::{DeviceType, FakeReportSummary, MockReportsService};
     use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
+    use crate::domains::stats::MockStatsService;
     use crate::domains::users::{FakeUser, MockUsersService, Role, UsersStats};
     use crate::tools::transactor::FakeTransactor;
     use mockall::predicate::*;
@@ -623,6 +876,8 @@ mod tests {
         changelog: MockChangelogService,
         attributes: MockAttributesService,
         reports: MockReportsService,
+        audit: MockAuditService,
+        stats: MockStatsService,
     }
 
     impl Mocks {
@@ -637,6 +892,8 @@ mod tests {
                 changelog: MockChangelogService::new(),
                 attributes: MockAttributesService::new(),
                 reports: MockReportsService::new(),
+                audit: MockAuditService::new(),
+                stats: MockStatsService::new(),
             }
         }
 
@@ -651,6 +908,8 @@ mod tests {
                 Arc::new(self.changelog),
                 Arc::new(self.attributes),
                 Arc::new(self.reports),
+                Arc::new(self.audit),
+                Arc::new(self.stats),
                 transactor,
             )
         }
@@ -739,6 +998,10 @@ mod tests {
                 offset: 0,
                 limit: 2,
                 username_contains: Some("a".to_string()),
+                role: None,
+                plan_id: None,
+                account_id: None,
+                sort: users::UserSort::CreatedAsc,
             }))
             .times(1)
             .return_once(move |_| {
@@ -766,9 +1029,8 @@ mod tests {
         let page = mocks
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
-                offset: 0,
-                limit: 2,
                 username_contains: Some("a".to_string()),
+                ..ListUsers::all(0, 2)
             })
             .await
             .unwrap();
@@ -798,9 +1060,8 @@ mod tests {
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
-                offset: 0,
-                limit: 101,
                 username_contains: None,
+                ..ListUsers::all(0, 101)
             })
             .await
             .unwrap_err();
@@ -813,9 +1074,8 @@ mod tests {
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
-                offset: 0,
-                limit: 0,
                 username_contains: None,
+                ..ListUsers::all(0, 0)
             })
             .await
             .unwrap_err();
@@ -828,9 +1088,8 @@ mod tests {
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
-                offset: 0,
-                limit: 10,
                 username_contains: Some("a".repeat(33)),
+                ..ListUsers::all(0, 10)
             })
             .await
             .unwrap_err();
@@ -1451,8 +1710,9 @@ mod tests {
             .scripts
             .expect_list_all()
             .with(eq(scripts::ListScripts {
-                offset: 50,
-                limit: 25,
+                is_public: Some(false),
+                name_contains: Some("ameli".to_string()),
+                ..scripts::ListScripts::all(50, 25)
             }))
             .times(1)
             .return_once(move |_| {
@@ -1466,8 +1726,9 @@ mod tests {
         let page = mocks
             .service(Arc::new(FakeTransactor::new()))
             .list_scripts(ListScripts {
-                offset: 50,
-                limit: 25,
+                is_public: Some(false),
+                name_contains: Some("ameli".to_string()),
+                ..ListScripts::all(50, 25)
             })
             .await
             .unwrap();
@@ -1493,6 +1754,12 @@ mod tests {
             .with(eq(script_id))
             .times(1)
             .return_once(move |_| Ok(Some(returned)));
+        mocks
+            .scripts
+            .expect_count_enabled_by()
+            .with(eq(scripts::CountScriptEnabledBy { script_id }))
+            .times(1)
+            .return_once(|_| Ok(7));
 
         // Run
         let fetched = mocks
@@ -1502,7 +1769,13 @@ mod tests {
             .unwrap();
 
         // Asserts
-        assert_eq!(fetched, script);
+        assert_eq!(
+            fetched,
+            ScriptDetails {
+                script,
+                enabled_by_count: 7,
+            }
+        );
     }
 
     #[tokio::test]
@@ -1534,10 +1807,7 @@ mod tests {
     async fn list_scripts_rejects_an_offset_storage_cant_bind() {
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
-            .list_scripts(ListScripts {
-                offset: u64::MAX,
-                limit: 10,
-            })
+            .list_scripts(ListScripts::all(u64::MAX, 10))
             .await
             .unwrap_err();
 
@@ -2050,5 +2320,493 @@ mod tests {
 
         // Asserts
         assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn get_account_counts_only_the_sessions_its_plan_limits() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let account = FakeAccount::new().with_plan_id("basic").build();
+        let account_id = account.id();
+        let plan = FakePlan::new().with_id("basic").build();
+        let user = FakeUser::new().with_account_id(account_id).build();
+        let sessions = vec![
+            FakeSession::new().with_user_id(user.id()).build(),
+            FakeSession::new()
+                .with_user_id(user.id())
+                .with_admin(true)
+                .build(),
+        ];
+
+        // Mocks
+        let returned = account.clone();
+        mocks
+            .accounts
+            .expect_fetch_by_id()
+            .with(eq(accounts::FetchAccountById { account_id }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        let returned = plan.clone();
+        mocks
+            .accounts
+            .expect_fetch_plan()
+            .with(eq(accounts::FetchAccountPlan { account_id }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+        let returned = vec![user.clone()];
+        mocks
+            .users
+            .expect_list()
+            .withf(move |input| input.account_id == Some(account_id))
+            .times(1)
+            .return_once(move |_| {
+                Ok(users::UsersPage {
+                    users: returned,
+                    total: 1,
+                })
+            });
+        let returned = sessions.clone();
+        mocks
+            .sessions
+            .expect_list_by_account()
+            .with(eq(sessions::ListAccountSessions { account_id }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+        mocks
+            .scripts
+            .expect_count_enabled_for_account()
+            .with(eq(scripts::CountAccountEnabledScripts { account_id }))
+            .times(1)
+            .return_once(|_| Ok(3));
+
+        // Run
+        let details = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_account(GetAccount { account_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(
+            details,
+            AccountDetails {
+                account,
+                plan,
+                users: vec![user],
+                enabled_scripts: 3,
+                open_sessions: 1,
+                sessions,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn get_account_fails_with_not_found_for_an_unknown_account() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .accounts
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .get_account(GetAccount {
+                account_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn lists_accounts_on_a_plan() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let accounts = vec![FakeAccount::new().with_plan_id("free").build()];
+
+        // Mocks
+        let returned = accounts.clone();
+        mocks
+            .accounts
+            .expect_list()
+            .with(eq(accounts::ListAccounts {
+                offset: 0,
+                limit: 10,
+                plan_id: Some("free".to_string()),
+            }))
+            .times(1)
+            .return_once(move |_| {
+                Ok(AccountsPage {
+                    accounts: returned,
+                    total: 1,
+                })
+            });
+
+        // Run
+        let page = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_accounts(ListAccounts {
+                offset: 0,
+                limit: 10,
+                plan_id: Some("free".to_string()),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page, AccountsPage { accounts, total: 1 });
+    }
+
+    #[tokio::test]
+    async fn lists_every_session_by_device_name() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let sessions = vec![FakeSession::new().with_name("Pixel 9").build()];
+
+        // Mocks
+        let returned = sessions.clone();
+        mocks
+            .sessions
+            .expect_list()
+            .with(eq(sessions::ListAllSessions {
+                offset: 0,
+                limit: 10,
+                device_name_contains: Some("pixel".to_string()),
+            }))
+            .times(1)
+            .return_once(move |_| {
+                Ok(SessionsPage {
+                    sessions: returned,
+                    total: 1,
+                })
+            });
+
+        // Run
+        let page = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_sessions(ListSessions {
+                offset: 0,
+                limit: 10,
+                device_name_contains: Some("pixel".to_string()),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page, SessionsPage { sessions, total: 1 });
+    }
+
+    fn set_plan_input() -> SetPlan {
+        SetPlan {
+            id: "pro".to_string(),
+            max_users: 1,
+            max_scripts: 50,
+            max_sessions: 10,
+            max_size: 1 << 30,
+        }
+    }
+
+    #[tokio::test]
+    async fn sets_a_plan() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let plan = FakePlan::new().with_id("pro").build();
+
+        // Mocks
+        let returned = plan.clone();
+        mocks
+            .plans
+            .expect_set()
+            .with(eq(plans::SetPlan {
+                id: "pro".to_string(),
+                max_users: 1,
+                max_scripts: 50,
+                max_sessions: 10,
+                max_size: 1 << 30,
+            }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let set = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .set_plan(set_plan_input())
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(set, plan);
+    }
+
+    #[tokio::test]
+    async fn set_plan_refuses_more_than_one_user_per_account() {
+        // No expectations: nothing must be written.
+        let err = Mocks::new()
+            .service(Arc::new(FakeTransactor::new()))
+            .set_plan(SetPlan {
+                max_users: 5,
+                ..set_plan_input()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn set_plan_refuses_a_malformed_id() {
+        let err = Mocks::new()
+            .service(Arc::new(FakeTransactor::new()))
+            .set_plan(SetPlan {
+                id: "Pro Plan".to_string(),
+                ..set_plan_input()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn set_default_attribute_reports_a_refused_change_as_a_precondition() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .attributes
+            .expect_set_default()
+            .times(1)
+            .return_once(|_| {
+                Err(AttributesError::FailedPrecondition(
+                    "a default's type can't change".to_string(),
+                ))
+            });
+
+        // Run
+        let err = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .set_default_attribute(SetDefaultAttribute {
+                name: "net_pay".to_string(),
+                r#type: Some(attributes::AttributeType::String),
+                description: String::new(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::FailedPrecondition(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn lists_the_attributes_a_user_defined() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let user = FakeUser::new().build();
+        let user_id = user.id();
+        let own = vec![
+            attributes::FakeAttribute::new()
+                .with_user_id(Some(user_id))
+                .build(),
+        ];
+
+        // Mocks
+        expect_user(&mut mocks.users, &user);
+        let returned = own.clone();
+        mocks
+            .attributes
+            .expect_list_own()
+            .with(eq(attributes::ListOwnAttributes { user_id }))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_user_attributes(ListUserAttributes { user_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, own);
+    }
+
+    #[tokio::test]
+    async fn list_user_attributes_fails_with_not_found_for_an_unknown_user() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks
+            .users
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_user_attributes(ListUserAttributes {
+                user_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn lists_audit_events_matching_every_filter() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Variables
+        let actor_user_id = Uuid::now_v7();
+        let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let events = vec![
+            FakeAuditEvent::new()
+                .with_actor_user_id(actor_user_id)
+                .build(),
+        ];
+
+        // Mocks
+        let returned = events.clone();
+        mocks
+            .audit
+            .expect_list()
+            .with(eq(audit::ListAuditEvents {
+                offset: 0,
+                limit: 20,
+                actor_user_id: Some(actor_user_id),
+                target_id: Some("target".to_string()),
+                since: Some(since),
+                until: None,
+            }))
+            .times(1)
+            .return_once(move |_| {
+                Ok(AuditEventsPage {
+                    events: returned,
+                    total: 1,
+                })
+            });
+
+        // Run
+        let page = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .list_audit_events(ListAuditEvents {
+                offset: 0,
+                limit: 20,
+                actor_user_id: Some(actor_user_id),
+                target_id: Some("target".to_string()),
+                since: Some(since),
+                until: None,
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page, AuditEventsPage { events, total: 1 });
+    }
+
+    #[tokio::test]
+    async fn list_audit_events_refuses_bounds_out_of_order() {
+        let until = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        let err = Mocks::new()
+            .service(Arc::new(FakeTransactor::new()))
+            .list_audit_events(ListAuditEvents {
+                offset: 0,
+                limit: 20,
+                actor_user_id: None,
+                target_id: None,
+                since: Some(until + std::time::Duration::from_secs(1)),
+                until: Some(until),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stats_history_refuses_bounds_out_of_order() {
+        let until = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        let err = Mocks::new()
+            .service(Arc::new(FakeTransactor::new()))
+            .stats_history(GetStatsHistory {
+                since: Some(until + std::time::Duration::from_secs(1)),
+                until: Some(until),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn records_todays_stats_sample() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks
+        mocks.users.expect_stats().times(1).return_once(|| {
+            Ok(UsersStats {
+                user_count: 1,
+                admin_count: 1,
+            })
+        });
+        mocks.accounts.expect_stats().times(1).return_once(|| {
+            Ok(AccountsStats {
+                account_count: 1,
+                total_size: 0,
+            })
+        });
+        mocks.sessions.expect_count().times(1).return_once(|| Ok(2));
+        mocks.scripts.expect_stats().times(1).return_once(|| {
+            Ok(ScriptsStats {
+                script_count: 0,
+                public_script_count: 0,
+            })
+        });
+        mocks
+            .changelog
+            .expect_count()
+            .times(1)
+            .return_once(|| Ok(0));
+        mocks
+            .stats
+            .expect_record()
+            .withf(|input| input.stats.open_session_count == 2 && input.stats.user_count == 1)
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        let recorded = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .record_stats_sample()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert!(recorded);
     }
 }

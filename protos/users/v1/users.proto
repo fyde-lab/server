@@ -253,6 +253,11 @@ message LoginSucceeded {
   bytes encrypted_master_key = 2;
   // The authenticated account's role.
   Role role = 3;
+  // Canonical string form of the UUID of the user who logged in.
+  string user_id = 4;
+  // Canonical string form of the UUID of the session just opened, as
+  // listed by `ListSessions` (the token itself never is).
+  string session_id = 5;
 }
 
 message SessionLimitReached {

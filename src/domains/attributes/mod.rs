@@ -7,8 +7,8 @@ pub use grpc_handler::server;
 #[cfg(test)]
 pub(crate) use models::FakeAttribute;
 pub use models::{
-    Attribute, AttributeType, DeleteUserAttributes, ListAttributes, MAX_USER_ATTRIBUTES,
-    SetAttribute,
+    Attribute, AttributeType, DeleteUserAttributes, ListAttributes, ListOwnAttributes,
+    MAX_USER_ATTRIBUTES, SetAttribute, SetDefaultAttribute,
 };
 pub use service::DefaultAttributesService;
 pub use storage_postgres::PostgresAttributesStorage;
@@ -29,6 +29,10 @@ pub enum AttributesError {
     AlreadyExists(String),
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
+    /// The request is well-formed, but refused in the current state, e.g.
+    /// changing a default attribute's type.
+    #[error("{0}")]
+    FailedPrecondition(String),
 }
 
 pub type Result<T> = std::result::Result<T, AttributesError>;
@@ -62,4 +66,17 @@ pub trait AttributesService: Send + Sync {
     /// Deletes every attribute `input.user_id` defined, returning how many
     /// were deleted. Only called by `admin` deleting the user.
     async fn delete_all_for_user(&self, input: DeleteUserAttributes) -> Result<u64>;
+
+    /// Lists only the attributes `input.user_id` defined, by name, without
+    /// the defaults.
+    async fn list_own(&self, input: ListOwnAttributes) -> Result<Vec<Attribute>>;
+
+    /// Defines a default attribute, shared by every user, or changes the
+    /// description of the existing default with the same name. Fails with
+    /// [`AttributesError::InvalidInput`] for invalid input, and
+    /// [`AttributesError::FailedPrecondition`] when changing an existing
+    /// default's type (documents' encrypted metadata may hold values of
+    /// the old one) or when a user already defined an attribute of its own
+    /// under that name. Only called by `admin`.
+    async fn set_default(&self, input: SetDefaultAttribute) -> Result<Attribute>;
 }

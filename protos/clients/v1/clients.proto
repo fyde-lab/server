@@ -21,6 +21,10 @@ service ClientsService {
   // Creates a client, or replaces every field of the existing one with the
   // same id. Fails with INVALID_ARGUMENT if a field is malformed.
   rpc SetClient(SetClientRequest) returns (SetClientResponse);
+
+  // Deletes a client. Reports it uploaded keep its id. Fails with NOT_FOUND
+  // if it doesn't exist.
+  rpc DeleteClient(DeleteClientRequest) returns (DeleteClientResponse);
 }
 
 // A client application.
@@ -55,3 +59,9 @@ message SetClientRequest {
 }
 
 message SetClientResponse {}
+
+message DeleteClientRequest {
+  string id = 1;
+}
+
+message DeleteClientResponse {}

@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
 
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
 use crate::domains::accounts::Account;
+use crate::domains::attributes::AttributeType;
 use crate::domains::plans::Plan;
 use crate::domains::reports::DeviceType;
-use crate::domains::scripts::{ScriptParameter, ScriptParameterType};
+use crate::domains::scripts::{Script, ScriptParameter, ScriptParameterType};
 use crate::domains::sessions::Session;
-use crate::domains::users::{Role, User};
+use crate::domains::users::{Role, User, UserSort};
 
 /// The most items a listing returns per page.
 const MAX_PAGE_SIZE: u32 = 100;
@@ -22,6 +24,18 @@ const MAX_OFFSET: u64 = i64::MAX as u64;
 const MAX_USERNAME_FILTER_LEN: u64 = 32;
 
 const MAX_PLAN_ID_LEN: u64 = 64;
+
+/// Bounds on a device name filter: `users` caps device names at 128
+/// characters itself, so a longer filter can't match anything.
+const MAX_DEVICE_NAME_FILTER_LEN: u64 = 128;
+
+/// The largest `max_size` a plan can have: storage keeps it as a Postgres
+/// `BIGINT`.
+const MAX_PLAN_SIZE: u64 = i64::MAX as u64;
+
+/// Bounds on a target id filter: the audit trail keeps at most 128
+/// characters of one.
+const MAX_AUDIT_TARGET_FILTER_LEN: u64 = 128;
 
 /// `reports`' own bound on an outcome filter.
 const MAX_REPORT_OUTCOME_FILTER_LEN: u64 = 32;
@@ -45,6 +59,32 @@ const MAX_PARAMETER_CHOICE_LEN: usize = 128;
 
 fn invalid(code: &'static str, message: String) -> ValidationError {
     ValidationError::new(code).with_message(message.into())
+}
+
+/// A plan id: lowercase ASCII letters, digits and `-`, like a client id.
+fn plan_id_charset(id: &str) -> Result<(), ValidationError> {
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(invalid(
+            "invalid_character",
+            "must only contain lowercase ASCII letters, digits or '-'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Every account has a single user, and nothing enforces `max_users` yet:
+/// any other value would promise what the server doesn't do.
+fn single_user(max_users: u32) -> Result<(), ValidationError> {
+    if max_users != 1 {
+        return Err(invalid(
+            "range",
+            "must be 1: every account has a single user".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn script_source_size(script: &str) -> Result<(), ValidationError> {
@@ -162,6 +202,27 @@ pub struct ListUsers {
     /// Only lists users whose username contains this, ignoring case.
     #[validate(length(min = 1, max = MAX_USERNAME_FILTER_LEN))]
     pub username_contains: Option<String>,
+    /// Only lists users with this role.
+    pub role: Option<Role>,
+    /// Only lists users whose account is on this plan.
+    #[validate(length(min = 1, max = MAX_PLAN_ID_LEN))]
+    pub plan_id: Option<String>,
+    pub sort: UserSort,
+}
+
+impl ListUsers {
+    /// Every user, oldest first, `limit` at a time from `offset`.
+    #[cfg(test)]
+    pub fn all(offset: u64, limit: u32) -> Self {
+        Self {
+            offset,
+            limit,
+            username_contains: None,
+            role: None,
+            plan_id: None,
+            sort: UserSort::CreatedAsc,
+        }
+    }
 }
 
 /// Input to [`super::AdminService::get_user`]. Nothing to validate beyond
@@ -217,6 +278,142 @@ pub struct ListScripts {
     pub offset: u64,
     #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
     pub limit: u32,
+    /// Only lists scripts owned by this user.
+    pub owner_user_id: Option<Uuid>,
+    /// Only lists scripts of this type.
+    #[validate(length(min = 1, max = MAX_SCRIPT_TYPE_LEN))]
+    pub script_type: Option<String>,
+    /// Only lists public scripts when `true`, private ones when `false`.
+    pub is_public: Option<bool>,
+    /// Only lists scripts whose name contains this, ignoring case.
+    #[validate(length(min = 1, max = MAX_SCRIPT_NAME_LEN))]
+    pub name_contains: Option<String>,
+}
+
+impl ListScripts {
+    /// Every script, `limit` at a time from `offset`.
+    #[cfg(test)]
+    pub fn all(offset: u64, limit: u32) -> Self {
+        Self {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
+        }
+    }
+}
+
+/// Input to [`super::AdminService::list_accounts`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListAccounts {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// Only lists accounts on this plan.
+    #[validate(length(min = 1, max = MAX_PLAN_ID_LEN))]
+    pub plan_id: Option<String>,
+}
+
+/// Input to [`super::AdminService::get_account`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct GetAccount {
+    pub account_id: Uuid,
+}
+
+/// Input to [`super::AdminService::list_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListSessions {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// Only lists sessions whose device name contains this, ignoring case.
+    #[validate(length(min = 1, max = MAX_DEVICE_NAME_FILTER_LEN))]
+    pub device_name_contains: Option<String>,
+}
+
+/// Input to [`super::AdminService::set_plan`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetPlan {
+    #[validate(
+        length(min = 1, max = MAX_PLAN_ID_LEN),
+        custom(function = "plan_id_charset")
+    )]
+    pub id: String,
+    #[validate(custom(function = "single_user"))]
+    pub max_users: u32,
+    pub max_scripts: u32,
+    pub max_sessions: u32,
+    #[validate(range(max = MAX_PLAN_SIZE))]
+    pub max_size: u64,
+}
+
+/// Input to [`super::AdminService::set_default_attribute`]. `attributes`
+/// validates the name, type and description itself.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetDefaultAttribute {
+    pub name: String,
+    pub r#type: Option<AttributeType>,
+    pub description: String,
+}
+
+/// Input to [`super::AdminService::list_user_attributes`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct ListUserAttributes {
+    pub user_id: Uuid,
+}
+
+/// Input to [`super::AdminService::list_audit_events`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+#[validate(schema(function = "audit_bounds_in_order"))]
+pub struct ListAuditEvents {
+    #[validate(range(max = MAX_OFFSET))]
+    pub offset: u64,
+    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
+    pub limit: u32,
+    /// Only actions of this user.
+    pub actor_user_id: Option<Uuid>,
+    /// Only actions on this target.
+    #[validate(length(min = 1, max = MAX_AUDIT_TARGET_FILTER_LEN))]
+    pub target_id: Option<String>,
+    /// Only actions answered at or after this.
+    pub since: Option<SystemTime>,
+    /// Only actions answered before this.
+    pub until: Option<SystemTime>,
+}
+
+fn audit_bounds_in_order(input: &ListAuditEvents) -> Result<(), ValidationError> {
+    bounds_in_order(input.since, input.until)
+}
+
+/// Input to [`super::AdminService::stats_history`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+#[validate(schema(function = "history_bounds_in_order"))]
+pub struct GetStatsHistory {
+    /// Only samples taken at or after this.
+    pub since: Option<SystemTime>,
+    /// Only samples taken before this.
+    pub until: Option<SystemTime>,
+}
+
+fn history_bounds_in_order(input: &GetStatsHistory) -> Result<(), ValidationError> {
+    bounds_in_order(input.since, input.until)
+}
+
+fn bounds_in_order(
+    since: Option<SystemTime>,
+    until: Option<SystemTime>,
+) -> Result<(), ValidationError> {
+    match (since, until) {
+        (Some(since), Some(until)) if until < since => Err(invalid(
+            "range",
+            "until must not be before since".to_string(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Input to [`super::AdminService::list_reports`].
@@ -314,20 +511,6 @@ pub struct CreateIcon {
     pub content: Vec<u8>,
 }
 
-/// Server-wide counters, returned by [`super::AdminService::stats`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stats {
-    pub user_count: u64,
-    pub admin_count: u64,
-    pub account_count: u64,
-    pub open_session_count: u64,
-    pub script_count: u64,
-    pub public_script_count: u64,
-    pub changelog_entry_count: u64,
-    /// Total size, in bytes, of everything stored by every account.
-    pub total_size: u64,
-}
-
 /// A user as listed by [`super::AdminService::list_users`], alongside the
 /// plan its account is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,5 +534,30 @@ pub struct UserDetails {
     pub account: Account,
     pub plan: Plan,
     /// The user's open sessions, oldest first.
+    pub sessions: Vec<Session>,
+}
+
+/// Everything [`super::AdminService::get_script`] returns about one script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDetails {
+    pub script: Script,
+    /// How many users have it enabled.
+    pub enabled_by_count: u64,
+}
+
+/// Everything [`super::AdminService::get_account`] returns about one
+/// account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDetails {
+    pub account: Account,
+    pub plan: Plan,
+    /// Every user of the account, oldest first.
+    pub users: Vec<User>,
+    /// How many scripts its users have enabled (the plan's `max_scripts`).
+    pub enabled_scripts: u64,
+    /// How many sessions its users have open that count toward the plan's
+    /// `max_sessions` (admin sessions don't).
+    pub open_sessions: u64,
+    /// Every session its users have open, admin ones included, oldest first.
     pub sessions: Vec<Session>,
 }

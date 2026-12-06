@@ -6,18 +6,22 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetUser, ListReports, ListScripts, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    SetAccountPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
+    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
+    ListScripts, ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions,
+    ScriptContent, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
+    Stats, UpdateScript, UserSummary,
 };
 use crate::domains::accounts::Account;
+use crate::domains::attributes::{Attribute, AttributeType};
+use crate::domains::audit::AuditEvent;
 use crate::domains::plans::Plan;
 use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
     Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
-use crate::domains::users::Role;
+use crate::domains::users::{Role, User, UserSort as DomainUserSort};
 use crate::tools::auth;
 
 pub mod proto {
@@ -27,13 +31,19 @@ pub mod proto {
 use proto::{
     CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
     DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
-    GetReportRequest, GetReportResponse, GetStatsRequest, GetStatsResponse, GetUserRequest,
-    GetUserResponse, ListPlansRequest, ListPlansResponse, ListReportsRequest, ListReportsResponse,
-    ListScriptsRequest, ListScriptsResponse, ListUsersRequest, ListUsersResponse, ReportDeviceType,
+    GetAccountRequest, GetAccountResponse, GetReportRequest, GetReportResponse, GetScriptRequest,
+    GetScriptResponse, GetStatsHistoryRequest, GetStatsHistoryResponse, GetStatsRequest,
+    GetStatsResponse, GetUserRequest, GetUserResponse, ListAccountsRequest, ListAccountsResponse,
+    ListAuditEventsRequest, ListAuditEventsResponse, ListPlansRequest, ListPlansResponse,
+    ListReportsRequest, ListReportsResponse, ListScriptsRequest, ListScriptsResponse,
+    ListSessionsRequest, ListSessionsResponse, ListUserAttributesRequest,
+    ListUserAttributesResponse, ListUsersRequest, ListUsersResponse, ReportDeviceType,
     RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
     RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse,
+    SetDefaultAttributeRequest, SetDefaultAttributeResponse, SetPlanRequest, SetPlanResponse,
     SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
-    SetUserRoleResponse, UpdateScriptRequest, UpdateScriptResponse, UserRole,
+    SetUserRoleResponse, StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole,
+    UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
 };
 
@@ -152,6 +162,62 @@ fn device_type_filter(device_type: i32) -> Result<Option<DeviceType>, Status> {
     }
 }
 
+/// Maps a proto role filter to the domain's: `None` (no filter) for
+/// USER_ROLE_UNSPECIFIED, INVALID_ARGUMENT for a value this server doesn't
+/// know.
+fn role_filter(role: i32) -> Result<Option<Role>, Status> {
+    match UserRole::try_from(role) {
+        Ok(UserRole::Unspecified) => Ok(None),
+        Ok(UserRole::User) => Ok(Some(Role::User)),
+        Ok(UserRole::Admin) => Ok(Some(Role::Admin)),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "invalid role: unknown value {role}"
+        ))),
+    }
+}
+
+fn user_sort(sort: i32) -> Result<DomainUserSort, Status> {
+    match UserSort::try_from(sort) {
+        Ok(UserSort::Unspecified) => Ok(DomainUserSort::CreatedAsc),
+        Ok(UserSort::CreatedDesc) => Ok(DomainUserSort::CreatedDesc),
+        Ok(UserSort::TotalSizeDesc) => Ok(DomainUserSort::TotalSizeDesc),
+        Ok(UserSort::UsernameAsc) => Ok(DomainUserSort::UsernameAsc),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "invalid sort: unknown value {sort}"
+        ))),
+    }
+}
+
+/// An optional string filter: empty reads as unset.
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// An optional Unix-seconds bound: `0` reads as unset, a negative one is
+/// INVALID_ARGUMENT.
+fn time_bound(field: &str, secs: i64) -> Result<Option<SystemTime>, Status> {
+    match u64::try_from(secs) {
+        Ok(0) => Ok(None),
+        Ok(secs) => Ok(Some(UNIX_EPOCH + std::time::Duration::from_secs(secs))),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "invalid {field}: must not be negative"
+        ))),
+    }
+}
+
+fn attribute_type_into_domain(r#type: i32) -> Option<AttributeType> {
+    match proto::AttributeType::try_from(r#type) {
+        Ok(proto::AttributeType::String) => Some(AttributeType::String),
+        Ok(proto::AttributeType::Integer) => Some(AttributeType::Integer),
+        Ok(proto::AttributeType::Float) => Some(AttributeType::Float),
+        Ok(proto::AttributeType::Boolean) => Some(AttributeType::Boolean),
+        Ok(proto::AttributeType::Date) => Some(AttributeType::Date),
+        Ok(proto::AttributeType::Amount) => Some(AttributeType::Amount),
+        Ok(proto::AttributeType::Select) => Some(AttributeType::Select),
+        Ok(proto::AttributeType::Unspecified) | Err(_) => None,
+    }
+}
+
 fn unix_secs(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -170,16 +236,7 @@ impl AdminServiceTrait for GrpcService {
             .await
             .map_err(|err| to_status(err, "get stats"))?;
 
-        Ok(Response::new(GetStatsResponse {
-            user_count: stats.user_count,
-            admin_count: stats.admin_count,
-            account_count: stats.account_count,
-            open_session_count: stats.open_session_count,
-            script_count: stats.script_count,
-            public_script_count: stats.public_script_count,
-            changelog_entry_count: stats.changelog_entry_count,
-            total_size: stats.total_size,
-        }))
+        Ok(Response::new(stats.into()))
     }
 
     async fn list_users(
@@ -188,14 +245,18 @@ impl AdminServiceTrait for GrpcService {
     ) -> Result<Response<ListUsersResponse>, Status> {
         let request = request.into_inner();
         let page = request.page.unwrap_or_default();
+        let role = role_filter(request.role)?;
+        let sort = user_sort(request.sort)?;
 
         let page = self
             .service
             .list_users(ListUsers {
                 offset: page.offset,
                 limit: page.limit,
-                username_contains: (!request.username_contains.is_empty())
-                    .then_some(request.username_contains),
+                username_contains: non_empty(request.username_contains),
+                role,
+                plan_id: non_empty(request.plan_id),
+                sort,
             })
             .await
             .map_err(|err| to_status(err, "list users"))?;
@@ -238,6 +299,7 @@ impl AdminServiceTrait for GrpcService {
         request: Request<SetUserRoleRequest>,
     ) -> Result<Response<SetUserRoleResponse>, Status> {
         let actor_id = auth::session(&request)?.user_id();
+        auth::audit_target(&request, &request.get_ref().user_id);
         let request = request.into_inner();
         let user_id = parse_uuid("user_id", &request.user_id)?;
         let role = match UserRole::try_from(request.role) {
@@ -265,6 +327,7 @@ impl AdminServiceTrait for GrpcService {
         request: Request<DeleteUserRequest>,
     ) -> Result<Response<DeleteUserResponse>, Status> {
         let actor_id = auth::session(&request)?.user_id();
+        auth::audit_target(&request, &request.get_ref().user_id);
         let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
 
         self.service
@@ -294,6 +357,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<SetAccountPlanRequest>,
     ) -> Result<Response<SetAccountPlanResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().account_id);
         let request = request.into_inner();
         let account_id = parse_uuid("account_id", &request.account_id)?;
 
@@ -312,6 +376,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<RevokeSessionRequest>,
     ) -> Result<Response<RevokeSessionResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().session_id);
         let session_id = parse_uuid("session_id", &request.into_inner().session_id)?;
 
         self.service
@@ -326,6 +391,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<RevokeUserSessionsRequest>,
     ) -> Result<Response<RevokeUserSessionsResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().user_id);
         let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
 
         let revoked = self
@@ -341,13 +407,19 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<ListScriptsRequest>,
     ) -> Result<Response<ListScriptsResponse>, Status> {
-        let page = request.into_inner().page.unwrap_or_default();
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+        let owner_user_id = parse_optional_uuid("owner_user_id", &request.owner_user_id)?;
 
         let page = self
             .service
             .list_scripts(ListScripts {
                 offset: page.offset,
                 limit: page.limit,
+                owner_user_id,
+                script_type: non_empty(request.r#type),
+                is_public: request.is_public,
+                name_contains: non_empty(request.name_contains),
             })
             .await
             .map_err(|err| to_status(err, "list scripts"))?;
@@ -362,6 +434,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<SetScriptVisibilityRequest>,
     ) -> Result<Response<SetScriptVisibilityResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().script_id);
         let request = request.into_inner();
         let script_id = parse_uuid("script_id", &request.script_id)?;
 
@@ -380,6 +453,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<DeleteScriptRequest>,
     ) -> Result<Response<DeleteScriptResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().script_id);
         let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
 
         self.service
@@ -395,6 +469,7 @@ impl AdminServiceTrait for GrpcService {
         request: Request<CreateScriptRequest>,
     ) -> Result<Response<CreateScriptResponse>, Status> {
         let actor_id = auth::session(&request)?.user_id();
+        let audit_target = auth::AuditTarget::of(&request);
         let content = content_into_domain(request.into_inner().content)?;
 
         let script = self
@@ -402,6 +477,8 @@ impl AdminServiceTrait for GrpcService {
             .create_script(CreateScript { actor_id, content })
             .await
             .map_err(|err| to_status(err, "create script"))?;
+        // Only now is there something to name: the script just created.
+        audit_target.set(&script.id().to_string());
 
         Ok(Response::new(CreateScriptResponse {
             script: Some(script.into()),
@@ -412,6 +489,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<UpdateScriptRequest>,
     ) -> Result<Response<UpdateScriptResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().script_id);
         let request = request.into_inner();
         let script_id = parse_uuid("script_id", &request.script_id)?;
         let content = content_into_domain(request.content)?;
@@ -431,6 +509,7 @@ impl AdminServiceTrait for GrpcService {
         &self,
         request: Request<CreateIconRequest>,
     ) -> Result<Response<CreateIconResponse>, Status> {
+        let audit_target = auth::AuditTarget::of(&request);
         let content = request.into_inner().content;
 
         let icon = self
@@ -438,6 +517,7 @@ impl AdminServiceTrait for GrpcService {
             .create_icon(CreateIcon { content })
             .await
             .map_err(|err| to_status(err, "create icon"))?;
+        audit_target.set(&icon.id().to_string());
 
         Ok(Response::new(CreateIconResponse {
             icon_id: icon.id().to_string(),
@@ -488,6 +568,324 @@ impl AdminServiceTrait for GrpcService {
             summary: Some(stored.summary.into()),
             report: stored.report,
         }))
+    }
+
+    async fn get_script(
+        &self,
+        request: Request<GetScriptRequest>,
+    ) -> Result<Response<GetScriptResponse>, Status> {
+        let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
+
+        let details = self
+            .service
+            .get_script(GetScript { script_id })
+            .await
+            .map_err(|err| to_status(err, "get script"))?;
+
+        let content = script_content(&details.script);
+        Ok(Response::new(GetScriptResponse {
+            script: Some(details.script.into()),
+            enabled_by_count: details.enabled_by_count,
+            content: Some(content),
+        }))
+    }
+
+    async fn list_accounts(
+        &self,
+        request: Request<ListAccountsRequest>,
+    ) -> Result<Response<ListAccountsResponse>, Status> {
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+
+        let page = self
+            .service
+            .list_accounts(ListAccounts {
+                offset: page.offset,
+                limit: page.limit,
+                plan_id: non_empty(request.plan_id),
+            })
+            .await
+            .map_err(|err| to_status(err, "list accounts"))?;
+
+        Ok(Response::new(ListAccountsResponse {
+            accounts: page.accounts.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    async fn get_account(
+        &self,
+        request: Request<GetAccountRequest>,
+    ) -> Result<Response<GetAccountResponse>, Status> {
+        let account_id = parse_uuid("account_id", &request.into_inner().account_id)?;
+
+        let details = self
+            .service
+            .get_account(GetAccount { account_id })
+            .await
+            .map_err(|err| to_status(err, "get account"))?;
+
+        let plan_id = details.plan.id().to_string();
+        Ok(Response::new(GetAccountResponse {
+            users: details
+                .users
+                .into_iter()
+                .map(|user: User| {
+                    UserSummary {
+                        user,
+                        plan_id: plan_id.clone(),
+                    }
+                    .into()
+                })
+                .collect(),
+            account: Some(details.account.into()),
+            plan: Some(details.plan.into()),
+            enabled_scripts: u32::try_from(details.enabled_scripts).unwrap_or(u32::MAX),
+            open_sessions: u32::try_from(details.open_sessions).unwrap_or(u32::MAX),
+            sessions: details.sessions.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn list_sessions(
+        &self,
+        request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+
+        let page = self
+            .service
+            .list_sessions(ListSessions {
+                offset: page.offset,
+                limit: page.limit,
+                device_name_contains: non_empty(request.device_name_contains),
+            })
+            .await
+            .map_err(|err| to_status(err, "list sessions"))?;
+
+        Ok(Response::new(ListSessionsResponse {
+            sessions: page.sessions.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    async fn set_plan(
+        &self,
+        request: Request<SetPlanRequest>,
+    ) -> Result<Response<SetPlanResponse>, Status> {
+        if let Some(plan) = &request.get_ref().plan {
+            auth::audit_target(&request, &plan.id);
+        }
+        let plan = request
+            .into_inner()
+            .plan
+            .ok_or_else(|| Status::invalid_argument("missing plan"))?;
+
+        self.service
+            .set_plan(SetPlan {
+                id: plan.id,
+                max_users: plan.max_users,
+                max_scripts: plan.max_scripts,
+                max_sessions: plan.max_sessions,
+                max_size: plan.max_size,
+            })
+            .await
+            .map_err(|err| to_status(err, "set plan"))?;
+
+        Ok(Response::new(SetPlanResponse {}))
+    }
+
+    async fn set_default_attribute(
+        &self,
+        request: Request<SetDefaultAttributeRequest>,
+    ) -> Result<Response<SetDefaultAttributeResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().name);
+        let request = request.into_inner();
+
+        let attribute = self
+            .service
+            .set_default_attribute(SetDefaultAttribute {
+                name: request.name,
+                r#type: attribute_type_into_domain(request.r#type),
+                description: request.description,
+            })
+            .await
+            .map_err(|err| to_status(err, "set default attribute"))?;
+
+        Ok(Response::new(SetDefaultAttributeResponse {
+            attribute: Some(attribute.into()),
+        }))
+    }
+
+    async fn list_user_attributes(
+        &self,
+        request: Request<ListUserAttributesRequest>,
+    ) -> Result<Response<ListUserAttributesResponse>, Status> {
+        let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
+
+        let attributes = self
+            .service
+            .list_user_attributes(ListUserAttributes { user_id })
+            .await
+            .map_err(|err| to_status(err, "list user attributes"))?;
+
+        Ok(Response::new(ListUserAttributesResponse {
+            attributes: attributes.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn list_audit_events(
+        &self,
+        request: Request<ListAuditEventsRequest>,
+    ) -> Result<Response<ListAuditEventsResponse>, Status> {
+        let request = request.into_inner();
+        let page = request.page.unwrap_or_default();
+        let actor_user_id = parse_optional_uuid("actor_user_id", &request.actor_user_id)?;
+        let since = time_bound("since", request.since)?;
+        let until = time_bound("until", request.until)?;
+
+        let page = self
+            .service
+            .list_audit_events(ListAuditEvents {
+                offset: page.offset,
+                limit: page.limit,
+                actor_user_id,
+                target_id: non_empty(request.target_id),
+                since,
+                until,
+            })
+            .await
+            .map_err(|err| to_status(err, "list audit events"))?;
+
+        Ok(Response::new(ListAuditEventsResponse {
+            events: page.events.into_iter().map(Into::into).collect(),
+            total: page.total,
+        }))
+    }
+
+    async fn get_stats_history(
+        &self,
+        request: Request<GetStatsHistoryRequest>,
+    ) -> Result<Response<GetStatsHistoryResponse>, Status> {
+        let request = request.into_inner();
+        let since = time_bound("since", request.since)?;
+        let until = time_bound("until", request.until)?;
+
+        let samples = self
+            .service
+            .stats_history(GetStatsHistory { since, until })
+            .await
+            .map_err(|err| to_status(err, "get stats history"))?;
+
+        Ok(Response::new(GetStatsHistoryResponse {
+            samples: samples
+                .into_iter()
+                .map(|sample| StatsSample {
+                    at: unix_secs(sample.at),
+                    stats: Some(sample.stats.into()),
+                })
+                .collect(),
+        }))
+    }
+}
+
+impl From<Stats> for GetStatsResponse {
+    fn from(stats: Stats) -> Self {
+        Self {
+            user_count: stats.user_count,
+            admin_count: stats.admin_count,
+            account_count: stats.account_count,
+            open_session_count: stats.open_session_count,
+            script_count: stats.script_count,
+            public_script_count: stats.public_script_count,
+            changelog_entry_count: stats.changelog_entry_count,
+            total_size: stats.total_size,
+        }
+    }
+}
+
+impl From<AuditEvent> for proto::AuditEvent {
+    fn from(event: AuditEvent) -> Self {
+        Self {
+            id: event.id().to_string(),
+            at: unix_secs(event.at()),
+            actor_user_id: event.actor_user_id().to_string(),
+            method: event.method().to_string(),
+            target_id: event.target_id().unwrap_or_default().to_string(),
+            status_code: event.status_code().to_string(),
+        }
+    }
+}
+
+impl From<Attribute> for proto::Attribute {
+    fn from(attribute: Attribute) -> Self {
+        let r#type = match attribute.r#type() {
+            AttributeType::String => proto::AttributeType::String,
+            AttributeType::Integer => proto::AttributeType::Integer,
+            AttributeType::Float => proto::AttributeType::Float,
+            AttributeType::Boolean => proto::AttributeType::Boolean,
+            AttributeType::Date => proto::AttributeType::Date,
+            AttributeType::Amount => proto::AttributeType::Amount,
+            AttributeType::Select => proto::AttributeType::Select,
+        };
+        Self {
+            id: attribute.id().to_string(),
+            name: attribute.name().to_string(),
+            r#type: r#type as i32,
+            description: attribute.description().to_string(),
+            is_default: attribute.is_default(),
+            user_id: attribute
+                .user_id()
+                .map(|user_id| user_id.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Everything `UpdateScript` takes, as `script` currently stores it.
+fn script_content(script: &Script) -> proto::ScriptContent {
+    proto::ScriptContent {
+        name: script.name().to_string(),
+        is_public: script.is_public(),
+        script: script.script().to_string(),
+        description: script.description().to_string(),
+        short_description: script.short_description().to_string(),
+        allowed_domains: script.allowed_domains().to_vec(),
+        r#type: script.r#type().to_string(),
+        parameters: script
+            .parameters()
+            .iter()
+            .map(|(key, parameter)| {
+                let r#type = match parameter.parameter_type {
+                    ScriptParameterType::String => proto::script_parameter::Type::String,
+                    ScriptParameterType::Number => proto::script_parameter::Type::Number,
+                    ScriptParameterType::Boolean => proto::script_parameter::Type::Boolean,
+                };
+                (
+                    key.clone(),
+                    proto::ScriptParameter {
+                        label: parameter.label.clone(),
+                        placeholder: parameter.placeholder.clone(),
+                        r#type: r#type as i32,
+                        required: parameter.required,
+                        secret: parameter.secret,
+                        choices: parameter
+                            .choices
+                            .iter()
+                            .map(|choice| proto::script_parameter::Choice {
+                                value: choice.value.clone(),
+                                label: choice.label.clone(),
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect(),
+        icon_id: script
+            .icon_id()
+            .map(|icon_id| icon_id.to_string())
+            .unwrap_or_default(),
+        uses_browser: script.uses_browser(),
     }
 }
 
@@ -680,7 +1078,7 @@ mod tests {
             .list_users(authorized(
                 ListUsersRequest {
                     page: page(10),
-                    username_contains: String::new(),
+                    ..Default::default()
                 },
                 &admin_token,
             ))
@@ -933,7 +1331,7 @@ mod tests {
 
         let err = client(&url)
             .await
-            .list_scripts(authorized(ListScriptsRequest { page: None }, &admin_token))
+            .list_scripts(authorized(ListScriptsRequest::default(), &admin_token))
             .await
             .unwrap_err();
 
@@ -1313,5 +1711,401 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn every_admin_action_is_audited_with_its_target_and_outcome() {
+        let (url, database) = start_server().await;
+        let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
+        let (user_id, user_token) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        client
+            .set_user_role(authorized(
+                SetUserRoleRequest {
+                    user_id: user_id.to_string(),
+                    role: UserRole::User as i32,
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+        // Refused by the service: still recorded, with its code.
+        client
+            .delete_user(authorized(
+                DeleteUserRequest {
+                    user_id: admin_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        // Refused by the middleware: recorded, with no target.
+        client
+            .delete_user(authorized(
+                DeleteUserRequest {
+                    user_id: admin_id.to_string(),
+                },
+                &user_token,
+            ))
+            .await
+            .unwrap_err();
+        // Reads aren't recorded.
+        client
+            .get_stats(authorized(GetStatsRequest {}, &admin_token))
+            .await
+            .unwrap();
+
+        let response = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(10),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.total, 3);
+        let events: Vec<_> = response
+            .events
+            .iter()
+            .map(|event| {
+                (
+                    event.actor_user_id.clone(),
+                    event.method.as_str(),
+                    event.target_id.as_str(),
+                    event.status_code.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    user_id.to_string(),
+                    "/admin.v1.AdminService/DeleteUser",
+                    "",
+                    "PERMISSION_DENIED",
+                ),
+                (
+                    admin_id.to_string(),
+                    "/admin.v1.AdminService/DeleteUser",
+                    admin_id.to_string().as_str(),
+                    "FAILED_PRECONDITION",
+                ),
+                (
+                    admin_id.to_string(),
+                    "/admin.v1.AdminService/SetUserRole",
+                    user_id.to_string().as_str(),
+                    "OK",
+                ),
+            ]
+        );
+
+        let response = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(10),
+                    target_id: user_id.to_string(),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 1);
+    }
+
+    #[tokio::test]
+    async fn an_admin_filters_and_sorts_users() {
+        let (url, database) = start_server().await;
+        let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        let response = client
+            .list_users(authorized(
+                ListUsersRequest {
+                    page: page(10),
+                    role: UserRole::User as i32,
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 1);
+        assert_eq!(response.users[0].id, alice_id.to_string());
+
+        let response = client
+            .list_users(authorized(
+                ListUsersRequest {
+                    page: page(10),
+                    sort: proto::UserSort::UsernameAsc as i32,
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let ids: Vec<_> = response.users.iter().map(|user| user.id.clone()).collect();
+        assert_eq!(ids, vec![alice_id.to_string(), admin_id.to_string()]);
+
+        let response = client
+            .list_users(authorized(
+                ListUsersRequest {
+                    page: page(10),
+                    plan_id: "basic".to_string(),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 0);
+    }
+
+    #[tokio::test]
+    async fn an_admin_reads_an_account_and_every_session() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        // `insert_user` gives each user an account with its own id.
+        let response = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.account.unwrap().id, alice_id.to_string());
+        assert_eq!(response.plan.unwrap().id, "free");
+        assert_eq!(response.users.len(), 1);
+        assert_eq!(response.users[0].username, "alice");
+        assert_eq!(response.open_sessions, 1);
+        assert_eq!(response.sessions.len(), 1);
+        assert_eq!(response.enabled_scripts, 0);
+
+        let err = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: Uuid::now_v7().to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let response = client
+            .list_accounts(authorized(
+                ListAccountsRequest {
+                    page: page(10),
+                    plan_id: "free".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 2);
+
+        let response = client
+            .list_sessions(authorized(
+                ListSessionsRequest {
+                    page: page(10),
+                    device_name_contains: "LAP".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 2);
+    }
+
+    #[tokio::test]
+    async fn an_admin_creates_and_edits_a_plan() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let mut client = client(&url).await;
+        let plan = proto::Plan {
+            id: "pro".to_string(),
+            max_users: 1,
+            max_scripts: 50,
+            max_sessions: 10,
+            max_size: 1 << 30,
+        };
+
+        client
+            .set_plan(authorized(
+                SetPlanRequest {
+                    plan: Some(plan.clone()),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+        client
+            .set_plan(authorized(
+                SetPlanRequest {
+                    plan: Some(proto::Plan {
+                        max_scripts: 60,
+                        ..plan.clone()
+                    }),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        let plans = client
+            .list_plans(authorized(ListPlansRequest {}, &admin_token))
+            .await
+            .unwrap()
+            .into_inner()
+            .plans;
+        let pro = plans.iter().find(|plan| plan.id == "pro").unwrap();
+        assert_eq!(pro.max_scripts, 60);
+
+        for invalid in [
+            None,
+            Some(proto::Plan {
+                max_users: 2,
+                ..plan.clone()
+            }),
+            Some(proto::Plan {
+                id: "Pro".to_string(),
+                ..plan
+            }),
+        ] {
+            let err = client
+                .set_plan(authorized(SetPlanRequest { plan: invalid }, &admin_token))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admin_adds_a_default_attribute_but_never_changes_its_type() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        let attribute = client
+            .set_default_attribute(authorized(
+                SetDefaultAttributeRequest {
+                    name: "policy_number".to_string(),
+                    r#type: proto::AttributeType::String as i32,
+                    description: "Policy".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .attribute
+            .unwrap();
+        assert!(attribute.is_default);
+        assert_eq!(attribute.user_id, "");
+
+        let err = client
+            .set_default_attribute(authorized(
+                SetDefaultAttributeRequest {
+                    name: "policy_number".to_string(),
+                    r#type: proto::AttributeType::Integer as i32,
+                    description: String::new(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let attributes = client
+            .list_user_attributes(authorized(
+                ListUserAttributesRequest {
+                    user_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .attributes;
+        assert!(attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_script_tells_how_many_users_enabled_it() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let mut client = client(&url).await;
+
+        let created = client
+            .create_script(authorized(
+                CreateScriptRequest {
+                    content: script_content("Ameli", ""),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .script
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
+        )
+        .bind(alice_id)
+        .bind(Uuid::parse_str(&created.id).unwrap())
+        .execute(&*database)
+        .await
+        .unwrap();
+
+        let response = client
+            .get_script(authorized(
+                GetScriptRequest {
+                    script_id: created.id.clone(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.enabled_by_count, 1);
+        assert_eq!(response.content.unwrap().name, "Ameli");
+
+        // The audit trail names what was created.
+        let events = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(10),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .events;
+        assert_eq!(events[0].method, "/admin.v1.AdminService/CreateScript");
+        assert_eq!(events[0].target_id, created.id);
     }
 }

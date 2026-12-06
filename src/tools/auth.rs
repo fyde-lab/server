@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use http::{HeaderMap, Request, Response};
@@ -8,6 +8,7 @@ use tonic::Status;
 use tonic::body::Body;
 use tower::{Layer, Service};
 
+use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::sessions::{Session, SessionsService};
 use crate::domains::users::{FetchUserById, Role, UsersService};
 use crate::domains::{admin, clients};
@@ -41,19 +42,31 @@ const UNAUTHENTICATED_PATHS: [&str; 8] = [
 const ADMIN_PATH_PREFIXES: [&str; 2] = [admin::PATH_PREFIX, clients::PATH_PREFIX];
 
 /// Authenticates every gRPC call against an active session before it
-/// reaches its handler, and checks calls to the admin API come from an
-/// admin. Wired into the server once, in `lib.rs`'s `serve`, via
-/// [`tonic::transport::Server::layer`] — individual `grpc_handler.rs` files
-/// never authenticate or authorize a call themselves.
+/// reaches its handler, checks calls to the admin API come from an admin,
+/// and records each call to the admin API in the audit trail (see
+/// [`crate::domains::audit`]) once it's answered. Wired into the server
+/// once, in `lib.rs`'s `serve`, via [`tonic::transport::Server::layer`] —
+/// individual `grpc_handler.rs` files never authenticate or authorize a call
+/// themselves; an admin handler only names what its call targets
+/// ([`audit_target`]).
 #[derive(Clone)]
 pub struct AuthLayer {
     sessions: Arc<dyn SessionsService>,
     users: Arc<dyn UsersService>,
+    audit: Arc<dyn AuditService>,
 }
 
 impl AuthLayer {
-    pub fn new(sessions: Arc<dyn SessionsService>, users: Arc<dyn UsersService>) -> Self {
-        Self { sessions, users }
+    pub fn new(
+        sessions: Arc<dyn SessionsService>,
+        users: Arc<dyn UsersService>,
+        audit: Arc<dyn AuditService>,
+    ) -> Self {
+        Self {
+            sessions,
+            users,
+            audit,
+        }
     }
 }
 
@@ -65,6 +78,7 @@ impl<S> Layer<S> for AuthLayer {
             inner,
             sessions: self.sessions.clone(),
             users: self.users.clone(),
+            audit: self.audit.clone(),
         }
     }
 }
@@ -74,6 +88,111 @@ pub struct AuthMiddleware<S> {
     inner: S,
     sessions: Arc<dyn SessionsService>,
     users: Arc<dyn UsersService>,
+    audit: Arc<dyn AuditService>,
+}
+
+/// What an admin call targets, filled in by its handler (see
+/// [`audit_target`]) and read back by [`AuthMiddleware`] once the call is
+/// answered. Shared, since the handler only sees a copy of the request's
+/// extensions.
+#[derive(Clone, Default)]
+pub struct AuditTarget(Arc<Mutex<Option<String>>>);
+
+impl AuditTarget {
+    /// `request`'s, for a handler that only knows its target once it has
+    /// consumed the request (e.g. the id of what it created). A detached
+    /// one, which nothing reads, outside an admin call.
+    pub fn of<T>(request: &tonic::Request<T>) -> Self {
+        request
+            .extensions()
+            .get::<AuditTarget>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Names what the call targets (a user, script, plan... id).
+    pub fn set(&self, target: &str) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(target.to_string());
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|mut target| target.take())
+    }
+}
+
+/// Names what an admin call targets (a user, script, plan... id) for its
+/// audit event. A no-op outside an admin call.
+pub fn audit_target<T>(request: &tonic::Request<T>, target: &str) {
+    AuditTarget::of(request).set(target);
+}
+
+/// Whether `path` is under one of [`ADMIN_PATH_PREFIXES`].
+fn is_admin_path(path: &str) -> bool {
+    ADMIN_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// The gRPC status `response` carries in its headers, as its canonical
+/// name (`"NOT_FOUND"`...): a handler's error is answered trailers-only, so
+/// its status is there. None there means the call succeeded, its `OK` in
+/// the trailers that follow the body (every admin RPC is unary).
+fn status_name<B>(response: &Response<B>) -> &'static str {
+    let code = response
+        .headers()
+        .get("grpc-status")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i32>().ok())
+        .map(tonic::Code::from_i32)
+        .unwrap_or(tonic::Code::Ok);
+    code_name(code)
+}
+
+fn code_name(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "CANCELLED",
+        tonic::Code::Unknown => "UNKNOWN",
+        tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+        tonic::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        tonic::Code::NotFound => "NOT_FOUND",
+        tonic::Code::AlreadyExists => "ALREADY_EXISTS",
+        tonic::Code::PermissionDenied => "PERMISSION_DENIED",
+        tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        tonic::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        tonic::Code::Aborted => "ABORTED",
+        tonic::Code::OutOfRange => "OUT_OF_RANGE",
+        tonic::Code::Unimplemented => "UNIMPLEMENTED",
+        tonic::Code::Internal => "INTERNAL",
+        tonic::Code::Unavailable => "UNAVAILABLE",
+        tonic::Code::DataLoss => "DATA_LOSS",
+        tonic::Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+/// Records a call to the admin API in the audit trail. A failure is only
+/// logged: the call was already answered, and the trail mustn't take the
+/// admin API down with it.
+async fn record_audit_event(
+    audit: &Arc<dyn AuditService>,
+    session: &Session,
+    path: String,
+    target_id: Option<String>,
+    status_code: &str,
+) {
+    let result = audit
+        .record(RecordAuditEvent {
+            actor_user_id: session.user_id(),
+            method: path,
+            target_id,
+            status_code: status_code.to_string(),
+        })
+        .await;
+    if let Err(err) = result {
+        tracing::error!(error = %err, "failed to record an audit event");
+    }
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -95,18 +214,46 @@ where
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
         let sessions = self.sessions.clone();
         let users = self.users.clone();
+        let audit = self.audit.clone();
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
-            let path = request.uri().path();
-            match authenticate(&sessions, path, request.headers()).await {
+            let path = request.uri().path().to_string();
+            match authenticate(&sessions, &path, request.headers()).await {
                 Ok(Some(session)) => {
                     logging::record_user_id(session.user_id());
-                    if let Err(status) = authorize(&users, path, &session).await {
+                    let audited = is_admin_path(&path);
+                    if let Err(status) = authorize(&users, &path, &session).await {
+                        if audited {
+                            record_audit_event(
+                                &audit,
+                                &session,
+                                path,
+                                None,
+                                code_name(status.code()),
+                            )
+                            .await;
+                        }
                         return Ok(status.into_http());
                     }
-                    request.extensions_mut().insert(session);
-                    inner.call(request).await
+                    if !audited {
+                        request.extensions_mut().insert(session);
+                        return inner.call(request).await;
+                    }
+
+                    let target = AuditTarget::default();
+                    request.extensions_mut().insert(target.clone());
+                    request.extensions_mut().insert(session.clone());
+                    let response = inner.call(request).await?;
+                    record_audit_event(
+                        &audit,
+                        &session,
+                        path,
+                        target.take(),
+                        status_name(&response),
+                    )
+                    .await;
+                    Ok(response)
                 }
                 Ok(None) => inner.call(request).await,
                 Err(status) => Ok(status.into_http()),
@@ -158,10 +305,7 @@ async fn authorize(
     path: &str,
     session: &Session,
 ) -> Result<(), Status> {
-    if !ADMIN_PATH_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
-    {
+    if !is_admin_path(path) {
         return Ok(());
     }
 
@@ -467,5 +611,46 @@ mod tests {
         .await;
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn only_the_admin_services_are_audited() {
+        assert!(is_admin_path("/admin.v1.AdminService/DeleteUser"));
+        assert!(is_admin_path("/clients.v1.ClientsService/DeleteClient"));
+        assert!(!is_admin_path("/changelog.v1.ChangelogService/RecordEvent"));
+    }
+
+    #[test]
+    fn a_response_without_a_grpc_status_header_succeeded() {
+        let response = Response::new(());
+
+        assert_eq!(status_name(&response), "OK");
+    }
+
+    #[test]
+    fn a_trailers_only_error_is_named_by_its_code() {
+        let mut response = Response::new(());
+        response
+            .headers_mut()
+            .insert("grpc-status", "5".parse().unwrap());
+
+        assert_eq!(status_name(&response), "NOT_FOUND");
+    }
+
+    #[test]
+    fn a_handler_names_its_target_through_the_requests_extensions() {
+        let target = AuditTarget::default();
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(target.clone());
+
+        audit_target(&request, "some-id");
+
+        assert_eq!(target.take().as_deref(), Some("some-id"));
+        assert_eq!(target.take(), None);
+    }
+
+    #[test]
+    fn naming_a_target_outside_an_admin_call_does_nothing() {
+        audit_target(&tonic::Request::new(()), "some-id");
     }
 }

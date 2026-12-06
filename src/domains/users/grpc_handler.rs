@@ -229,6 +229,8 @@ impl UsersServiceTrait for UsersGrpcService {
                         session_token: session.token().to_string(),
                         encrypted_master_key: user.encrypted_master_key().to_vec(),
                         role: ProtoRole::from(user.role()) as i32,
+                        user_id: user.id().to_string(),
+                        session_id: session.id().to_string(),
                     })),
                 }))
             }
@@ -934,6 +936,23 @@ mod tests {
         let session = grpc.sessions.fetch_by_token(&token).await.unwrap().unwrap();
 
         assert_eq!(session.name(), "fyde-cli/1.0");
+    }
+
+    #[tokio::test]
+    async fn login_says_which_user_and_session_it_opened() {
+        let (grpc, _pool) = grpc_service().await;
+        create_user(&grpc, "alice", "correct horse battery staple", "device").await;
+
+        let response = opaque_login(&grpc, "alice", "correct horse battery staple", "device").await;
+        let session = grpc
+            .sessions
+            .fetch_by_token(&response.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response.user_id, session.user_id().to_string());
+        assert_eq!(response.session_id, session.id().to_string());
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamab
 schemars = "1"
 axum = "0.8.9"
 base64 = "0.22"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.6"

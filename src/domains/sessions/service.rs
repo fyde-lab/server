@@ -6,9 +6,10 @@ use sha2::{Digest, Sha256};
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    DeleteUserSessions, ListMyAccountSessions, ListUserSessions, NewSession, Result,
-    RevokeAdminSessions, RevokeSessionById, RevokeUserSessions, Session, SessionsError,
-    SessionsService, storage_postgres::SessionsStorage,
+    DeleteUserSessions, ListAccountSessions, ListAllSessions, ListMyAccountSessions,
+    ListUserSessions, NewSession, Result, RevokeAdminSessions, RevokeSessionById,
+    RevokeUserSessions, Session, SessionsError, SessionsPage, SessionsService,
+    storage_postgres::SessionsStorage,
 };
 
 /// What the database keeps in place of a session's `token`: its SHA-256,
@@ -139,6 +140,15 @@ impl SessionsService for DefaultSessionsService {
 
     async fn count(&self) -> Result<u64> {
         self.storage.count().await
+    }
+
+    async fn list_by_account(&self, input: ListAccountSessions) -> Result<Vec<Session>> {
+        self.storage.list_by_account(input.account_id).await
+    }
+
+    async fn list(&self, input: ListAllSessions) -> Result<SessionsPage> {
+        let (sessions, total) = self.storage.list(&input).await?;
+        Ok(SessionsPage { sessions, total })
     }
 }
 
@@ -591,5 +601,60 @@ mod tests {
 
         // Asserts
         assert_eq!(deleted, 5);
+    }
+
+    #[tokio::test]
+    async fn lists_sessions_by_account_id() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+
+        // Variables
+        let account_id = Uuid::now_v7();
+        let sessions = vec![FakeSession::new().build()];
+
+        // Mocks
+        let returned = sessions.clone();
+        storage
+            .expect_list_by_account()
+            .with(eq(account_id))
+            .times(1)
+            .return_once(move |_| Ok(returned));
+
+        // Run
+        let listed = service(storage)
+            .list_by_account(ListAccountSessions { account_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(listed, sessions);
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_of_every_session() {
+        // Init
+        let mut storage = MockSessionsStorage::new();
+
+        // Variables
+        let sessions = vec![FakeSession::new().build()];
+        let input = ListAllSessions {
+            offset: 3,
+            limit: 1,
+            device_name_contains: Some("pixel".to_string()),
+        };
+
+        // Mocks
+        let returned = sessions.clone();
+        storage
+            .expect_list()
+            .with(eq(input.clone()))
+            .times(1)
+            .return_once(move |_| Ok((returned, 4)));
+
+        // Run
+        let page = service(storage).list(input).await.unwrap();
+
+        // Asserts
+        assert_eq!(page, SessionsPage { sessions, total: 4 });
     }
 }

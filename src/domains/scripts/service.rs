@@ -11,10 +11,10 @@ use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, DeleteScript, DeleteUserScripts, ListPublicScripts, ListScripts,
-    ListUserScripts, NewScript, Result, Script, ScriptMetadata, ScriptMetadataPage, ScriptsCursor,
-    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, SetScriptVisibility, UpdateScript,
-    storage_postgres::ScriptsStorage,
+    CountAccountEnabledScripts, CountScriptEnabledBy, DeleteScript, DeleteUserScripts,
+    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
+    ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
+    SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
 };
 
 /// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
@@ -341,7 +341,7 @@ impl ScriptsService for DefaultScriptsService {
     }
 
     async fn list_all(&self, input: ListScripts) -> Result<ScriptsPage> {
-        let (scripts, total) = self.storage.list_all(input.offset, input.limit).await?;
+        let (scripts, total) = self.storage.list_all(&input).await?;
         Ok(ScriptsPage { scripts, total })
     }
 
@@ -390,6 +390,10 @@ impl ScriptsService for DefaultScriptsService {
         self.storage
             .count_enabled_for_account(input.account_id)
             .await
+    }
+
+    async fn count_enabled_by(&self, input: CountScriptEnabledBy) -> Result<u64> {
+        self.storage.count_enabled_by(input.script_id).await
     }
 }
 
@@ -1371,15 +1375,18 @@ mod tests {
         let returned = scripts.clone();
         storage
             .expect_list_all()
-            .with(eq(20), eq(2))
+            .with(eq(ListScripts {
+                is_public: Some(true),
+                ..ListScripts::all(20, 2)
+            }))
             .times(1)
-            .return_once(move |_, _| Ok((returned, 30)));
+            .return_once(move |_| Ok((returned, 30)));
 
         // Run
         let page = service_with_storage(storage, Arc::new(FakeTransactor::new()))
             .list_all(ListScripts {
-                offset: 20,
-                limit: 2,
+                is_public: Some(true),
+                ..ListScripts::all(20, 2)
             })
             .await
             .unwrap();
@@ -1553,5 +1560,30 @@ mod tests {
 
         // Asserts
         assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn counts_the_users_who_enabled_a_script() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+
+        // Variables
+        let script_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_count_enabled_by()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(3));
+
+        // Run
+        let count = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            .count_enabled_by(CountScriptEnabledBy { script_id })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(count, 3);
     }
 }

@@ -303,6 +303,27 @@ pub struct ListUsers {
     pub limit: u32,
     /// Only lists users whose username contains this, ignoring case.
     pub username_contains: Option<String>,
+    /// Only lists users with this role.
+    pub role: Option<Role>,
+    /// Only lists users whose account is on this plan.
+    pub plan_id: Option<String>,
+    /// Only lists the users of this account.
+    pub account_id: Option<Uuid>,
+    pub sort: UserSort,
+}
+
+/// The order [`super::UsersService::list`] lists users in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserSort {
+    /// Oldest first.
+    #[default]
+    CreatedAsc,
+    /// Newest first.
+    CreatedDesc,
+    /// Largest `total_size` first.
+    TotalSizeDesc,
+    /// By username, ignoring case.
+    UsernameAsc,
 }
 
 /// A page of users returned by [`super::UsersService::list`].

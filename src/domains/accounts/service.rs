@@ -6,9 +6,9 @@ use crate::domains::plans::{FetchPlanById, Plan, PlansService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    Account, AccountsError, AccountsService, AccountsStats, DeleteAccount, FetchAccountById,
-    FetchAccountPlan, ListAccountsByIds, NewAccount, ReleaseSize, ReserveSize, Result,
-    SetAccountPlan, storage_postgres::AccountsStorage,
+    Account, AccountsError, AccountsPage, AccountsService, AccountsStats, DeleteAccount,
+    FetchAccountById, FetchAccountPlan, ListAccounts, ListAccountsByIds, NewAccount, ReleaseSize,
+    ReserveSize, Result, SetAccountPlan, storage_postgres::AccountsStorage,
 };
 
 /// The default [`AccountsService`] implementation: generates account ids,
@@ -185,6 +185,11 @@ impl AccountsService for DefaultAccountsService {
             account_count,
             total_size,
         })
+    }
+
+    async fn list(&self, input: ListAccounts) -> Result<AccountsPage> {
+        let (accounts, total) = self.storage.list(&input).await?;
+        Ok(AccountsPage { accounts, total })
     }
 }
 
@@ -866,5 +871,36 @@ mod tests {
                 total_size: 1024
             }
         );
+    }
+
+    #[tokio::test]
+    async fn lists_a_page_of_accounts() {
+        // Init
+        let mut storage = MockAccountsStorage::new();
+
+        // Variables
+        let accounts = vec![FakeAccount::new().build()];
+        let input = ListAccounts {
+            offset: 5,
+            limit: 1,
+            plan_id: Some("basic".to_string()),
+        };
+
+        // Mocks
+        let returned = accounts.clone();
+        storage
+            .expect_list()
+            .with(eq(input.clone()))
+            .times(1)
+            .return_once(move |_| Ok((returned, 6)));
+
+        // Run
+        let page = service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .list(input)
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(page, AccountsPage { accounts, total: 6 });
     }
 }

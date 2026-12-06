@@ -58,8 +58,8 @@ live in `src/domains/<name>/`:
 - `storage_postgres.rs` — `*Storage` trait + Postgres impl: SQL and row mapping only.
 - `grpc_handler.rs` — proto ↔ domain translation and `server(Arc<dyn Service>)`, nothing else.
 
-Not every domain has every layer: `sessions`, `accounts`, `plans` have no gRPC handler
-(in-process only); `admin` and `usage` have no storage (they orchestrate other domains'
+Not every domain has every layer: `sessions`, `accounts`, `plans`, `audit`, `stats` have no
+gRPC handler (in-process only); `admin` and `usage` have no storage (they orchestrate other domains'
 services); `status` is the gRPC health service; `errors` turns `validator` errors and
 domain errors into localized, sanitized gRPC statuses. If you find a business decision in a
 handler or storage file, move it to `service.rs`.
@@ -118,8 +118,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   the calling session stays open. It only needs a session: the old password is checked
   client-side, not proven to the server.
 - **accounts / plans** — every user belongs to an account; registration creates account +
-  user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded reference
-  data. Quotas are enforced in `service.rs` inside the caller's unit of work: size
+  user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded; admins create
+  or replace plans with `SetPlan` (`max_users` must be 1). Quotas are enforced in `service.rs` inside the caller's unit of work: size
   (`changelog::record` → `users::add_to_total_size` → `accounts::reserve_size`), enabled
   scripts (`scripts::enable`), open sessions (`users::finish_login` returns
   `SessionLimitReached` as a normal response; the client retries with `replace_session_id`).
@@ -133,8 +133,22 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
   them through the `scripts`/`icons` services, after validating every field in
   `admin/models.rs` (`ScriptContent`). An admin updates any script, whoever owns it.
+  `admin` lists users (filters on role/plan, sorts), scripts (owner/type/visibility/name),
+  accounts and every session server-wide, and reads one account with its usage.
+- **audit** — the admin audit trail (`audit_events`), listed by `ListAuditEvents`. Recorded by
+  the transports once a call is answered, never by a handler: `tools::auth`'s middleware for
+  every call under `ADMIN_PATH_PREFIXES` made with a session (refused ones included, with their
+  code), and `mcp::AdminTools::call_tool` (method `mcp/<tool>`). `AuditService::record` keeps
+  only actions (reads, `Get*`/`List*`/`get_*`/`list_*`, aren't stored). A handler names its
+  target with `auth::audit_target(&request, id)` (or `auth::AuditTarget::of` before consuming
+  the request, `.set(id)` once it's created). A failed recording is logged, never fails the call.
+- **stats** — one sample of `admin`'s `GetStats` counters per UTC day (`stats_samples`), taken
+  by `lib.rs`'s hourly `sample_stats` job (`AdminService::record_stats_sample`, a no-op once
+  today has one), listed by `GetStatsHistory`.
 - **attributes** — definitions only (values stay in client-encrypted metadata). Defaults
-  have `user_id NULL`; a user can't redefine a default's name; max 100 per user.
+  have `user_id NULL`; a user can't redefine a default's name; max 100 per user. Admins add defaults with
+  `SetDefaultAttribute`: an existing default's type never changes (encrypted values may hold
+  it), a name a user already defined can't become one, and defaults are never retired.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
   Scoped per user: `consume_since` takes the session's user (never caller-supplied) and
   streams only that user's entries, from history (`list_since` filters on `user_id`) and the

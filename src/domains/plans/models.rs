@@ -6,8 +6,8 @@ pub const FREE_PLAN_ID: &str = "free";
 pub const ADMIN_PLAN_ID: &str = "admin";
 
 /// A subscription plan, bounding the quotas of every account on it.
-/// Plans are reference data seeded by migrations (see
-/// `migrations/0001_create_users.sql`), not created at runtime.
+/// Seeded by migrations (see `migrations/0001_create_users.sql`); admins
+/// create or change them at runtime (`admin::AdminService::set_plan`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// A stable, human-readable identifier, e.g. `"free"`, `"basic"`.
@@ -55,6 +55,18 @@ impl Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchPlanById {
     pub plan_id: String,
+}
+
+/// Input to [`super::PlansService::set`]. Not validated here: only
+/// reachable through `admin::AdminService::set_plan`, which validates its
+/// own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetPlan {
+    pub id: String,
+    pub max_users: u32,
+    pub max_scripts: u32,
+    pub max_sessions: u32,
+    pub max_size: u64,
 }
 
 /// Builds a [`Plan`] filled with random-but-plausible data, overridable

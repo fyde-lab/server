@@ -83,6 +83,11 @@ impl Attribute {
         self.id
     }
 
+    /// The user who defined it, `None` for a default.
+    pub fn user_id(&self) -> Option<Uuid> {
+        self.user_id
+    }
+
     /// Whether this is a default attribute, shared by every user, rather
     /// than one a user defined.
     pub fn is_default(&self) -> bool {
@@ -123,6 +128,27 @@ pub struct SetAttribute {
     pub r#type: Option<AttributeType>,
     #[validate(length(max = MAX_DESCRIPTION_LEN))]
     pub description: String,
+}
+
+/// Input to [`super::AttributesService::set_default`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct SetDefaultAttribute {
+    #[validate(
+        length(min = 1, max = MAX_NAME_LEN),
+        custom(function = "snake_case")
+    )]
+    pub name: String,
+    /// `None` when the caller didn't pick one, which the service rejects.
+    pub r#type: Option<AttributeType>,
+    #[validate(length(max = MAX_DESCRIPTION_LEN))]
+    pub description: String,
+}
+
+/// Input to [`super::AttributesService::list_own`]. Not validated: only
+/// `admin` calls it, with an id it validated itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListOwnAttributes {
+    pub user_id: Uuid,
 }
 
 /// Input to [`super::AttributesService::delete_all_for_user`]. Not

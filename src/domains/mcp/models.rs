@@ -11,8 +11,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::domains::accounts::Account;
-use crate::domains::admin::{Stats, UserSummary};
-use crate::domains::attributes::Attribute;
+use crate::domains::admin::{ScriptDetails, Stats, UserSummary};
+use crate::domains::attributes::{Attribute, AttributeType};
+use crate::domains::audit::AuditEvent;
 use crate::domains::clients::Client;
 use crate::domains::plans::Plan;
 use crate::domains::reports::{DeviceType, ReportSummary};
@@ -20,7 +21,8 @@ use crate::domains::scripts::{
     Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
-use crate::domains::users::Role;
+use crate::domains::stats::StatsSample;
+use crate::domains::users::{Role, UserSort};
 
 /// How many items a listing returns when the call doesn't say.
 pub(super) const DEFAULT_PAGE_LIMIT: u32 = 20;
@@ -35,6 +37,16 @@ pub(super) fn timestamp(time: SystemTime) -> String {
         .ok()
         .and_then(|time| time.format(&Rfc3339).ok())
         .unwrap_or_else(|| format!("@{secs}"))
+}
+
+/// Parses an RFC 3339 timestamp a tool was given, e.g.
+/// `2026-11-23T08:30:00Z`.
+pub(super) fn parse_timestamp(field: &str, value: &str) -> Result<SystemTime, String> {
+    let time = OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|err| format!("invalid {field}: {err} (expected RFC 3339)"))?;
+    let secs = u64::try_from(time.unix_timestamp())
+        .map_err(|_| format!("invalid {field}: before 1970"))?;
+    Ok(UNIX_EPOCH + std::time::Duration::from_secs(secs))
 }
 
 fn default_limit() -> u32 {
@@ -70,6 +82,40 @@ pub struct ListUsersInput {
     /// Only lists users whose username contains this, ignoring case.
     #[serde(default)]
     pub username_contains: Option<String>,
+    /// Only lists users with this role.
+    #[serde(default)]
+    pub role: Option<RoleValue>,
+    /// Only lists users whose account is on this plan, e.g. "basic".
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    /// The order to list them in. Defaults to "created_asc" (oldest first).
+    #[serde(default)]
+    pub sort: UserSortValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UserSortValue {
+    /// Oldest first.
+    #[default]
+    CreatedAsc,
+    /// Newest first.
+    CreatedDesc,
+    /// Largest storage first.
+    TotalSizeDesc,
+    /// By username.
+    UsernameAsc,
+}
+
+impl From<UserSortValue> for UserSort {
+    fn from(sort: UserSortValue) -> Self {
+        match sort {
+            UserSortValue::CreatedAsc => Self::CreatedAsc,
+            UserSortValue::CreatedDesc => Self::CreatedDesc,
+            UserSortValue::TotalSizeDesc => Self::TotalSizeDesc,
+            UserSortValue::UsernameAsc => Self::UsernameAsc,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -128,6 +174,127 @@ pub struct SessionIdInput {
 pub struct ListScriptsInput {
     #[serde(flatten)]
     pub page: PageInput,
+    /// Only lists scripts owned by this user, a UUID.
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    /// Only lists scripts of this type: "scraper" or "parser".
+    #[serde(default, rename = "type")]
+    pub script_type: Option<String>,
+    /// Only lists public scripts when true, private ones when false.
+    #[serde(default)]
+    pub is_public: Option<bool>,
+    /// Only lists scripts whose name contains this, ignoring case.
+    #[serde(default)]
+    pub name_contains: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct ListAccountsInput {
+    #[serde(flatten)]
+    pub page: PageInput,
+    /// Only lists accounts on this plan, e.g. "basic".
+    #[serde(default)]
+    pub plan_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct AccountIdInput {
+    /// The account's id, a UUID (a user's `account_id`).
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct ListSessionsInput {
+    #[serde(flatten)]
+    pub page: PageInput,
+    /// Only lists sessions whose device name contains this, ignoring case.
+    #[serde(default)]
+    pub device_name_contains: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct SetPlanInput {
+    /// The plan's id: lowercase ASCII letters, digits and '-', from 1 to 64
+    /// characters, e.g. "basic". An existing plan is replaced.
+    pub id: String,
+    /// Must be 1: every account has a single user.
+    pub max_users: u32,
+    /// Scripts an account may have enabled at once, across its users.
+    pub max_scripts: u32,
+    /// Sessions an account may have open at once (admin sessions aside).
+    pub max_sessions: u32,
+    /// Bytes an account may store, across its users.
+    pub max_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttributeTypeValue {
+    String,
+    Integer,
+    Float,
+    Boolean,
+    /// An ISO 8601 YYYY-MM-DD calendar date.
+    Date,
+    /// An amount of money, in an ISO 4217 currency's minor unit.
+    Amount,
+    /// One value picked among a closed list of options.
+    Select,
+}
+
+impl From<AttributeTypeValue> for AttributeType {
+    fn from(attribute_type: AttributeTypeValue) -> Self {
+        match attribute_type {
+            AttributeTypeValue::String => Self::String,
+            AttributeTypeValue::Integer => Self::Integer,
+            AttributeTypeValue::Float => Self::Float,
+            AttributeTypeValue::Boolean => Self::Boolean,
+            AttributeTypeValue::Date => Self::Date,
+            AttributeTypeValue::Amount => Self::Amount,
+            AttributeTypeValue::Select => Self::Select,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct SetDefaultAttributeInput {
+    /// snake_case ASCII, from 1 to 64 characters, e.g. "net_pay".
+    pub name: String,
+    /// Can't change for an existing default.
+    #[serde(rename = "type")]
+    pub attribute_type: AttributeTypeValue,
+    /// What the attribute means. At most 1024 bytes.
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct ListAuditEventsInput {
+    #[serde(flatten)]
+    pub page: PageInput,
+    /// Only actions of this admin, a UUID.
+    #[serde(default)]
+    pub actor_user_id: Option<String>,
+    /// Only actions on this target (a user, account, session, script, plan,
+    /// client id or attribute name).
+    #[serde(default)]
+    pub target_id: Option<String>,
+    /// Only actions at or after this time, RFC 3339.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Only actions before this time, RFC 3339.
+    #[serde(default)]
+    pub until: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct GetStatsHistoryInput {
+    /// Only samples taken at or after this time, RFC 3339.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Only samples taken before this time, RFC 3339.
+    #[serde(default)]
+    pub until: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -533,6 +700,98 @@ pub struct UserDetailsOutput {
     pub sessions: Vec<SessionOutput>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AccountsPageOutput {
+    /// Oldest first.
+    pub accounts: Vec<AccountOutput>,
+    /// How many accounts match in total, across every page.
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AccountDetailsOutput {
+    pub account: AccountOutput,
+    pub plan: PlanOutput,
+    /// Every user of the account, oldest first.
+    pub users: Vec<UserOutput>,
+    /// Scripts its users have enabled, which the plan's `max_scripts` bounds.
+    pub enabled_scripts: u64,
+    /// Sessions its users have open, which the plan's `max_sessions` bounds
+    /// (admin sessions don't count).
+    pub open_sessions: u64,
+    /// Every session its users have open, admin ones included, oldest first.
+    pub sessions: Vec<SessionOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SessionsPageOutput {
+    /// Newest first.
+    pub sessions: Vec<SessionOutput>,
+    /// How many sessions match in total, across every page.
+    pub total: u64,
+}
+
+/// An admin action the server recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AuditEventOutput {
+    pub id: String,
+    /// When the action was answered, RFC 3339.
+    pub at: String,
+    /// The admin who made it.
+    pub actor_user_id: String,
+    /// The gRPC method called (e.g. "/admin.v1.AdminService/DeleteUser"), or
+    /// "mcp/<tool>".
+    pub method: String,
+    /// What it targeted, if anything.
+    pub target_id: Option<String>,
+    /// "OK", the gRPC code it failed with (e.g. "NOT_FOUND"), or "ERROR" for
+    /// a failed MCP tool.
+    pub status_code: String,
+}
+
+impl From<AuditEvent> for AuditEventOutput {
+    fn from(event: AuditEvent) -> Self {
+        Self {
+            id: event.id().to_string(),
+            at: timestamp(event.at()),
+            actor_user_id: event.actor_user_id().to_string(),
+            method: event.method().to_string(),
+            target_id: event.target_id().map(str::to_string),
+            status_code: event.status_code().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AuditEventsPageOutput {
+    /// Newest first.
+    pub events: Vec<AuditEventOutput>,
+    /// How many events match in total, across every page.
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct StatsSampleOutput {
+    /// When the sample was taken, RFC 3339.
+    pub at: String,
+    pub stats: StatsOutput,
+}
+
+impl From<StatsSample> for StatsSampleOutput {
+    fn from(sample: StatsSample) -> Self {
+        Self {
+            at: timestamp(sample.at),
+            stats: sample.stats.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct StatsHistoryOutput {
+    /// One a day, oldest first.
+    pub samples: Vec<StatsSampleOutput>,
+}
+
 /// What a change returns once done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct DoneOutput {
@@ -604,11 +863,24 @@ pub struct ScriptOutput {
     pub allowed_domains: Vec<String>,
     pub parameters: HashMap<String, ParameterValue>,
     pub icon_id: Option<String>,
+    /// How many users have the script enabled (`get_script` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_by_count: Option<u64>,
+}
+
+impl From<ScriptDetails> for ScriptOutput {
+    fn from(details: ScriptDetails) -> Self {
+        Self {
+            enabled_by_count: Some(details.enabled_by_count),
+            ..details.script.into()
+        }
+    }
 }
 
 impl From<Script> for ScriptOutput {
     fn from(script: Script) -> Self {
         Self {
+            enabled_by_count: None,
             summary: (&script).into(),
             description: script.description().to_string(),
             script: script.script().to_string(),
@@ -724,13 +996,16 @@ pub struct AttributeOutput {
     pub attribute_type: String,
     pub description: String,
     /// Whether it's a default attribute, shared by every user, rather than
-    /// one the calling admin defined.
+    /// one a user defined.
     pub is_default: bool,
+    /// The user who defined it, absent for a default.
+    pub user_id: Option<String>,
 }
 
 impl From<Attribute> for AttributeOutput {
     fn from(attribute: Attribute) -> Self {
         Self {
+            user_id: attribute.user_id().map(|user_id| user_id.to_string()),
             id: attribute.id().to_string(),
             name: attribute.name().to_string(),
             attribute_type: attribute.r#type().as_str().to_string(),
@@ -742,7 +1017,7 @@ impl From<Attribute> for AttributeOutput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct AttributesOutput {
-    /// The default attributes, then the calling admin's own.
+    /// By name (`list_attributes`: the defaults first).
     pub attributes: Vec<AttributeOutput>,
 }
 

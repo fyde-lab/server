@@ -66,6 +66,13 @@ pub struct GetClient {
     pub id: String,
 }
 
+/// Input to [`super::ClientsService::delete`].
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct DeleteClient {
+    #[validate(length(min = 1, max = MAX_ID_LEN), custom(function = "id_charset"))]
+    pub id: String,
+}
+
 /// Input to [`super::ClientsService::set`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct SetClient {

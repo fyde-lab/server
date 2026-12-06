@@ -3,12 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{RecoveryKey, Result, Role, User, UsersError};
+use super::{ListUsers, RecoveryKey, Result, Role, User, UserSort, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
@@ -88,12 +88,7 @@ pub trait UsersStorage: Send + Sync {
     /// keeping only those whose username contains `username_contains`
     /// (ignoring case) when it's set. Returns them alongside how many users
     /// match in total, across every page.
-    async fn list(
-        &self,
-        offset: u64,
-        limit: u32,
-        username_contains: Option<String>,
-    ) -> Result<(Vec<User>, u64)>;
+    async fn list(&self, input: &ListUsers) -> Result<(Vec<User>, u64)>;
 
     /// Counts the users with `role`.
     async fn count_by_role(&self, role: Role) -> Result<u64>;
@@ -324,39 +319,43 @@ impl UsersStorage for PostgresUsersStorage {
         }))
     }
 
-    async fn list(
-        &self,
-        offset: u64,
-        limit: u32,
-        username_contains: Option<String>,
-    ) -> Result<(Vec<User>, u64)> {
+    async fn list(&self, input: &ListUsers) -> Result<(Vec<User>, u64)> {
+        let offset = i64::try_from(input.offset).map_err(storage_err)?;
         let mut conn = self.connection().await?;
-        // `strpos` rather than `LIKE`, so `_` (allowed in usernames) isn't
-        // read as a wildcard. A NULL filter matches every user.
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS count FROM users \
-             WHERE ($1::TEXT IS NULL OR strpos(lower(username), lower($1)) > 0)",
-        )
-        .bind(&username_contains)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|err| UsersError::Storage(format!("failed to count users: {err}")))?;
-        let total: i64 = row.try_get("count").map_err(storage_err)?;
 
-        // `id` breaks ties between users registered within the same second:
-        // ids are UUIDv7, so they sort by creation time too.
-        let rows = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id \
-             FROM users \
-             WHERE ($1::TEXT IS NULL OR strpos(lower(username), lower($1)) > 0) \
-             ORDER BY created_at, id OFFSET $2 LIMIT $3",
-        )
-        .bind(&username_contains)
-        .bind(offset as i64)
-        .bind(i64::from(limit))
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| UsersError::Storage(format!("failed to list users: {err}")))?;
+        let mut count = QueryBuilder::new(
+            "SELECT COUNT(*) FROM users u JOIN accounts a ON a.id = u.account_id",
+        );
+        push_user_filters(&mut count, input);
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to count users: {err}")))?;
+
+        // `id` breaks ties: ids are UUIDv7, so they sort by creation time
+        // too, and pages never overlap.
+        let order = match input.sort {
+            UserSort::CreatedAsc => "u.created_at, u.id",
+            UserSort::CreatedDesc => "u.created_at DESC, u.id DESC",
+            UserSort::TotalSizeDesc => "u.total_size DESC, u.id",
+            UserSort::UsernameAsc => "lower(u.username), u.id",
+        };
+        let mut list = QueryBuilder::new(
+            "SELECT u.id, u.username, u.opaque_record, u.encrypted_master_key, u.total_size, \
+             u.language, u.created_at, u.role, u.account_id \
+             FROM users u JOIN accounts a ON a.id = u.account_id",
+        );
+        push_user_filters(&mut list, input);
+        list.push(format!(" ORDER BY {order} OFFSET "))
+            .push_bind(offset)
+            .push(" LIMIT ")
+            .push_bind(i64::from(input.limit));
+        let rows = list
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|err| UsersError::Storage(format!("failed to list users: {err}")))?;
 
         let users = rows.into_iter().map(row_to_user).collect::<Result<_>>()?;
         Ok((users, total as u64))
@@ -406,6 +405,29 @@ impl UsersStorage for PostgresUsersStorage {
     }
 }
 
+/// Appends `input`'s filters to `query` (over `users u` joined with
+/// `accounts a`), as a `WHERE` clause.
+fn push_user_filters(query: &mut QueryBuilder<Postgres>, input: &ListUsers) {
+    query.push(" WHERE TRUE");
+    if let Some(username_contains) = &input.username_contains {
+        // `strpos` rather than `LIKE`, so `_` (allowed in usernames) isn't
+        // read as a wildcard.
+        query
+            .push(" AND strpos(lower(u.username), lower(")
+            .push_bind(username_contains.clone())
+            .push(")) > 0");
+    }
+    if let Some(role) = input.role {
+        query.push(" AND u.role = ").push_bind(role.to_string());
+    }
+    if let Some(plan_id) = &input.plan_id {
+        query.push(" AND a.plan_id = ").push_bind(plan_id.clone());
+    }
+    if let Some(account_id) = input.account_id {
+        query.push(" AND u.account_id = ").push_bind(account_id);
+    }
+}
+
 fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
     let total_size: i64 = row.try_get("total_size").map_err(storage_err)?;
     let language: String = row.try_get("language").map_err(storage_err)?;
@@ -428,6 +450,18 @@ mod tests {
     use super::*;
     use crate::domains::users::models::FakeRecoveryKey;
     use crate::tools::postgres::TestDatabase;
+
+    fn listing(offset: u64, limit: u32) -> ListUsers {
+        ListUsers {
+            offset,
+            limit,
+            username_contains: None,
+            role: None,
+            plan_id: None,
+            account_id: None,
+            sort: UserSort::CreatedAsc,
+        }
+    }
 
     async fn storage() -> (PostgresUsersStorage, TestDatabase) {
         let pool = TestDatabase::create().await.unwrap();
@@ -712,7 +746,7 @@ mod tests {
             storage.insert(user).await.unwrap();
         }
 
-        let (users, total) = storage.list(1, 1, None).await.unwrap();
+        let (users, total) = storage.list(&listing(1, 1)).await.unwrap();
 
         assert_eq!(users, vec![bob]);
         assert_eq!(total, 3);
@@ -729,7 +763,10 @@ mod tests {
         }
 
         let (users, total) = storage
-            .list(0, 10, Some("ALICE".to_string()))
+            .list(&ListUsers {
+                username_contains: Some("ALICE".to_string()),
+                ..listing(0, 10)
+            })
             .await
             .unwrap();
 
@@ -744,10 +781,106 @@ mod tests {
         storage.insert(&underscored).await.unwrap();
         storage.insert(&user(&pool, "axb").await).await.unwrap();
 
-        let (users, total) = storage.list(0, 10, Some("a_b".to_string())).await.unwrap();
+        let (users, total) = storage
+            .list(&ListUsers {
+                username_contains: Some("a_b".to_string()),
+                ..listing(0, 10)
+            })
+            .await
+            .unwrap();
 
         assert_eq!(users, vec![underscored]);
         assert_eq!(total, 1);
+    }
+
+    #[tokio::test]
+    async fn lists_users_by_role_plan_and_account() {
+        let (storage, pool) = storage().await;
+        let mut admin = user(&pool, "alice").await;
+        admin.role = Role::Admin;
+        let bob = user(&pool, "bob").await;
+        let carol = user(&pool, "carol").await;
+        for user in [&admin, &bob, &carol] {
+            storage.insert(user).await.unwrap();
+        }
+        sqlx::query("UPDATE accounts SET plan_id = 'basic' WHERE id = $1")
+            .bind(bob.account_id)
+            .execute(&*pool)
+            .await
+            .unwrap();
+
+        let (admins, admin_total) = storage
+            .list(&ListUsers {
+                role: Some(Role::Admin),
+                ..listing(0, 10)
+            })
+            .await
+            .unwrap();
+        let (basic, basic_total) = storage
+            .list(&ListUsers {
+                plan_id: Some("basic".to_string()),
+                ..listing(0, 10)
+            })
+            .await
+            .unwrap();
+        let (of_account, _) = storage
+            .list(&ListUsers {
+                account_id: Some(carol.account_id),
+                ..listing(0, 10)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!((admins, admin_total), (vec![admin], 1));
+        assert_eq!((basic, basic_total), (vec![bob], 1));
+        assert_eq!(of_account, vec![carol]);
+    }
+
+    #[tokio::test]
+    async fn sorts_users_as_asked() {
+        let (storage, pool) = storage().await;
+        // Created out of username order: ids are UUIDv7, so they break the
+        // tie between equal `created_at`s in this order.
+        let mut carol = user(&pool, "carol").await;
+        carol.total_size = 20;
+        let mut alice = user(&pool, "alice").await;
+        alice.total_size = 10;
+        let mut bob = user(&pool, "Bob").await;
+        bob.total_size = 30;
+        for user in [&carol, &alice, &bob] {
+            storage.insert(user).await.unwrap();
+        }
+        let ids = |users: Vec<User>| users.into_iter().map(|user| user.id).collect::<Vec<_>>();
+        let sorted = |sort| {
+            let storage = &storage;
+            async move {
+                let (users, _) = storage
+                    .list(&ListUsers {
+                        sort,
+                        ..listing(0, 10)
+                    })
+                    .await
+                    .unwrap();
+                ids(users)
+            }
+        };
+
+        assert_eq!(
+            sorted(UserSort::CreatedAsc).await,
+            vec![carol.id, alice.id, bob.id]
+        );
+        assert_eq!(
+            sorted(UserSort::CreatedDesc).await,
+            vec![bob.id, alice.id, carol.id]
+        );
+        assert_eq!(
+            sorted(UserSort::TotalSizeDesc).await,
+            vec![bob.id, carol.id, alice.id]
+        );
+        assert_eq!(
+            sorted(UserSort::UsernameAsc).await,
+            vec![alice.id, bob.id, carol.id]
+        );
     }
 
     #[tokio::test]
