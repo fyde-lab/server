@@ -148,6 +148,28 @@ pub struct AddToTotalSize {
     pub delta_bytes: u64,
 }
 
+/// Input to [`super::UsersService::start_password_check`]. `user_id` comes
+/// from the caller's already-authenticated session (see `tools::auth`), not
+/// a request field, so it isn't validated here.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct StartPasswordCheck {
+    pub user_id: Uuid,
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    pub opaque_request: Vec<u8>,
+}
+
+/// Input to [`super::UsersService::finish_password_check`]. `user_id` comes
+/// from the caller's already-authenticated session, like
+/// [`StartPasswordCheck`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct FinishPasswordCheck {
+    pub user_id: Uuid,
+    #[validate(length(min = 1, max = MAX_LOGIN_ID_LEN))]
+    pub login_id: String,
+    #[validate(length(min = 1, max = MAX_OPAQUE_MESSAGE_LEN))]
+    pub opaque_upload: Vec<u8>,
+}
+
 /// Input to [`super::UsersService::start_change_password`]. `user_id` comes
 /// from the caller's already-authenticated session (see `tools::auth`), not
 /// a request field, so it isn't validated here.

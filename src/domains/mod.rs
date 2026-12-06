@@ -1,3 +1,4 @@
+pub(crate) mod account_deletion;
 pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod attributes;

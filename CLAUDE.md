@@ -117,6 +117,15 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   key (required, non-empty) and closes every other session of the user, in one unit of work;
   the calling session stays open. It only needs a session: the old password is checked
   client-side, not proven to the server.
+- **account_deletion** (`account_deletion.v1.AccountDeletionService`) — no storage: deletes a
+  user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
+  entries, attribute definitions, the user row with its OPAQUE record, master and recovery keys,
+  its size released, then its account), in one unit of work. Shared by `admin`'s `DeleteUser`
+  and a user deleting its own account (`StartDeleteAccount`/`FinishDeleteAccount`), which first
+  proves its password again with `users`' password check (an OPAQUE login exchange for the
+  session's user whose `login_id` can never finish a login, nor another user's check). A wrong
+  password is `PERMISSION_DENIED`, never `UNAUTHENTICATED` (clients read that as a dead session);
+  an admin can't delete itself (`FAILED_PRECONDITION`). Reports are kept: never linked to a user.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded; admins create
   or replace plans with `SetPlan` (`max_users` must be 1). Quotas are enforced in `service.rs` inside the caller's unit of work: size
