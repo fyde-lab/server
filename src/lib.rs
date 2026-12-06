@@ -377,6 +377,11 @@ impl Drop for TestServer {
 /// handle is dropped, which shuts it down (dropping every open connection
 /// and stream, without waiting for them) and then drops its database.
 /// Panics if the database can't be created or the port bound.
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test-only helper: panicking is its documented failure mode"
+)]
 pub fn spawn_test_server() -> TestServer {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

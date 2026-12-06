@@ -2,6 +2,7 @@
 name = "fyde-server"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 async-trait = "0.1.92"
@@ -26,7 +27,7 @@ tower = { version = "0.5.3", features = ["limit"] }
 tower-http = { version = "0.6.11", features = ["timeout", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-unic-langid = "0.9.6"
+unic-langid = { version = "0.9.6", features = ["macros"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 uuid = { version = "1.26.1", features = ["v4", "v7", "serde"] }
 validator = { version = "0.20.0", features = ["derive"] }
@@ -57,3 +58,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # `tests/` compiles into, not just threads within one binary.
 serial_test = "3.2.0"
 tempfile = "3.14.0"
+
+[lints.clippy]
+# Fallible code returns the domain's error with context instead of panicking
+# (clippy.toml still allows unwrap/expect in tests).
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"

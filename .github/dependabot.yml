@@ -1,0 +1,33 @@
+# Weekly update PRs, one per ecosystem (grouped), so a pinned action SHA, a
+# crate or the Docker base images never fall far behind. Security updates are
+# raised as soon as an advisory lands, whatever the schedule.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Pinned to ../sdk's master by commit; bumped by hand with
+      # `cargo update -p fyde-sdk` (see Cargo.toml).
+      - dependency-name: fyde-sdk
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]

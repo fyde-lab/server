@@ -1,14 +1,27 @@
-{ pkgs ? import <nixpkgs> {
+# nixpkgs and rust-overlay are pinned to fixed commits (with their hashes), so
+# dev shells and CI build with the same tools until someone bumps them here.
+# To bump one: take the new commit of NixOS/nixpkgs' nixos-26.11 branch (or of
+# oxalica/rust-overlay's master) and its hash from
+# `nix-prefetch-url --unpack <archive url>`.
+{ pkgs ? import (builtins.fetchTarball {
+    # nixos-26.11, 2026-12-06
+    url = "https://github.com/NixOS/nixpkgs/archive/dd3cfcafd3168dacca0c76edcb40f60247041ade.tar.gz";
+    sha256 = "10nsp2fbam3imvd36mb2h47ma0ysj963z0ipgvyv0k18pl3r9hjg";
+  }) {
     overlays = [
-      (import (builtins.fetchTarball
-        "https://github.com/oxalica/rust-overlay/archive/master.tar.gz"))
+      (import (builtins.fetchTarball {
+        # oxalica/rust-overlay master, 2026-12-06
+        url = "https://github.com/oxalica/rust-overlay/archive/3c1261f35bbe790053bfd44c4878ff968f70842e.tar.gz";
+        sha256 = "0dz202cssacnafc9jfsf72awwr355qk25ypac7c753bgkgyr5li0";
+      }))
     ];
   }
 }:
 
 let
-  # dev-dependency on ../sdk (see Cargo.toml) pulls in wreq, which requires rustc >=1.98.
-  rustToolchain = pkgs.rust-bin.stable."1.98.1".default.override {
+  # The version comes from rust-toolchain.toml (shared with CI and the
+  # Dockerfile); the shell adds the editor components on top.
+  rustToolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
     extensions = [ "rust-src" "clippy" "rustfmt" "rust-analyzer" ];
   };
 in

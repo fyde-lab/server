@@ -5,6 +5,9 @@
 //! through `fyde-sdk`'s public API against a real server (see
 //! `tests/common/mod.rs`).
 
+// Helpers outside #[test] fns panic on failure too.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 mod common;
 
 use std::time::Duration;

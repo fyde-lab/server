@@ -227,6 +227,10 @@ mod tests {
     async fn start_server() -> (String, TestDatabase) {
         // rmcp's client and reqwest use rustls, built without a default
         // provider here (fyde-sdk picks `ring` and installs it the same way).
+        #[allow(
+            deprecated,
+            reason = "fyde-sdk's rustls runs on ring (see ../sdk/CLAUDE.md); keep the tests on the same provider"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let database = TestDatabase::create().await.unwrap();
         let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

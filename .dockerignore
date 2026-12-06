@@ -1,0 +1,6 @@
+target/
+.git/
+.direnv/
+*.db
+*.db-shm
+*.db-wal

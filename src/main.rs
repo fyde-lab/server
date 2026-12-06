@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = fyde_server::init_logging() {
@@ -12,12 +14,12 @@ async fn main() {
     let admin_username = std::env::var("FYDE_ADMIN_USERNAME")
         .ok()
         .filter(|username| !username.is_empty());
-    let grpc_addr = "0.0.0.0:40051".parse().unwrap();
+    let grpc_addr = SocketAddr::from(([0, 0, 0, 0], 40051));
     // The admin MCP server (admin sessions only), on its own port; "off"
     // disables it. An invalid address fails startup rather than silently
     // running without it.
     let mcp_addr = match std::env::var("FYDE_MCP_ADDR").ok().as_deref() {
-        None | Some("") => Some("0.0.0.0:40052".parse().unwrap()),
+        None | Some("") => Some(SocketAddr::from(([0, 0, 0, 0], 40052))),
         Some("off") => None,
         Some(addr) => match addr.parse() {
             Ok(addr) => Some(addr),

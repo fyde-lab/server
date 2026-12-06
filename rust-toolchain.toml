@@ -1,0 +1,8 @@
+# The Rust release this repo builds with: CI, the Docker image and shell.nix
+# (through rust-overlay's fromRustupToolchainFile) all read it, so they agree.
+# Keep it on ../sdk's version: fyde-sdk is a dev-dependency (tests/) and its
+# wreq dependency needs rustc >= 1.98.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
