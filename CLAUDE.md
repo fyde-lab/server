@@ -180,9 +180,12 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `CountSince` (unary, `count_since`) counts, scoped the same way, the entries a
   `ConsumeSince` from the same cursor would replay as of now, so a client can show its
   replay's progress; both parse the id with the handler's `parse_since`.
-  `previous_id` is user-scoped too: `record` sets it to the same user's latest entry
-  (`latest_id_for_user`, under that user's `record_locks` lock), never another user's, so
-  each user's entries form one chain clients check for gaps.
+  Entries aren't chained: clients order and dedupe them by a per-device sequence number
+  inside the encrypted content. `record` holds the user's `record_locks` lock until its entry
+  is broadcast, so live entries go out in id order (a stream drops one at or before the last
+  it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
+  given and releases their size (`users::remove_from_total_size`) in one unit of work: only
+  clients can tell a dead entry (superseded, or about a deleted subject) from a live one.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
   readable by any signed-in user, created only by admins (`admin.v1`'s `CreateIcon`).
   Immutable once created, so clients cache them by id for good; `create` dedups by SHA-256 of

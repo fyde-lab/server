@@ -9,16 +9,17 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
 use tokio::time::Instant;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use uuid::Uuid;
+use validator::Validate;
 
 use crate::domains::sessions::SessionsService;
-use crate::domains::users::{AddToTotalSize, UsersError, UsersService};
+use crate::domains::users::{AddToTotalSize, RemoveFromTotalSize, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 use crate::tools::uuid::UuidProvider;
 
 use super::models::MAX_ENCRYPTED_CONTENT_SIZE;
 use super::{
-    ChangelogEntry, ChangelogError, ConsumeSince, CountSince, DeleteUserEntries, Result, Service,
-    storage_postgres::ChangelogStorage,
+    ChangelogEntry, ChangelogError, ConsumeSince, CountSince, DeleteUserEntries, PruneEntries,
+    PrunedEntries, Result, Service, storage_postgres::ChangelogStorage,
 };
 
 /// The maximum number of not-yet-delivered entries buffered per subscriber
@@ -150,12 +151,12 @@ pub struct DefaultService {
     users: Arc<dyn UsersService>,
     transactor: Arc<dyn Transactor>,
     live: LiveEntries,
-    /// One lock per user, serializing [`Self::record`]'s read of
-    /// [`ChangelogStorage::latest_id_for_user`] against its own insert for
-    /// that user, so two concurrent calls for the *same* user can't both
-    /// read the same latest id and assign it as `previous_id`, which would
-    /// corrupt the per-user chain consumers rely on to detect skipped
-    /// entries. Different users' calls never contend with each other.
+    /// One lock per user, held by [`Self::record`] from before its
+    /// transaction until its entry is broadcast, so a user's entries reach
+    /// live subscribers in id order: a live stream drops an entry at or
+    /// before the last one it sent (see [`stream_entries`]), so one
+    /// broadcast out of order would be lost to it for good. Different users'
+    /// calls never contend with each other.
     /// A user's entry only lives while a `record` of theirs holds or
     /// waits on its lock (see [`UserRecordLock`]), so the map holds the
     /// users recording right now, not every user who ever did. A plain
@@ -224,8 +225,8 @@ impl DefaultService {
         self
     }
 
-    /// Takes the per-user lock [`Self::record`] holds across its latest-id
-    /// read and insert — see [`Self::record_locks`].
+    /// Takes the per-user lock [`Self::record`] holds until its entry is
+    /// broadcast — see [`Self::record_locks`].
     async fn lock_user_for_record(&self, user_id: Uuid) -> UserRecordLock<'_> {
         let lock = self
             .record_locks
@@ -406,9 +407,9 @@ impl Service for DefaultService {
             )));
         }
 
-        // Held across the latest-id read and the insert — see
-        // `record_locks`. Taken before the transaction begins, and released
-        // only once it's committed: the transaction holds the unit-of-work
+        // Held until the entry is broadcast — see `record_locks`. Taken
+        // before the transaction begins, and released only once it's
+        // committed: the transaction holds the unit-of-work
         // lock every other transaction waits on (see `PostgresTransactor`),
         // so waiting on this lock from inside it could deadlock against a
         // holder waiting for that one.
@@ -440,15 +441,12 @@ impl Service for DefaultService {
                         )),
                     })?;
 
-                let previous_id = self.storage.latest_id_for_user(user_id).await?;
-
                 // Must be time-ordered (UUIDv7) — see `ChangelogEntry::id`.
                 let entry = ChangelogEntry {
                     id: self.uuid_provider.generate(),
                     user_id,
                     size_byte,
                     encrypted_content,
-                    previous_id,
                 };
 
                 self.storage.insert(&entry).await?;
@@ -463,9 +461,8 @@ impl Service for DefaultService {
         //
         // Still under the user's lock: released first, the next `record` of
         // the same user could commit and broadcast its entry before this
-        // one, and a live subscriber would see `previous_id` point at an
-        // entry it hasn't received yet (a gap, which fails the client's
-        // sync pass). `send` never waits, so holding the lock costs nothing.
+        // one, which a live subscriber would then drop as already sent.
+        // `send` never waits, so holding the lock costs nothing.
         self.live.send(&entry);
         drop(guard);
 
@@ -517,6 +514,43 @@ impl Service for DefaultService {
         self.storage.count_since(input.user_id, input.since).await
     }
 
+    async fn prune(&self, input: PruneEntries) -> Result<PrunedEntries> {
+        input
+            .validate()
+            .map_err(|errors| ChangelogError::InvalidInput(errors.to_string()))?;
+        let PruneEntries { user_id, mut ids } = input;
+        ids.sort_unstable();
+        ids.dedup();
+
+        // The entries and the size they took leave together, so the user's
+        // and its account's totals never drift from what's stored.
+        self.transactor
+            .transaction(async {
+                let (count, released_bytes) = self.storage.delete_entries(user_id, &ids).await?;
+
+                if released_bytes > 0 {
+                    self.users
+                        .remove_from_total_size(RemoveFromTotalSize {
+                            user_id,
+                            delta_bytes: released_bytes,
+                        })
+                        .await
+                        .map_err(|err| {
+                            ChangelogError::Storage(format!(
+                                "failed to release {released_bytes} bytes from user \
+                                 {user_id}'s total size: {err}"
+                            ))
+                        })?;
+                }
+
+                Ok::<_, ChangelogError>(PrunedEntries {
+                    count,
+                    released_bytes,
+                })
+            })
+            .await
+    }
+
     async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64> {
         self.storage.delete_all_for_user(input.user_id).await
     }
@@ -528,6 +562,7 @@ impl Service for DefaultService {
 
 #[cfg(test)]
 mod tests {
+    use super::super::models::MAX_PRUNED_IDS;
     use super::*;
     use crate::domains::changelog::FakeChangelogEntry;
     use crate::domains::changelog::storage_postgres::MockChangelogStorage;
@@ -562,12 +597,6 @@ mod tests {
         let entry = FakeChangelogEntry::new().build();
 
         // Mocks
-        let previous_id = entry.previous_id();
-        storage
-            .expect_latest_id_for_user()
-            .with(eq(entry.user_id()))
-            .times(1)
-            .return_once(move |_| Ok(previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -633,10 +662,6 @@ mod tests {
             .expect_add_to_total_size()
             .times(1)
             .return_once(|_| Ok(()));
-        storage
-            .expect_latest_id_for_user()
-            .times(1)
-            .return_once(|_| Ok(None));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -826,12 +851,6 @@ mod tests {
         let entry = FakeChangelogEntry::new().build();
 
         // Mocks
-        let previous_id = entry.previous_id();
-        storage
-            .expect_latest_id_for_user()
-            .with(eq(entry.user_id()))
-            .times(1)
-            .return_once(move |_| Ok(previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -1269,12 +1288,6 @@ mod tests {
             )
             .times(1)
             .return_once(|_, _, _| Ok(Vec::new()));
-        let live_entry_previous_id = live_entry.previous_id();
-        storage
-            .expect_latest_id_for_user()
-            .with(eq(live_entry.user_id()))
-            .times(1)
-            .return_once(move |_| Ok(live_entry_previous_id));
         uuid_provider
             .expect_generate()
             .times(1)
@@ -1333,7 +1346,6 @@ mod tests {
             .with(eq(user_id), eq(None), eq(DEFAULT_PAGE_SIZE as i64))
             .times(1)
             .return_once(|_, _, _| Ok(Vec::new()));
-        storage.expect_latest_id_for_user().returning(|_| Ok(None));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
         users.expect_add_to_total_size().returning(|_| Ok(()));
@@ -1378,7 +1390,6 @@ mod tests {
             .expect_list_since()
             .times(1)
             .return_once(|_, _, _| Ok(Vec::new()));
-        storage.expect_latest_id_for_user().returning(|_| Ok(None));
         storage.expect_insert().returning(|_| Ok(()));
         uuid_provider.expect_generate().returning(Uuid::now_v7);
         users.expect_add_to_total_size().returning(|_| Ok(()));
@@ -1444,6 +1455,129 @@ mod tests {
 
         // Asserts
         assert_eq!(deleted, 4);
+    }
+
+    fn pruning_service(
+        storage: MockChangelogStorage,
+        users: MockUsersService,
+        transactor: Arc<FakeTransactor>,
+    ) -> DefaultService {
+        DefaultService::new(
+            Arc::new(storage),
+            Arc::new(MockUuidProvider::new()),
+            Arc::new(users),
+            Arc::new(MockSessionsService::new()),
+            transactor,
+        )
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_the_entries_and_releases_their_size_in_one_transaction() {
+        let mut storage = MockChangelogStorage::new();
+        let mut users = MockUsersService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        let user_id = Uuid::now_v7();
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+
+        storage
+            .expect_delete_entries()
+            .withf(move |user, ids| *user == user_id && ids == [first, second])
+            .times(1)
+            .return_once(|_, _| Ok((2, 300)));
+        users
+            .expect_remove_from_total_size()
+            .with(eq(RemoveFromTotalSize {
+                user_id,
+                delta_bytes: 300,
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        let pruned = pruning_service(storage, users, transactor.clone())
+            .prune(PruneEntries {
+                user_id,
+                ids: vec![second, first, second],
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            pruned,
+            PrunedEntries {
+                count: 2,
+                released_bytes: 300
+            }
+        );
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn prune_releases_nothing_when_no_entry_was_deleted() {
+        let mut storage = MockChangelogStorage::new();
+        storage
+            .expect_delete_entries()
+            .times(1)
+            .return_once(|_, _| Ok((0, 0)));
+        // No `expect_remove_from_total_size()`.
+
+        let pruned = pruning_service(
+            storage,
+            MockUsersService::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .prune(PruneEntries {
+            user_id: Uuid::now_v7(),
+            ids: vec![Uuid::now_v7()],
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(pruned, PrunedEntries::default());
+    }
+
+    #[tokio::test]
+    async fn prune_rolls_back_if_the_size_cant_be_released() {
+        let mut storage = MockChangelogStorage::new();
+        let mut users = MockUsersService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        storage
+            .expect_delete_entries()
+            .times(1)
+            .return_once(|_, _| Ok((1, 10)));
+        users
+            .expect_remove_from_total_size()
+            .times(1)
+            .return_once(|_| Err(UsersError::NotFound));
+
+        let err = pruning_service(storage, users, transactor.clone())
+            .prune(PruneEntries {
+                user_id: Uuid::now_v7(),
+                ids: vec![Uuid::now_v7()],
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ChangelogError::Storage(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn prune_rejects_no_ids_or_too_many_before_touching_storage() {
+        for count in [0, MAX_PRUNED_IDS + 1] {
+            let err = pruning_service(
+                MockChangelogStorage::new(),
+                MockUsersService::new(),
+                Arc::new(FakeTransactor::new()),
+            )
+            .prune(PruneEntries {
+                user_id: Uuid::now_v7(),
+                ids: (0..count).map(|_| Uuid::now_v7()).collect(),
+            })
+            .await
+            .unwrap_err();
+
+            assert!(matches!(err, ChangelogError::InvalidInput(_)), "{count}");
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::domains::accounts::{
-    AccountsError, AccountsService, FetchAccountPlan, NewAccount, ReserveSize,
+    AccountsError, AccountsService, FetchAccountPlan, NewAccount, ReleaseSize, ReserveSize,
 };
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
@@ -26,9 +26,9 @@ use super::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
     FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, Result, RevokeSession, Role,
-    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
-    StartPasswordCheck, StartRecovery, StartRegistration, User, UsersError, UsersPage,
+    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RemoveFromTotalSize, Result,
+    RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
+    StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User, UsersError, UsersPage,
     UsersService, UsersStats, storage_postgres::UsersStorage,
 };
 
@@ -610,6 +610,42 @@ impl UsersService for DefaultUsersService {
         self.opaque
             .login_finish(&pending.opaque_state, &opaque_upload)
             .map_err(|_| UsersError::InvalidCredentials)
+    }
+
+    async fn remove_from_total_size(&self, input: RemoveFromTotalSize) -> Result<()> {
+        let RemoveFromTotalSize {
+            user_id,
+            delta_bytes,
+        } = input;
+
+        // Released from the account and the user together, as
+        // `add_to_total_size` reserves on both.
+        self.transactor
+            .transaction(async {
+                let user = self
+                    .storage
+                    .fetch_by_id(user_id)
+                    .await?
+                    .ok_or(UsersError::NotFound)?;
+
+                self.accounts
+                    .release_size(ReleaseSize {
+                        account_id: user.account_id(),
+                        delta_bytes,
+                    })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to release {delta_bytes} bytes on account {}: {err}",
+                            user.account_id()
+                        ))
+                    })?;
+
+                self.storage
+                    .remove_from_total_size(user_id, delta_bytes)
+                    .await
+            })
+            .await
     }
 
     async fn start_change_password(&self, input: StartChangePassword) -> Result<Vec<u8>> {
@@ -3603,6 +3639,79 @@ mod tests {
 
         assert!(matches!(err, UsersError::QuotaExceeded(_)));
         assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_from_total_size_releases_the_size_on_the_users_account_too() {
+        let mut storage = MockUsersStorage::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        let user = FakeUser::new().build();
+        let user_id = user.id();
+        let account_id = user.account_id();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(move |_| Ok(Some(user)));
+        accounts
+            .expect_release_size()
+            .with(eq(ReleaseSize {
+                account_id,
+                delta_bytes: 42,
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+        storage
+            .expect_remove_from_total_size()
+            .with(eq(user_id), eq(42u64))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            accounts,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
+        )
+        .remove_from_total_size(RemoveFromTotalSize {
+            user_id,
+            delta_bytes: 42,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_from_total_size_rejects_an_unknown_user_id() {
+        let mut storage = MockUsersStorage::new();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .remove_from_total_size(RemoveFromTotalSize {
+            user_id: uuid::Uuid::now_v7(),
+            delta_bytes: 42,
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
     }
 
     #[tokio::test]
