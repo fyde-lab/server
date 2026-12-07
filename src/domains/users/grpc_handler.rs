@@ -148,6 +148,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 session_token: session.token().to_string(),
                 encrypted_master_key: user.encrypted_master_key().to_vec(),
                 role: ProtoRole::from(user.role()) as i32,
+                session_id: session.id().to_string(),
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
@@ -551,6 +552,7 @@ impl UsersServiceTrait for UsersGrpcService {
             Ok(LoggedInUser { session, user }) => Ok(Response::new(FinishRecoveryResponse {
                 session_token: session.token().to_string(),
                 role: ProtoRole::from(user.role()) as i32,
+                session_id: session.id().to_string(),
             })),
             Err(err) => {
                 if let UsersError::Storage(ref msg) = err {
@@ -831,6 +833,21 @@ mod tests {
         .await;
 
         assert!(!response.session_token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn registering_says_which_session_it_opened() {
+        let (grpc, _pool) = grpc_service().await;
+
+        let response = create_user(&grpc, "alice", "correct horse battery staple", "device").await;
+        let session = grpc
+            .sessions
+            .fetch_by_token(&response.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(response.session_id, session.id().to_string());
     }
 
     #[tokio::test]
@@ -1611,6 +1628,25 @@ mod tests {
             .into_inner();
 
         Ok((started, finished))
+    }
+
+    #[tokio::test]
+    async fn recovery_says_which_session_it_opened() {
+        let (grpc, _pool) = grpc_service().await;
+        let registered = create_user(&grpc, "alice", "forgotten password", "old device").await;
+        set_recovery_key(&grpc, &registered.session_token).await;
+
+        let (_, finished) = try_recover(&grpc, "alice", RECOVERY_AUTH_KEY, "new password")
+            .await
+            .unwrap();
+        let session = grpc
+            .sessions
+            .fetch_by_token(&finished.session_token)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(finished.session_id, session.id().to_string());
     }
 
     #[tokio::test]
