@@ -19,8 +19,11 @@ task lint-protos            # = cd protos && buf lint
   webkitgtk, BoringSSL's toolchain...). nixpkgs and rust-overlay are pinned by commit and hash in
   `shell.nix`; the Rust version is `rust-toolchain.toml`'s (kept on `../sdk`'s), which `shell.nix`,
   CI and the `Dockerfile` all use. The tests' `fyde-sdk` dev-dependency is the sdk repo's
-  `master`, pinned to a commit in `Cargo.lock` (`cargo update -p fyde-sdk` to bump it); building it
-  needs network access to `buf.build` (the sdk's `build.rs` fetches its protos from the BSR).
+  `master`, pinned to a commit in `Cargo.lock` (`cargo update -p fyde-sdk` to bump it). It's built
+  against this repo's `protos/`, not the BSR's (`.cargo/config.toml` sets the sdk `build.rs`'s
+  `FYDE_PROTO_DIR`), so the suite drives the protocol this checkout serves. A breaking proto change
+  therefore needs its sdk counterpart: point the dev-dependency at that sdk branch until it lands
+  (it currently tracks sdk's `ccr-77b00aec-bk3568`, fyde-lab/sdk#161, for the changelog change).
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
   missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
   `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the account registering this username
