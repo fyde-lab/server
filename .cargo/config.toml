@@ -1,0 +1,7 @@
+[env]
+# Makes the `fyde-sdk` dev-dependency (the `tests/` end-to-end suite's
+# client) compile this repo's own `protos/` rather than fetch the last
+# version published to the BSR, so the suite always drives the server
+# through the exact protocol it serves: a proto change is published only
+# once it lands on `master`, too late for the PR that makes it.
+FYDE_PROTO_DIR = { value = "protos", relative = true }
