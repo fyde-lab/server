@@ -216,7 +216,8 @@ impl AccountDeletionService for DefaultAccountDeletionService {
 
         // Only marked here: the purge job erases it (see
         // `purge_deleted_accounts`). From now on, the user can no longer sign
-        // in nor use its sessions.
+        // in, and every session it had is closed, open streams included (at
+        // their next session check).
         self.transactor
             .transaction(async {
                 // Re-checked inside the unit of work: the user may have been
@@ -230,7 +231,15 @@ impl AccountDeletionService for DefaultAccountDeletionService {
                         err => AccountDeletionError::Storage(format!(
                             "failed to mark user {user_id} deleted: {err}"
                         )),
-                    })
+                    })?;
+                // Soft-deleted: the rows stay, for the purge to delete.
+                self.sessions
+                    .revoke_all_for_user(sessions::RevokeUserSessions { user_id })
+                    .await
+                    .map_err(storage_err(format!(
+                        "failed to close the sessions of user {user_id}"
+                    )))?;
+                Ok(())
             })
             .await
     }
@@ -248,38 +257,52 @@ impl AccountDeletionService for DefaultAccountDeletionService {
     }
 
     async fn purge_deleted_accounts(&self, input: PurgeDeletedAccounts) -> Result<usize> {
+        input.validate().map_err(invalid_input)?;
         let PurgeDeletedAccounts { limit } = input;
-        let user_ids = self
-            .users
-            .list_deleted(users::ListDeletedUsers { limit })
-            .await
-            .map_err(storage_err("failed to list the users marked deleted"))?;
 
+        // Every marked user this pass tried without erasing, left out of
+        // the next listings so they never hold back the users behind them.
+        let mut skipped = Vec::new();
         let mut purged = 0;
-        for user_id in user_ids {
-            // One unit of work per user, so one failing doesn't hold back the
-            // others: it stays marked, and is tried again on the next pass.
-            let erased = self
-                .transactor
-                .transaction(async {
-                    match self.fetch_user(user_id).await {
-                        Ok(user) if user.is_deleted() => self.erase(&user).await.map(|()| true),
-                        // Unmarked can't happen; gone already is another
-                        // pass (or an admin) having deleted it meanwhile.
-                        Ok(_) | Err(AccountDeletionError::NotFound) => Ok(false),
-                        Err(err) => Err(err),
-                    }
+        loop {
+            let user_ids = self
+                .users
+                .list_deleted(users::ListDeletedUsers {
+                    limit,
+                    excluding: skipped.clone(),
                 })
-                .await;
-            match erased {
-                Ok(true) => purged += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    tracing::error!(error = %err, %user_id, "failed to purge a deleted account")
+                .await
+                .map_err(storage_err("failed to list the users marked deleted"))?;
+            if user_ids.is_empty() {
+                return Ok(purged);
+            }
+
+            for user_id in user_ids {
+                // One unit of work per user, so one failing doesn't hold back
+                // the others: it stays marked, and is tried again next pass.
+                let erased = self
+                    .transactor
+                    .transaction(async {
+                        match self.fetch_user(user_id).await {
+                            Ok(user) if user.is_deleted() => self.erase(&user).await.map(|()| true),
+                            // Unmarked can't happen; gone already is another
+                            // pass (or an admin) having deleted it meanwhile.
+                            Ok(_) | Err(AccountDeletionError::NotFound) => Ok(false),
+                            Err(err) => Err(err),
+                        }
+                    })
+                    .await;
+                match erased {
+                    Ok(true) => purged += 1,
+                    // Skipped too: were it still listed, the pass would never end.
+                    Ok(false) => skipped.push(user_id),
+                    Err(err) => {
+                        tracing::error!(error = %err, %user_id, "failed to purge a deleted account");
+                        skipped.push(user_id);
+                    }
                 }
             }
         }
-        Ok(purged)
     }
 }
 
@@ -290,7 +313,7 @@ mod tests {
     use crate::domains::attributes::MockAttributesService;
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::scripts::{MockScriptsService, ScriptsError};
-    use crate::domains::sessions::MockSessionsService;
+    use crate::domains::sessions::{MockSessionsService, SessionsError};
     use crate::domains::users::{FakeUser, MockUsersService};
     use crate::tools::transactor::FakeTransactor;
     use mockall::predicate::*;
@@ -593,7 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finishing_a_deletion_with_the_right_password_only_marks_the_user_deleted() {
+    async fn finishing_a_deletion_with_the_right_password_marks_the_user_and_closes_its_sessions() {
         // Init
         let mut mocks = Mocks::new();
         let transactor = Arc::new(FakeTransactor::new());
@@ -610,6 +633,12 @@ mod tests {
             .with(eq(users::MarkUserDeleted { user_id: user.id() }))
             .times(1)
             .return_once(|_| Ok(()));
+        mocks
+            .sessions
+            .expect_revoke_all_for_user()
+            .with(eq(sessions::RevokeUserSessions { user_id: user.id() }))
+            .times(1)
+            .return_once(|_| Ok(2));
 
         // Run
         mocks
@@ -618,9 +647,45 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts
+        // Asserts: both in one unit of work.
         assert_eq!(transactor.commits(), 1);
         assert_eq!(transactor.rollbacks(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_deletion_whose_sessions_cant_be_closed_marks_nothing() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new().build();
+
+        // Mocks
+        expect_password_check(&mut mocks.users, &user, Ok(()));
+        expect_user(&mut mocks.users, &user);
+        mocks
+            .users
+            .expect_mark_deleted()
+            .times(1)
+            .return_once(|_| Ok(()));
+        mocks
+            .sessions
+            .expect_revoke_all_for_user()
+            .times(1)
+            .return_once(|_| Err(SessionsError::Storage("boom".to_string())));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .finish_delete_account(finish_input(&user))
+            .await
+            .unwrap_err();
+
+        // Asserts: the mark is rolled back with it.
+        assert!(matches!(err, AccountDeletionError::Storage(_)));
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]
@@ -689,12 +754,38 @@ mod tests {
         assert!(matches!(err, AccountDeletionError::InvalidInput(_)));
     }
 
-    fn expect_marked(users: &mut MockUsersService, limit: u32, marked: Vec<Uuid>) {
+    /// Expects the pass's listings, in order: each one excluding the users
+    /// in its first element, and answering those in its second.
+    fn expect_listings(
+        users: &mut MockUsersService,
+        limit: u32,
+        listings: Vec<(Vec<Uuid>, Vec<Uuid>)>,
+    ) {
+        let calls = listings.len();
+        let listings = std::sync::Mutex::new(std::collections::VecDeque::from(listings));
         users
             .expect_list_deleted()
-            .with(eq(users::ListDeletedUsers { limit }))
-            .times(1)
-            .return_once(move |_| Ok(marked));
+            .times(calls)
+            .returning(move |input| {
+                let (excluding, marked) = listings.lock().unwrap().pop_front().unwrap();
+                assert_eq!(input, users::ListDeletedUsers { limit, excluding });
+                Ok(marked)
+            });
+    }
+
+    /// Expects a pass listing `marked` once, then nothing more, excluding
+    /// `skipped` (the users it didn't erase).
+    fn expect_marked(
+        users: &mut MockUsersService,
+        limit: u32,
+        marked: Vec<Uuid>,
+        skipped: Vec<Uuid>,
+    ) {
+        expect_listings(
+            users,
+            limit,
+            vec![(Vec::new(), marked), (skipped, Vec::new())],
+        );
     }
 
     #[tokio::test]
@@ -708,7 +799,12 @@ mod tests {
         let second = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
 
         // Mocks
-        expect_marked(&mut mocks.users, 10, vec![first.id(), second.id()]);
+        expect_marked(
+            &mut mocks.users,
+            10,
+            vec![first.id(), second.id()],
+            Vec::new(),
+        );
         expect_user(&mut mocks.users, &first);
         expect_user(&mut mocks.users, &second);
         expect_erasure(&mut mocks, &first, Ok(()));
@@ -737,8 +833,13 @@ mod tests {
         let failing = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
         let erased = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
 
-        // Mocks: `failing`'s erasure stops at its scripts, its first step.
-        expect_marked(&mut mocks.users, 10, vec![failing.id(), erased.id()]);
+        // Mocks: `failing`'s erasure stops at its scripts.
+        expect_marked(
+            &mut mocks.users,
+            10,
+            vec![failing.id(), erased.id()],
+            vec![failing.id()],
+        );
         expect_user(&mut mocks.users, &failing);
         mocks
             .scripts
@@ -765,6 +866,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purging_lists_past_a_whole_page_of_users_it_fails_to_erase() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let failing = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
+        let erased = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
+
+        // Mocks: pages of one, `failing` filling the first; the next ones
+        // leave it out, so `erased` behind it is reached in the same pass.
+        expect_listings(
+            &mut mocks.users,
+            1,
+            vec![
+                (Vec::new(), vec![failing.id()]),
+                (vec![failing.id()], vec![erased.id()]),
+                (vec![failing.id()], Vec::new()),
+            ],
+        );
+        expect_user(&mut mocks.users, &failing);
+        mocks
+            .scripts
+            .expect_delete_all_for_user()
+            .with(eq(scripts::DeleteUserScripts {
+                user_id: failing.id(),
+            }))
+            .times(1)
+            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
+        expect_user(&mut mocks.users, &erased);
+        expect_erasure(&mut mocks, &erased, Ok(()));
+
+        // Run
+        let purged = mocks
+            .service(transactor.clone())
+            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 1 })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(purged, 1);
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
     async fn purging_skips_a_user_deleted_meanwhile() {
         // Init
         let mut mocks = Mocks::new();
@@ -774,7 +920,7 @@ mod tests {
         let user_id = Uuid::now_v7();
 
         // Mocks: nothing is erased.
-        expect_marked(&mut mocks.users, 10, vec![user_id]);
+        expect_marked(&mut mocks.users, 10, vec![user_id], vec![user_id]);
         mocks
             .users
             .expect_fetch_by_id()
@@ -803,7 +949,7 @@ mod tests {
         let user = FakeUser::new().build();
 
         // Mocks: nothing is erased.
-        expect_marked(&mut mocks.users, 10, vec![user.id()]);
+        expect_marked(&mut mocks.users, 10, vec![user.id()], vec![user.id()]);
         expect_user(&mut mocks.users, &user);
 
         // Run
@@ -815,5 +961,27 @@ mod tests {
 
         // Asserts
         assert_eq!(purged, 0);
+    }
+
+    #[tokio::test]
+    async fn purging_rejects_a_limit_out_of_range() {
+        for limit in [0, users::MAX_LIST_DELETED_LIMIT + 1] {
+            // Init: no expectations, invalid input lists nothing.
+            let mocks = Mocks::new();
+            let transactor = Arc::new(FakeTransactor::new());
+
+            // Run
+            let err = mocks
+                .service(transactor)
+                .purge_deleted_accounts(PurgeDeletedAccounts { limit })
+                .await
+                .unwrap_err();
+
+            // Asserts
+            assert!(
+                matches!(err, AccountDeletionError::InvalidInput(_)),
+                "limit {limit}"
+            );
+        }
     }
 }

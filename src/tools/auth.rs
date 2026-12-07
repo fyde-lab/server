@@ -295,35 +295,30 @@ async fn authenticate(
     }
 }
 
-/// Checks the user behind `session` may call `path`: a user who asked to
-/// delete its account (marked deleted, until the purge job erases it) may
-/// call nothing, failing with `UNAUTHENTICATED` so its other devices end
-/// their session; anyone else may call any RPC, except those under one of
-/// [`ADMIN_PATH_PREFIXES`], which fail with `PERMISSION_DENIED` unless the
-/// user is a [`Role::Admin`]. The user is read afresh on every call, never
-/// cached on the session, so a deletion or an admin's demotion takes effect
-/// on its very next call.
+/// Checks the user behind `session` may call `path`: anyone with a session
+/// may call any RPC, except those under one of [`ADMIN_PATH_PREFIXES`],
+/// which fail with `PERMISSION_DENIED` unless the user is a
+/// [`Role::Admin`]. The role is read afresh on every call, never cached on
+/// the session, so demoting an admin takes effect on its very next call.
 async fn authorize(
     users: &Arc<dyn UsersService>,
     path: &str,
     session: &Session,
 ) -> Result<(), Status> {
+    if !is_admin_path(path) {
+        return Ok(());
+    }
+
     let user_id = session.user_id();
-    let user = match users.fetch_by_id(FetchUserById { user_id }).await {
-        Ok(Some(user)) if !user.is_deleted() => user,
-        // A session's user can only be gone between the purge job's units
-        // of work: it's ended like a deleted one's.
-        Ok(_) => return Err(Status::unauthenticated("account deleted")),
+    match users.fetch_by_id(FetchUserById { user_id }).await {
+        Ok(Some(user)) if user.role() == Role::Admin => Ok(()),
+        // A session whose user is gone can't be an admin's either.
+        Ok(_) => Err(Status::permission_denied("admin role required")),
         Err(err) => {
             tracing::error!(error = %err, %user_id, "failed to authorize request");
-            return Err(Status::internal("failed to authorize request"));
+            Err(Status::internal("failed to authorize request"))
         }
-    };
-
-    if is_admin_path(path) && user.role() != Role::Admin {
-        return Err(Status::permission_denied("admin role required"));
     }
-    Ok(())
 }
 
 fn header_bearer_token(headers: &HeaderMap) -> Result<&str, Status> {
@@ -573,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authorize_ends_a_session_whose_user_is_gone() {
+    async fn authorize_denies_the_admin_api_to_a_session_whose_user_is_gone() {
         let session = FakeSession::new().build();
         let mut users = MockUsersService::new();
         users
@@ -584,11 +579,11 @@ mod tests {
 
         let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
 
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]
-    async fn authorize_fails_closed_when_the_user_cant_be_read() {
+    async fn authorize_fails_closed_when_the_role_cant_be_read() {
         let session = FakeSession::new().build();
         let mut users = MockUsersService::new();
         users
@@ -597,19 +592,23 @@ mod tests {
             .return_once(|_| Err(UsersError::Storage("boom".to_string())));
         let users: Arc<dyn UsersService> = Arc::new(users);
 
-        let err = authorize(&users, PUBLIC_PATH, &session).await.unwrap_err();
+        let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Internal);
     }
 
-    const PUBLIC_PATH: &str = "/scripts.v1.ScriptsService/ListPublicScripts";
-
     #[tokio::test]
-    async fn authorize_lets_any_user_call_the_public_api() {
+    async fn authorize_lets_any_session_call_the_public_api_without_reading_its_role() {
         let session = FakeSession::new().build();
-        let users = user_with_role(&session, Role::User);
+        // No `expect_fetch_by_id()`: the role must not even be read.
+        let users: Arc<dyn UsersService> = Arc::new(MockUsersService::new());
 
-        let result = authorize(&users, PUBLIC_PATH, &session).await;
+        let result = authorize(
+            &users,
+            "/scripts.v1.ScriptsService/ListPublicScripts",
+            &session,
+        )
+        .await;
 
         assert!(result.is_ok());
     }
@@ -653,24 +652,5 @@ mod tests {
     #[test]
     fn naming_a_target_outside_an_admin_call_does_nothing() {
         audit_target(&tonic::Request::new(()), "some-id");
-    }
-
-    #[tokio::test]
-    async fn authorize_ends_the_sessions_of_a_user_marked_deleted() {
-        let session = FakeSession::new().build();
-        let user = FakeUser::new()
-            .with_id(session.user_id())
-            .with_deleted_at(std::time::UNIX_EPOCH)
-            .build();
-        let mut users = MockUsersService::new();
-        users
-            .expect_fetch_by_id()
-            .times(1)
-            .return_once(move |_| Ok(Some(user)));
-        let users: Arc<dyn UsersService> = Arc::new(users);
-
-        let err = authorize(&users, PUBLIC_PATH, &session).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 }

@@ -283,9 +283,17 @@ impl AdminService for DefaultAdminService {
         }
 
         // One unit of work: a demoted admin never keeps an admin session,
-        // which would let it use the API past its plan's session limit.
+        // which would let it use the API past its plan's session limit, and
+        // a user marked deleted is never promoted (the purge would then
+        // erase an admin), since marking checks the role in its own unit.
         self.transactor
             .transaction(async {
+                if self.fetch_user(user_id).await?.is_deleted() {
+                    return Err(AdminError::FailedPrecondition(format!(
+                        "user {user_id} is being deleted"
+                    )));
+                }
+
                 self.users
                     .set_role(users::SetRole { user_id, role })
                     .await
@@ -1122,14 +1130,15 @@ mod tests {
     async fn sets_another_users_role() {
         // Init
         let mut mocks = Mocks::new();
-        let user_id = Uuid::now_v7();
+        let user = FakeUser::new().build();
 
         // Mocks
+        expect_user(&mut mocks.users, &user);
         mocks
             .users
             .expect_set_role()
             .with(eq(users::SetRole {
-                user_id,
+                user_id: user.id(),
                 role: Role::Admin,
             }))
             .times(1)
@@ -1140,7 +1149,7 @@ mod tests {
             .service(Arc::new(FakeTransactor::new()))
             .set_user_role(SetUserRole {
                 actor_id: Uuid::now_v7(),
-                user_id,
+                user_id: user.id(),
                 role: Role::Admin,
             })
             .await
@@ -1151,10 +1160,12 @@ mod tests {
     async fn demoting_an_admin_closes_its_admin_sessions() {
         // Init
         let mut mocks = Mocks::new();
-        let user_id = Uuid::now_v7();
+        let user = FakeUser::new().with_role(Role::Admin).build();
+        let user_id = user.id();
         let transactor = Arc::new(FakeTransactor::new());
 
         // Mocks
+        expect_user(&mut mocks.users, &user);
         mocks
             .users
             .expect_set_role()
@@ -1190,9 +1201,11 @@ mod tests {
     async fn a_demotion_is_rolled_back_if_its_admin_sessions_cant_be_closed() {
         // Init
         let mut mocks = Mocks::new();
+        let user = FakeUser::new().with_role(Role::Admin).build();
         let transactor = Arc::new(FakeTransactor::new());
 
         // Mocks
+        expect_user(&mut mocks.users, &user);
         mocks
             .users
             .expect_set_role()
@@ -1209,7 +1222,7 @@ mod tests {
             .service(transactor.clone())
             .set_user_role(SetUserRole {
                 actor_id: Uuid::now_v7(),
-                user_id: Uuid::now_v7(),
+                user_id: user.id(),
                 role: Role::User,
             })
             .await
@@ -1240,16 +1253,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_role_of_a_user_marked_deleted_cant_change() {
+        // Init
+        let mut mocks = Mocks::new();
+        let user = FakeUser::new()
+            .with_deleted_at(std::time::UNIX_EPOCH)
+            .build();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Mocks: no `expect_set_role()`, nothing must change.
+        expect_user(&mut mocks.users, &user);
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .set_user_role(SetUserRole {
+                actor_id: Uuid::now_v7(),
+                user_id: user.id(),
+                role: Role::Admin,
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::FailedPrecondition(_)));
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
     async fn setting_the_role_of_an_unknown_user_fails_with_not_found() {
         // Init
         let mut mocks = Mocks::new();
 
-        // Mocks
+        // Mocks: no `expect_set_role()`, the user isn't there.
         mocks
             .users
-            .expect_set_role()
+            .expect_fetch_by_id()
             .times(1)
-            .return_once(|_| Err(UsersError::NotFound));
+            .return_once(|_| Ok(None));
 
         // Run
         let err = mocks
