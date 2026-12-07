@@ -379,17 +379,25 @@ pub struct DeleteUser {
     pub user_id: Uuid,
 }
 
-/// Input for [`super::UsersService::mark_deleted`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Input for [`super::UsersService::mark_deleted`]. `user_id` comes from
+/// the caller's authenticated session, so it carries no rule.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct MarkUserDeleted {
     pub user_id: Uuid,
 }
 
+/// The most ids one [`super::UsersService::list_deleted`] call returns.
+pub const MAX_LIST_DELETED_LIMIT: u32 = 1000;
+
 /// Input for [`super::UsersService::list_deleted`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct ListDeletedUsers {
     /// How many ids to return at most.
+    #[validate(range(min = 1, max = MAX_LIST_DELETED_LIMIT))]
     pub limit: u32,
+    /// Users to leave out, e.g. those a purge pass already failed to erase.
+    /// Computed server-side, so it carries no rule.
+    pub excluding: Vec<Uuid>,
 }
 
 /// Which newly registered account, if any, is made an admin (on the admin

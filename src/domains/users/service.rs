@@ -424,29 +424,30 @@ impl UsersService for DefaultUsersService {
             .login_finish(&pending.opaque_state, &opaque_upload)
             .map_err(|_| UsersError::InvalidCredentials)?;
 
-        // Re-fetches rather than reusing anything cached from `start_login`:
-        // guards against the (unlikely, but not impossible) case of the
-        // account having been removed in between the two calls.
-        let user = self
-            .fetch_by_username(FetchByUsername {
-                username: pending.username,
-            })
-            .await?
-            .ok_or(UsersError::InvalidCredentials)?;
-
-        // Checked once the credentials are: an unauthenticated caller learns
-        // nothing about the account's role.
-        if admin_session && user.role() != Role::Admin {
-            return Err(UsersError::NotAdmin);
-        }
-
-        let account_id = user.account_id();
-
         // One unit of work, so the session count the limit is checked
         // against can't change under it (units of work are serialized), and
         // a replaced session is only closed if the new one is opened.
         self.transactor
             .transaction(async {
+                // Re-fetched rather than reusing anything cached from
+                // `start_login`, and inside the unit of work: the account
+                // may have been removed or marked deleted (which closes its
+                // sessions) in between, and must then get no new one.
+                let user = self
+                    .fetch_by_username(FetchByUsername {
+                        username: pending.username,
+                    })
+                    .await?
+                    .ok_or(UsersError::InvalidCredentials)?;
+
+                // Checked once the credentials are: an unauthenticated
+                // caller learns nothing about the account's role.
+                if admin_session && user.role() != Role::Admin {
+                    return Err(UsersError::NotAdmin);
+                }
+
+                let account_id = user.account_id();
+
                 let plan = self
                     .accounts
                     .fetch_plan(FetchAccountPlan { account_id })
@@ -866,13 +867,16 @@ impl UsersService for DefaultUsersService {
     }
 
     async fn mark_deleted(&self, input: MarkUserDeleted) -> Result<()> {
+        validate(self.errors_service.as_ref(), &input)?;
         self.storage
             .mark_deleted(input.user_id, self.clock_provider.now())
             .await
     }
 
     async fn list_deleted(&self, input: ListDeletedUsers) -> Result<Vec<Uuid>> {
-        self.storage.list_deleted(input.limit).await
+        validate(self.errors_service.as_ref(), &input)?;
+        let ListDeletedUsers { limit, excluding } = input;
+        self.storage.list_deleted(limit, excluding).await
     }
 }
 
@@ -2299,6 +2303,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_login_opens_no_session_for_an_account_marked_deleted_since_start_login() {
+        let mut storage = MockUsersStorage::new();
+        let mut uuid_provider = MockUuidProvider::new();
+        let mut opaque = MockOpaqueServer::new();
+
+        // Found by `start_login`, then no more: storage leaves marked users
+        // out of a username lookup.
+        let user = FakeUser::new().build();
+        let returned = user.clone();
+        let mut lookups = 0;
+        storage
+            .expect_fetch_by_username()
+            .with(eq(user.username().to_string()))
+            .times(2)
+            .returning(move |_| {
+                lookups += 1;
+                Ok((lookups == 1).then(|| returned.clone()))
+            });
+        opaque
+            .expect_login_start()
+            .times(1)
+            .returning(|_, _, _| Ok((b"the-response".to_vec(), b"the-state".to_vec())));
+        opaque
+            .expect_login_finish()
+            .times(1)
+            .returning(|_, _| Ok(()));
+        uuid_provider
+            .expect_generate()
+            .times(1)
+            .return_const(uuid::Uuid::now_v7());
+        // No expectations on `accounts`/`sessions`: no session is opened.
+
+        let service = service(
+            storage,
+            uuid_provider,
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            opaque,
+        );
+        let err = login(&service, &user, None).await.unwrap_err();
+
+        assert!(matches!(err, UsersError::InvalidCredentials));
+    }
+
+    #[tokio::test]
     async fn finish_login_refuses_an_admin_session_to_a_user_that_isnt_an_admin() {
         let mut storage = MockUsersStorage::new();
         let mut uuid_provider = MockUuidProvider::new();
@@ -3128,11 +3178,12 @@ mod tests {
     async fn list_deleted_lists_the_users_marked_deleted() {
         let mut storage = MockUsersStorage::new();
         let user_id = Uuid::now_v7();
+        let excluded = Uuid::now_v7();
         storage
             .expect_list_deleted()
-            .with(eq(25))
+            .with(eq(25), eq(vec![excluded]))
             .times(1)
-            .return_once(move |_| Ok(vec![user_id]));
+            .return_once(move |_, _| Ok(vec![user_id]));
 
         let listed = service(
             storage,
@@ -3142,11 +3193,37 @@ mod tests {
             MockClockProvider::new(),
             MockOpaqueServer::new(),
         )
-        .list_deleted(ListDeletedUsers { limit: 25 })
+        .list_deleted(ListDeletedUsers {
+            limit: 25,
+            excluding: vec![excluded],
+        })
         .await
         .unwrap();
 
         assert_eq!(listed, vec![user_id]);
+    }
+
+    #[tokio::test]
+    async fn list_deleted_rejects_a_limit_out_of_range() {
+        for limit in [0, super::super::MAX_LIST_DELETED_LIMIT + 1] {
+            // No expectations: invalid input never reaches storage.
+            let err = service(
+                MockUsersStorage::new(),
+                MockUuidProvider::new(),
+                MockSessionsService::new(),
+                MockAccountsService::new(),
+                MockClockProvider::new(),
+                MockOpaqueServer::new(),
+            )
+            .list_deleted(ListDeletedUsers {
+                limit,
+                excluding: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+
+            assert!(matches!(err, UsersError::Validation(_)), "limit {limit}");
+        }
     }
 
     #[tokio::test]

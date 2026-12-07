@@ -1,6 +1,8 @@
 use uuid::Uuid;
 use validator::Validate;
 
+use crate::domains::users::MAX_LIST_DELETED_LIMIT;
+
 const MAX_DELETION_ID_LEN: u64 = 64;
 const MAX_OPAQUE_MESSAGE_LEN: u64 = 4096;
 
@@ -34,8 +36,9 @@ pub struct DeleteUserData {
 }
 
 /// Input for [`super::AccountDeletionService::purge_deleted_accounts`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct PurgeDeletedAccounts {
-    /// How many accounts one pass erases at most.
+    /// How many marked users each listing of the pass returns.
+    #[validate(range(min = 1, max = MAX_LIST_DELETED_LIMIT))]
     pub limit: u32,
 }

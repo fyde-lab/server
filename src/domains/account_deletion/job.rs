@@ -13,8 +13,9 @@ use super::{AccountDeletionService, PurgeDeletedAccounts};
 /// username outlive the request.
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How many users one pass erases at most, so a backlog is spread over
-/// passes rather than holding the units-of-work lock in one long run.
+/// How many marked users a pass lists at a time. A pass goes on until it
+/// has tried every marked user; each one is erased in a unit of work of its
+/// own, so a backlog never holds the units-of-work lock in one long run.
 const PURGE_BATCH: u32 = 100;
 
 /// The running purge job, stopped when dropped.

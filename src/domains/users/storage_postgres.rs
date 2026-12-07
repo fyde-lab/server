@@ -110,8 +110,8 @@ pub trait UsersStorage: Send + Sync {
     async fn mark_deleted(&self, user_id: Uuid, at: SystemTime) -> Result<()>;
 
     /// Lists the ids of up to `limit` users marked deleted, earliest mark
-    /// first.
-    async fn list_deleted(&self, limit: u32) -> Result<Vec<Uuid>>;
+    /// first, leaving out those in `excluding`.
+    async fn list_deleted(&self, limit: u32, excluding: Vec<Uuid>) -> Result<Vec<Uuid>>;
 }
 
 /// A [`UsersStorage`] backed by a Postgres database.
@@ -434,12 +434,15 @@ impl UsersStorage for PostgresUsersStorage {
         Ok(())
     }
 
-    async fn list_deleted(&self, limit: u32) -> Result<Vec<Uuid>> {
+    async fn list_deleted(&self, limit: u32, excluding: Vec<Uuid>) -> Result<Vec<Uuid>> {
         let mut conn = self.connection().await?;
         sqlx::query_scalar(
-            "SELECT id FROM users WHERE deleted_at IS NOT NULL ORDER BY deleted_at, id LIMIT $1",
+            "SELECT id FROM users \
+             WHERE deleted_at IS NOT NULL AND NOT (id = ANY($2)) \
+             ORDER BY deleted_at, id LIMIT $1",
         )
         .bind(i64::from(limit))
+        .bind(excluding)
         .fetch_all(&mut *conn)
         .await
         .map_err(|err| UsersError::Storage(format!("failed to list deleted users: {err}")))
@@ -1056,12 +1059,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            storage.list_deleted(10).await.unwrap(),
+            storage.list_deleted(10, Vec::new()).await.unwrap(),
             vec![earlier.id, later.id, third.id]
         );
         assert_eq!(
-            storage.list_deleted(2).await.unwrap(),
+            storage.list_deleted(2, Vec::new()).await.unwrap(),
             vec![earlier.id, later.id]
+        );
+        assert_eq!(
+            storage
+                .list_deleted(10, vec![earlier.id, kept.id])
+                .await
+                .unwrap(),
+            vec![later.id, third.id]
         );
     }
 }

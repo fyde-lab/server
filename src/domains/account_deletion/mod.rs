@@ -43,7 +43,7 @@ pub type Result<T> = std::result::Result<T, AccountDeletionError>;
 
 impl From<TransactorError> for AccountDeletionError {
     fn from(err: TransactorError) -> Self {
-        AccountDeletionError::Storage(err.to_string())
+        AccountDeletionError::Storage(format!("account deletion unit of work failed: {err}"))
     }
 }
 
@@ -70,9 +70,11 @@ pub trait AccountDeletionService: Send + Sync {
     /// [`AccountDeletionError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUserData) -> Result<()>;
 
-    /// Erases up to `input.limit` users marked deleted, earliest first, each
-    /// like [`AccountDeletionService::delete_user`] in a unit of work of its
-    /// own: one that fails is logged and stays marked, for a later pass.
+    /// Erases every user marked deleted, earliest first, listing them
+    /// `input.limit` at a time, each like
+    /// [`AccountDeletionService::delete_user`] in a unit of work of its own.
+    /// One that fails is logged, skipped for the rest of the pass, so it
+    /// never holds back the users after it, and stays marked for the next.
     /// Returns how many were erased. Run by the purge job.
     async fn purge_deleted_accounts(&self, input: PurgeDeletedAccounts) -> Result<usize>;
 }

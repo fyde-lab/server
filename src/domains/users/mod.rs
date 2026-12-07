@@ -8,8 +8,8 @@ pub use models::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
     FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RevokeSession, Role,
-    SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
+    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RevokeSession,
+    Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword, StartLogin,
     StartPasswordCheck, StartRecovery, StartRegistration, User, UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
@@ -249,13 +249,15 @@ pub trait UsersService: Send + Sync {
 
     /// Marks `input.user_id` as having asked to delete its account: from
     /// then on it can't sign in or recover its account (its username reads
-    /// as unknown) and `tools::auth` refuses its sessions, until
-    /// `account_deletion`'s purge job deletes it. A user marked already
+    /// as unknown, to `finish_login`'s re-check inside its unit of work
+    /// too), until `account_deletion`'s purge job deletes it. Its sessions
+    /// are not closed here: `account_deletion` revokes them in the same unit
+    /// of work. A user marked already
     /// keeps its first mark. Fails with [`UsersError::NotFound`] if the user
     /// doesn't exist.
     async fn mark_deleted(&self, input: MarkUserDeleted) -> Result<()>;
 
     /// Lists the ids of up to `input.limit` users marked deleted, earliest
-    /// mark first.
+    /// mark first, leaving out those in `input.excluding`.
     async fn list_deleted(&self, input: ListDeletedUsers) -> Result<Vec<Uuid>>;
 }

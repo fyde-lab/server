@@ -109,7 +109,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   token's digest (a CHECK keeps the two together), keeping the row, so a session id is never
   reused and stays a valid reference. Every read sees open sessions only (`revoked_at IS
   NULL`). Rows are hard-deleted only with their user (`delete_all_for_user`, the last child
-  `admin::delete_user` removes).
+  `account_deletion` erases).
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
   don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
   demotes an admin. No session expires, admin or not: it lasts until logout or revocation.
@@ -124,15 +124,19 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   account (`StartDeleteAccount`/`FinishDeleteAccount`) first proves its password again with
   `users`' password check (an OPAQUE login exchange for the session's user whose `login_id` can
   never finish a login, nor another user's check), and is then **only marked deleted**
-  (`users.deleted_at`, `users::mark_deleted`): its username reads as unknown to login and
-  recovery, and `tools::auth` refuses its sessions with `UNAUTHENTICATED` (every call re-reads
-  the user). The purge job (`account_deletion::start_purge_job`, started by `serve`, a pass at
-  start then every `PURGE_INTERVAL`) erases marked users, at most `PURGE_BATCH` a pass; one that
-  fails is logged and stays marked for the next pass. Until then the username stays taken and an
-  open `ConsumeSince` lasts until its next session check after the purge. `admin`'s `DeleteUser`
+  (`users.deleted_at`, `users::mark_deleted`), every session it had revoked in the same unit of
+  work, so `tools::auth` refuses them with `UNAUTHENTICATED` like any revoked one (it reads no
+  user for that) and an open `ConsumeSince` ends at its next session check. Its username reads
+  as unknown to login and recovery, both re-checking it inside the unit of work opening their
+  session, so a login started before the mark opens none. The purge job (`account_deletion::start_purge_job`, started by
+  `serve`, a pass at start then every `PURGE_INTERVAL`) erases every marked user, listing them
+  `PURGE_BATCH` at a time; one that fails is logged and skipped for the rest of the pass (left
+  out of its next listings, so it never holds back the others), and stays marked for the next
+  pass. Until then the username stays taken. `admin`'s `DeleteUser`
   erases at once. A wrong password is `PERMISSION_DENIED`, never `UNAUTHENTICATED` (clients read
-  that as a dead session); an admin can't delete itself (`FAILED_PRECONDITION`). Reports are
-  kept: never linked to a user.
+  that as a dead session); an admin can't delete itself, nor change a marked user's role, so
+  the purge never erases an admin (both `FAILED_PRECONDITION`). Reports are kept: never linked
+  to a user.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded; admins create
   or replace plans with `SetPlan` (`max_users` must be 1). Quotas are enforced in `service.rs` inside the caller's unit of work: size

@@ -43,7 +43,7 @@ fn to_status(err: AccountDeletionError, action: &str) -> Status {
         }
         AccountDeletionError::NotFound => Status::not_found("user not found"),
         err @ AccountDeletionError::Storage(_) => {
-            tracing::error!(error = %err, "failed to {action}");
+            tracing::error!(error = %err, action, "account deletion RPC failed");
             Status::internal(format!("failed to {action}"))
         }
     }

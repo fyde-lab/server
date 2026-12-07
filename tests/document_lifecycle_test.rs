@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use common::{Scenario, TEST_PASSWORD, build_pdf, random_username, wait_for};
 
-/// The uploaded PDF's text: 26 letters, over the 20 the SDK needs to read a
+/// The uploaded PDF's text: 25 letters, over the 20 the SDK needs to read a
 /// page's text layer rather than OCR it (see `build_pdf`), so the transcript
 /// never depends on the OCR model.
 const UPLOADED_TEXT: &str = "hello end-to-end test document";
