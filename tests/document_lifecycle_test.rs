@@ -207,18 +207,17 @@ async fn document_lifecycle() {
     scenario
         .step("resyncing after login restores the document", || async {
             let id = document_id.get();
+            // The replay applies the upload before the rename: wait for both,
+            // not just for the document to exist.
             let document = wait_for(Duration::from_secs(1), || async {
-                scenario.client.documents().get(id).await.ok()?
+                let document = scenario.client.documents().get(id).await.ok()??;
+                (document.metadata().name() == "renamed.pdf").then_some(document)
             })
             .await;
 
             ensure!(
                 document.content() == build_pdf(UPLOADED_TEXT).as_slice(),
                 "restored document content doesn't match the original upload"
-            );
-            ensure!(
-                document.metadata().name() == "renamed.pdf",
-                "restored document should keep the renamed name, not just the original upload"
             );
             Ok(())
         })
