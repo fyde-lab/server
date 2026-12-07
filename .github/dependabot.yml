@@ -31,3 +31,7 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    ignore:
+      # The builder's Rust version must stay on rust-toolchain.toml's (itself
+      # kept on ../sdk's): bump both together, by hand.
+      - dependency-name: rust
