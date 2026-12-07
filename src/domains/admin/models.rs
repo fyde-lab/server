@@ -210,21 +210,6 @@ pub struct ListUsers {
     pub sort: UserSort,
 }
 
-impl ListUsers {
-    /// Every user, oldest first, `limit` at a time from `offset`.
-    #[cfg(test)]
-    pub fn all(offset: u64, limit: u32) -> Self {
-        Self {
-            offset,
-            limit,
-            username_contains: None,
-            role: None,
-            plan_id: None,
-            sort: UserSort::CreatedAsc,
-        }
-    }
-}
-
 /// Input to [`super::AdminService::get_user`]. Nothing to validate beyond
 /// `user_id` being a UUID, which its type already guarantees.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
@@ -288,21 +273,6 @@ pub struct ListScripts {
     /// Only lists scripts whose name contains this, ignoring case.
     #[validate(length(min = 1, max = MAX_SCRIPT_NAME_LEN))]
     pub name_contains: Option<String>,
-}
-
-impl ListScripts {
-    /// Every script, `limit` at a time from `offset`.
-    #[cfg(test)]
-    pub fn all(offset: u64, limit: u32) -> Self {
-        Self {
-            offset,
-            limit,
-            owner_user_id: None,
-            script_type: None,
-            is_public: None,
-            name_contains: None,
-        }
-    }
 }
 
 /// Input to [`super::AdminService::list_accounts`].

@@ -34,6 +34,9 @@ pub trait StatsStorage: Send + Sync {
     /// that day already has one. Returns whether it was persisted.
     async fn insert_if_absent(&self, day: u64, sample: &StatsSample) -> Result<bool>;
 
+    /// Whether `day` (days since the Unix epoch) has a sample.
+    async fn exists(&self, day: u64) -> Result<bool>;
+
     /// Lists the most recent `limit` samples taken at or after `since` and
     /// before `until` (each unbounded if `None`), oldest first.
     async fn list(
@@ -113,6 +116,15 @@ impl StatsStorage for PostgresStatsStorage {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn exists(&self, day: u64) -> Result<bool> {
+        let mut conn = self.connection().await?;
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM stats_samples WHERE day = $1)")
+            .bind(to_bigint(day))
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| storage_err("failed to check for a stats sample", err))
+    }
+
     async fn list(
         &self,
         since: Option<SystemTime>,
@@ -181,6 +193,18 @@ mod tests {
         );
 
         assert_eq!(storage.list(None, None, 10).await.unwrap(), vec![first]);
+    }
+
+    #[tokio::test]
+    async fn tells_whether_a_day_has_a_sample() {
+        let (storage, _pool) = storage().await;
+        storage
+            .insert_if_absent(1, &sample(1_000, 1))
+            .await
+            .unwrap();
+
+        assert!(storage.exists(1).await.unwrap());
+        assert!(!storage.exists(2).await.unwrap());
     }
 
     #[tokio::test]

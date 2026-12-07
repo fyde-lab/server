@@ -387,21 +387,6 @@ pub struct ListScripts {
     pub name_contains: Option<String>,
 }
 
-impl ListScripts {
-    /// Every script, `limit` at a time from `offset`.
-    #[cfg(test)]
-    pub fn all(offset: u64, limit: u32) -> Self {
-        Self {
-            offset,
-            limit,
-            owner_user_id: None,
-            script_type: None,
-            is_public: None,
-            name_contains: None,
-        }
-    }
-}
-
 /// A page of scripts returned by [`super::ScriptsService::list_all`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsPage {

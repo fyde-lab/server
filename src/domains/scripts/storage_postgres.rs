@@ -236,7 +236,11 @@ impl ScriptsStorage for PostgresScriptsStorage {
                 .bind(script_id)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(storage_err)?;
+                .map_err(|err| {
+                    ScriptsError::Storage(format!(
+                        "failed to count the users who enabled script {script_id}: {err}"
+                    ))
+                })?;
 
         Ok(count as u64)
     }
@@ -340,7 +344,9 @@ impl ScriptsStorage for PostgresScriptsStorage {
     }
 
     async fn list_all(&self, input: &ListScripts) -> Result<(Vec<Script>, u64)> {
-        let offset = i64::try_from(input.offset).map_err(storage_err)?;
+        let offset = i64::try_from(input.offset).map_err(|err| {
+            ScriptsError::Storage(format!("invalid offset {}: {err}", input.offset))
+        })?;
         let mut conn = self.connection().await?;
 
         let mut count = QueryBuilder::new("SELECT COUNT(*) FROM scripts");
@@ -550,6 +556,17 @@ mod tests {
         crate::testing::insert_fixture_user(pool, id).await;
     }
 
+    fn listing(offset: u64, limit: u32) -> ListScripts {
+        ListScripts {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
+        }
+    }
+
     fn script(id: Uuid, user_id: Uuid) -> Script {
         Script {
             id,
@@ -695,7 +712,7 @@ mod tests {
         let fetched = storage.fetch_by_id(script.id).await.unwrap().unwrap();
         let enabled = metadatas(storage.list_enabled(user_id, None, 10).await.unwrap());
         let public = metadatas(storage.list_public(None, 10).await.unwrap());
-        let (all, _) = storage.list_all(&ListScripts::all(0, 10)).await.unwrap();
+        let (all, _) = storage.list_all(&listing(0, 10)).await.unwrap();
 
         assert!(fetched.uses_browser);
         assert_eq!(enabled, vec![metadata(&script)]);
@@ -1048,7 +1065,7 @@ mod tests {
             storage.insert(script).await.unwrap();
         }
 
-        let (scripts, total) = storage.list_all(&ListScripts::all(1, 5)).await.unwrap();
+        let (scripts, total) = storage.list_all(&listing(1, 5)).await.unwrap();
 
         assert_eq!(scripts, vec![middle, oldest]);
         assert_eq!(total, 3);
@@ -1087,7 +1104,7 @@ mod tests {
                 script_type: Some("scraper".to_string()),
                 is_public: Some(true),
                 name_contains: Some("i_s".to_string()),
-                ..ListScripts::all(0, 10)
+                ..listing(0, 10)
             })
             .await
             .unwrap();

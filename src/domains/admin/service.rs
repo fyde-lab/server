@@ -837,6 +837,18 @@ impl AdminService for DefaultAdminService {
     }
 
     async fn record_stats_sample(&self) -> Result<bool> {
+        // Gathering the counters scans whole tables: don't, for a sample
+        // `record` would discard. `record` still keeps only the first of a
+        // day, should two jobs race past this check.
+        if self
+            .stats
+            .has_todays_sample()
+            .await
+            .map_err(storage_err("failed to check for today's stats sample"))?
+        {
+            return Ok(false);
+        }
+
         let stats = self.stats().await?;
 
         self.stats
@@ -912,6 +924,39 @@ mod tests {
                 Arc::new(self.stats),
                 transactor,
             )
+        }
+    }
+
+    fn listing_users(offset: u64, limit: u32) -> ListUsers {
+        ListUsers {
+            offset,
+            limit,
+            username_contains: None,
+            role: None,
+            plan_id: None,
+            sort: users::UserSort::CreatedAsc,
+        }
+    }
+
+    fn listing_scripts(offset: u64, limit: u32) -> ListScripts {
+        ListScripts {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
+        }
+    }
+
+    fn listing_all_scripts(offset: u64, limit: u32) -> scripts::ListScripts {
+        scripts::ListScripts {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
         }
     }
 
@@ -1030,7 +1075,7 @@ mod tests {
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
                 username_contains: Some("a".to_string()),
-                ..ListUsers::all(0, 2)
+                ..listing_users(0, 2)
             })
             .await
             .unwrap();
@@ -1061,7 +1106,7 @@ mod tests {
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
                 username_contains: None,
-                ..ListUsers::all(0, 101)
+                ..listing_users(0, 101)
             })
             .await
             .unwrap_err();
@@ -1075,7 +1120,7 @@ mod tests {
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
                 username_contains: None,
-                ..ListUsers::all(0, 0)
+                ..listing_users(0, 0)
             })
             .await
             .unwrap_err();
@@ -1089,7 +1134,7 @@ mod tests {
             .service(Arc::new(FakeTransactor::new()))
             .list_users(ListUsers {
                 username_contains: Some("a".repeat(33)),
-                ..ListUsers::all(0, 10)
+                ..listing_users(0, 10)
             })
             .await
             .unwrap_err();
@@ -1712,7 +1757,7 @@ mod tests {
             .with(eq(scripts::ListScripts {
                 is_public: Some(false),
                 name_contains: Some("ameli".to_string()),
-                ..scripts::ListScripts::all(50, 25)
+                ..listing_all_scripts(50, 25)
             }))
             .times(1)
             .return_once(move |_| {
@@ -1728,7 +1773,7 @@ mod tests {
             .list_scripts(ListScripts {
                 is_public: Some(false),
                 name_contains: Some("ameli".to_string()),
-                ..ListScripts::all(50, 25)
+                ..listing_scripts(50, 25)
             })
             .await
             .unwrap();
@@ -1807,7 +1852,7 @@ mod tests {
     async fn list_scripts_rejects_an_offset_storage_cant_bind() {
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
-            .list_scripts(ListScripts::all(u64::MAX, 10))
+            .list_scripts(listing_scripts(u64::MAX, 10))
             .await
             .unwrap_err();
 
@@ -2768,6 +2813,11 @@ mod tests {
         let mut mocks = Mocks::new();
 
         // Mocks
+        mocks
+            .stats
+            .expect_has_todays_sample()
+            .times(1)
+            .return_once(|| Ok(false));
         mocks.users.expect_stats().times(1).return_once(|| {
             Ok(UsersStats {
                 user_count: 1,
@@ -2808,5 +2858,28 @@ mod tests {
 
         // Asserts
         assert!(recorded);
+    }
+
+    #[tokio::test]
+    async fn skips_gathering_stats_once_today_has_a_sample() {
+        // Init
+        let mut mocks = Mocks::new();
+
+        // Mocks: no other expectation, so gathering any counter fails.
+        mocks
+            .stats
+            .expect_has_todays_sample()
+            .times(1)
+            .return_once(|| Ok(true));
+
+        // Run
+        let recorded = mocks
+            .service(Arc::new(FakeTransactor::new()))
+            .record_stats_sample()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert!(!recorded);
     }
 }

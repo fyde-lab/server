@@ -84,10 +84,11 @@ pub trait UsersStorage: Send + Sync {
     /// `user_id` doesn't match a known account).
     async fn fetch_recovery_key(&self, user_id: Uuid) -> Result<Option<RecoveryKey>>;
 
-    /// Lists up to `limit` users after skipping `offset`, oldest first,
-    /// keeping only those whose username contains `username_contains`
-    /// (ignoring case) when it's set. Returns them alongside how many users
-    /// match in total, across every page.
+    /// Lists up to `input.limit` users after skipping `input.offset`, in
+    /// `input.sort` order, keeping only those matching every filter that's
+    /// set: username containing `username_contains` (ignoring case), `role`,
+    /// account on `plan_id`, and `account_id`. Returns them alongside how
+    /// many users match in total, across every page.
     async fn list(&self, input: &ListUsers) -> Result<(Vec<User>, u64)>;
 
     /// Counts the users with `role`.
@@ -320,7 +321,9 @@ impl UsersStorage for PostgresUsersStorage {
     }
 
     async fn list(&self, input: &ListUsers) -> Result<(Vec<User>, u64)> {
-        let offset = i64::try_from(input.offset).map_err(storage_err)?;
+        let offset = i64::try_from(input.offset).map_err(|err| {
+            UsersError::Storage(format!("invalid offset {}: {err}", input.offset))
+        })?;
         let mut conn = self.connection().await?;
 
         let mut count = QueryBuilder::new(

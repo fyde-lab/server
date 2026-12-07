@@ -306,7 +306,9 @@ impl SessionsStorage for PostgresSessionsStorage {
     }
 
     async fn list(&self, input: &ListAllSessions) -> Result<(Vec<Session>, u64)> {
-        let offset = i64::try_from(input.offset).map_err(storage_err)?;
+        let offset = i64::try_from(input.offset).map_err(|err| {
+            SessionsError::Storage(format!("invalid offset {}: {err}", input.offset))
+        })?;
         let mut conn = self.connection().await?;
         // `strpos` rather than `LIKE`, so `_` and `%` match themselves.
         let total: i64 = sqlx::query_scalar(

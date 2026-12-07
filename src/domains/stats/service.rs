@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
@@ -27,25 +27,31 @@ impl DefaultStatsService {
     }
 }
 
+/// Days since the epoch, UTC, of `at`: the storage keeps one sample per day.
+fn day_of(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() / SECS_PER_DAY)
+        .unwrap_or_default()
+}
+
 #[async_trait]
 impl StatsService for DefaultStatsService {
     async fn record(&self, input: RecordStatsSample) -> Result<bool> {
         let at = self.clock_provider.now();
-        // Days since the epoch, UTC: the storage keeps one sample per day.
-        let day = at
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() / SECS_PER_DAY)
-            .unwrap_or_default();
 
         self.storage
             .insert_if_absent(
-                day,
+                day_of(at),
                 &StatsSample {
                     at,
                     stats: input.stats,
                 },
             )
             .await
+    }
+
+    async fn has_todays_sample(&self) -> Result<bool> {
+        self.storage.exists(day_of(self.clock_provider.now())).await
     }
 
     async fn list(&self, input: ListStatsSamples) -> Result<Vec<StatsSample>> {
@@ -62,7 +68,7 @@ mod tests {
     use crate::domains::stats::storage_postgres::MockStatsStorage;
     use crate::tools::clock::MockClockProvider;
     use mockall::predicate::*;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     fn stats() -> Stats {
         Stats {
@@ -102,6 +108,33 @@ mod tests {
 
         // Asserts
         assert!(recorded);
+    }
+
+    #[tokio::test]
+    async fn checks_for_a_sample_under_todays_utc_day() {
+        // Init
+        let mut storage = MockStatsStorage::new();
+        let mut clock = MockClockProvider::new();
+
+        // Variables: day 19675 (2023-11-14), at 22:13:20 UTC.
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Mocks
+        clock.expect_now().times(1).return_const(at);
+        storage
+            .expect_exists()
+            .with(eq(19_675))
+            .times(1)
+            .return_once(|_| Ok(true));
+
+        // Run
+        let exists = DefaultStatsService::new(Arc::new(storage), Arc::new(clock))
+            .has_todays_sample()
+            .await
+            .unwrap();
+
+        // Asserts
+        assert!(exists);
     }
 
     #[tokio::test]

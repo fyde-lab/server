@@ -869,6 +869,17 @@ mod tests {
 
     /// `metadata` as a storage listing returns it, with the cursor
     /// resuming right after it — at a whole second, as stored.
+    fn listing(offset: u64, limit: u32) -> ListScripts {
+        ListScripts {
+            offset,
+            limit,
+            owner_user_id: None,
+            script_type: None,
+            is_public: None,
+            name_contains: None,
+        }
+    }
+
     fn listed(metadata: &ScriptMetadata) -> (ScriptMetadata, ScriptsCursor) {
         let secs = metadata
             .last_updated()
@@ -1377,7 +1388,7 @@ mod tests {
             .expect_list_all()
             .with(eq(ListScripts {
                 is_public: Some(true),
-                ..ListScripts::all(20, 2)
+                ..listing(20, 2)
             }))
             .times(1)
             .return_once(move |_| Ok((returned, 30)));
@@ -1386,7 +1397,7 @@ mod tests {
         let page = service_with_storage(storage, Arc::new(FakeTransactor::new()))
             .list_all(ListScripts {
                 is_public: Some(true),
-                ..ListScripts::all(20, 2)
+                ..listing(20, 2)
             })
             .await
             .unwrap();
