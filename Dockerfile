@@ -6,7 +6,7 @@
 # pinned commit when cargo resolves; the release binary doesn't build it.
 #
 # Keep the Rust version on rust-toolchain.toml's.
-FROM rust:1.98.1-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
