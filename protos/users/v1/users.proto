@@ -226,6 +226,9 @@ message FinishRegistrationResponse {
   // The newly created account's role. Always ROLE_ADMIN for the very
   // first account ever registered on the server, ROLE_USER otherwise.
   Role role = 3;
+  // Canonical string form of the UUID of the session just opened, like
+  // `LoginSucceeded.session_id`.
+  string session_id = 4;
 }
 
 message FinishLoginResponse {
@@ -397,4 +400,7 @@ message FinishRecoveryResponse {
   string session_token = 1;
   // The recovered account's role.
   Role role = 2;
+  // Canonical string form of the UUID of the session just opened, like
+  // `LoginSucceeded.session_id`.
+  string session_id = 3;
 }
