@@ -22,8 +22,8 @@ task lint-protos            # = cd protos && buf lint
   `master`, pinned to a commit in `Cargo.lock` (`cargo update -p fyde-sdk` to bump it). It's built
   against this repo's `protos/`, not the BSR's (`.cargo/config.toml` sets the sdk `build.rs`'s
   `FYDE_PROTO_DIR`), so the suite drives the protocol this checkout serves. A breaking proto change
-  therefore needs its sdk counterpart: point the dev-dependency at that sdk branch until it lands
-  (it currently tracks sdk's `ccr-77b00aec-bk3568`, fyde-lab/sdk#161, for the changelog change).
+  therefore needs its sdk counterpart: point the dev-dependency at that sdk branch until it lands,
+  then back at `master`.
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
   missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
   `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the account registering this username

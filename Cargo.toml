@@ -47,12 +47,7 @@ anyhow = "1.0.104"
 # real client SDK. Tracked at the sdk repo's remote `master`, pinned to a
 # commit in Cargo.lock (`cargo update -p fyde-sdk` to bump it), and built
 # against this repo's own `protos/` (see `.cargo/config.toml`).
-#
-# TEMPORARY: tracks sdk's `ccr-77b00aec-bk3568` branch (fyde-lab/sdk#161),
-# the client side of this changelog change, since sdk `master` still chains
-# events by the removed `previous_id`. Point it back at `master` once that
-# PR lands.
-fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "ccr-77b00aec-bk3568" }
+fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "master" }
 lopdf = "0.39"
 mockall = "0.15.0"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
