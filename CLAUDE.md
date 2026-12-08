@@ -187,9 +187,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `record` from the request's session, never client-supplied, returned by `ConsumeSince`), and
   clients order and dedupe each session's entries by a sequence number inside the encrypted
   content. That's why sessions are soft-deleted: an id is never reused and still names its
-  entries once closed (`admin::delete_user` deletes the entries before the sessions). `record` holds the user's `record_locks` lock until its entry
-  is broadcast, so live entries go out in id order (a stream drops one at or before the last
-  it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
+  entries once closed (`account_deletion` erases the entries before the sessions). `record`
+  holds the user's `record_locks` lock until its entry is broadcast, so live entries go out in
+  id order (a stream drops one at or before the last it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
   given and releases their size (`users::remove_from_total_size`) in one unit of work: only
   clients can tell a dead entry (superseded, or about a deleted subject) from a live one.
 - **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
