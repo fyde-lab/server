@@ -6,7 +6,6 @@ use validator::{Validate, ValidationErrors};
 
 use crate::domains::account_deletion::{self, AccountDeletionError, AccountDeletionService};
 use crate::domains::accounts::{self, AccountsError, AccountsPage, AccountsService};
-use crate::domains::attributes::{self, Attribute, AttributesError, AttributesService};
 use crate::domains::audit::{self, AuditEventsPage, AuditService};
 use crate::domains::changelog;
 use crate::domains::icons::{self, Icon, IconsError, IconsService};
@@ -23,9 +22,9 @@ use crate::tools::transactor::Transactor;
 use super::{
     AccountDetails, AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser,
     GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUserAttributes, ListUsers, Result, RevokeSession,
-    RevokeUserSessions, ScriptContent, ScriptDetails, SetAccountPlan, SetDefaultAttribute, SetPlan,
-    SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
+    ListReports, ListScripts, ListSessions, ListUsers, Result, RevokeSession, RevokeUserSessions,
+    ScriptContent, ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats,
+    UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 
 /// The most users an account's details list: every account has a single
@@ -73,7 +72,6 @@ pub struct DefaultAdminService {
     scripts: Arc<dyn ScriptsService>,
     icons: Arc<dyn IconsService>,
     changelog: Arc<dyn changelog::Service>,
-    attributes: Arc<dyn AttributesService>,
     reports: Arc<dyn ReportsService>,
     account_deletion: Arc<dyn AccountDeletionService>,
     audit: Arc<dyn AuditService>,
@@ -91,7 +89,6 @@ impl DefaultAdminService {
         scripts: Arc<dyn ScriptsService>,
         icons: Arc<dyn IconsService>,
         changelog: Arc<dyn changelog::Service>,
-        attributes: Arc<dyn AttributesService>,
         reports: Arc<dyn ReportsService>,
         account_deletion: Arc<dyn AccountDeletionService>,
         audit: Arc<dyn AuditService>,
@@ -106,7 +103,6 @@ impl DefaultAdminService {
             scripts,
             icons,
             changelog,
-            attributes,
             reports,
             account_deletion,
             audit,
@@ -705,45 +701,6 @@ impl AdminService for DefaultAdminService {
             .map_err(storage_err(format!("failed to set plan {id}")))
     }
 
-    async fn set_default_attribute(&self, input: SetDefaultAttribute) -> Result<Attribute> {
-        input.validate().map_err(invalid_input)?;
-        let SetDefaultAttribute {
-            name,
-            r#type,
-            description,
-        } = input;
-
-        self.attributes
-            .set_default(attributes::SetDefaultAttribute {
-                name,
-                r#type,
-                description,
-            })
-            .await
-            .map_err(|err| match err {
-                AttributesError::InvalidInput(message) => AdminError::InvalidInput(message),
-                AttributesError::FailedPrecondition(message)
-                | AttributesError::AlreadyExists(message) => {
-                    AdminError::FailedPrecondition(message)
-                }
-                err => AdminError::Storage(format!("failed to set default attribute: {err}")),
-            })
-    }
-
-    async fn list_user_attributes(&self, input: ListUserAttributes) -> Result<Vec<Attribute>> {
-        input.validate().map_err(invalid_input)?;
-        let ListUserAttributes { user_id } = input;
-
-        self.fetch_user(user_id).await?;
-
-        self.attributes
-            .list_own(attributes::ListOwnAttributes { user_id })
-            .await
-            .map_err(storage_err(format!(
-                "failed to list the attributes of user {user_id}"
-            )))
-    }
-
     async fn list_audit_events(&self, input: ListAuditEvents) -> Result<AuditEventsPage> {
         input.validate().map_err(invalid_input)?;
         let ListAuditEvents {
@@ -793,7 +750,6 @@ mod tests {
     use super::*;
     use crate::domains::account_deletion::MockAccountDeletionService;
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
-    use crate::domains::attributes::MockAttributesService;
     use crate::domains::audit::{FakeAuditEvent, MockAuditService};
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::icons::{FakeIcon, MockIconsService};
@@ -817,7 +773,6 @@ mod tests {
         scripts: MockScriptsService,
         icons: MockIconsService,
         changelog: MockChangelogService,
-        attributes: MockAttributesService,
         reports: MockReportsService,
         account_deletion: MockAccountDeletionService,
         audit: MockAuditService,
@@ -834,7 +789,6 @@ mod tests {
                 scripts: MockScriptsService::new(),
                 icons: MockIconsService::new(),
                 changelog: MockChangelogService::new(),
-                attributes: MockAttributesService::new(),
                 reports: MockReportsService::new(),
                 account_deletion: MockAccountDeletionService::new(),
                 audit: MockAuditService::new(),
@@ -851,7 +805,6 @@ mod tests {
                 Arc::new(self.scripts),
                 Arc::new(self.icons),
                 Arc::new(self.changelog),
-                Arc::new(self.attributes),
                 Arc::new(self.reports),
                 Arc::new(self.account_deletion),
                 Arc::new(self.audit),
@@ -2437,97 +2390,6 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn set_default_attribute_reports_a_refused_change_as_a_precondition() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Mocks
-        mocks
-            .attributes
-            .expect_set_default()
-            .times(1)
-            .return_once(|_| {
-                Err(AttributesError::FailedPrecondition(
-                    "a default's type can't change".to_string(),
-                ))
-            });
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .set_default_attribute(SetDefaultAttribute {
-                name: "net_pay".to_string(),
-                r#type: Some(attributes::AttributeType::String),
-                description: String::new(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::FailedPrecondition(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn lists_the_attributes_a_user_defined() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Variables
-        let user = FakeUser::new().build();
-        let user_id = user.id();
-        let own = vec![
-            attributes::FakeAttribute::new()
-                .with_user_id(Some(user_id))
-                .build(),
-        ];
-
-        // Mocks
-        expect_user(&mut mocks.users, &user);
-        let returned = own.clone();
-        mocks
-            .attributes
-            .expect_list_own()
-            .with(eq(attributes::ListOwnAttributes { user_id }))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let listed = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .list_user_attributes(ListUserAttributes { user_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(listed, own);
-    }
-
-    #[tokio::test]
-    async fn list_user_attributes_fails_with_not_found_for_an_unknown_user() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Mocks
-        mocks
-            .users
-            .expect_fetch_by_id()
-            .times(1)
-            .return_once(|_| Ok(None));
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .list_user_attributes(ListUserAttributes {
-                user_id: Uuid::now_v7(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
     }
 
     #[tokio::test]

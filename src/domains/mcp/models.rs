@@ -12,7 +12,6 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::domains::accounts::Account;
 use crate::domains::admin::{ScriptDetails, Stats, UserSummary};
-use crate::domains::attributes::{Attribute, AttributeType};
 use crate::domains::audit::AuditEvent;
 use crate::domains::clients::Client;
 use crate::domains::plans::Plan;
@@ -227,47 +226,6 @@ pub struct SetPlanInput {
     pub max_size: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AttributeTypeValue {
-    String,
-    Integer,
-    Float,
-    Boolean,
-    /// An ISO 8601 YYYY-MM-DD calendar date.
-    Date,
-    /// An amount of money, in an ISO 4217 currency's minor unit.
-    Amount,
-    /// One value picked among a closed list of options.
-    Select,
-}
-
-impl From<AttributeTypeValue> for AttributeType {
-    fn from(attribute_type: AttributeTypeValue) -> Self {
-        match attribute_type {
-            AttributeTypeValue::String => Self::String,
-            AttributeTypeValue::Integer => Self::Integer,
-            AttributeTypeValue::Float => Self::Float,
-            AttributeTypeValue::Boolean => Self::Boolean,
-            AttributeTypeValue::Date => Self::Date,
-            AttributeTypeValue::Amount => Self::Amount,
-            AttributeTypeValue::Select => Self::Select,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct SetDefaultAttributeInput {
-    /// snake_case ASCII, from 1 to 64 characters, e.g. "net_pay".
-    pub name: String,
-    /// Can't change for an existing default.
-    #[serde(rename = "type")]
-    pub attribute_type: AttributeTypeValue,
-    /// What the attribute means. At most 1024 bytes.
-    #[serde(default)]
-    pub description: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct ListAuditEventsInput {
     #[serde(flatten)]
@@ -275,8 +233,8 @@ pub struct ListAuditEventsInput {
     /// Only actions of this admin, a UUID.
     #[serde(default)]
     pub actor_user_id: Option<String>,
-    /// Only actions on this target (a user, account, session, script, plan,
-    /// client id or attribute name).
+    /// Only actions on this target (a user, account, session, script, plan
+    /// or client id).
     #[serde(default)]
     pub target_id: Option<String>,
     /// Only actions at or after this time, RFC 3339.
@@ -985,40 +943,6 @@ impl From<Client> for ClientOutput {
 pub struct ClientsOutput {
     /// Ordered by id.
     pub clients: Vec<ClientOutput>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct AttributeOutput {
-    pub id: String,
-    pub name: String,
-    /// "string", "integer", "float", "boolean", "date", "amount" or "select".
-    #[serde(rename = "type")]
-    pub attribute_type: String,
-    pub description: String,
-    /// Whether it's a default attribute, shared by every user, rather than
-    /// one a user defined.
-    pub is_default: bool,
-    /// The user who defined it, absent for a default.
-    pub user_id: Option<String>,
-}
-
-impl From<Attribute> for AttributeOutput {
-    fn from(attribute: Attribute) -> Self {
-        Self {
-            user_id: attribute.user_id().map(|user_id| user_id.to_string()),
-            id: attribute.id().to_string(),
-            name: attribute.name().to_string(),
-            attribute_type: attribute.r#type().as_str().to_string(),
-            description: attribute.description().to_string(),
-            is_default: attribute.is_default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct AttributesOutput {
-    /// By name (`list_attributes`: the defaults first).
-    pub attributes: Vec<AttributeOutput>,
 }
 
 #[cfg(test)]

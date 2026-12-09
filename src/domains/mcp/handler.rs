@@ -1,7 +1,7 @@
 //! The MCP tools: each translates its JSON input into a domain call on an
 //! admin-only service (`admin`, `clients`) or one the admin panel reads
-//! (`attributes`, `icons`), and the result back into JSON. No business
-//! rules: validation and decisions stay in those services.
+//! (`icons`), and the result back into JSON. No business rules: validation
+//! and decisions stay in those services.
 
 use std::sync::Arc;
 
@@ -19,25 +19,22 @@ use rmcp::{ErrorData, Json, RoleServer, ServerHandler, tool, tool_router};
 use uuid::Uuid;
 
 use super::models::{
-    AccountDetailsOutput, AccountIdInput, AccountsPageOutput, AttributeOutput, AttributesOutput,
-    AuditEventsPageOutput, ClientIdInput, ClientOutput, ClientsOutput, CreateIconInput,
-    CreateScriptInput, DoneOutput, GetStatsHistoryInput, IconCreatedOutput, IconIdInput,
-    ListAccountsInput, ListAuditEventsInput, ListReportsInput, ListScriptsInput, ListSessionsInput,
-    ListUsersInput, PlanOutput, PlansOutput, ReportIdInput, ReportOutput, ReportsPageOutput,
-    RevokedOutput, ScriptContentInput, ScriptIdInput, ScriptOutput, ScriptsPageOutput,
-    SessionIdInput, SessionsPageOutput, SetAccountPlanInput, SetClientInput,
-    SetDefaultAttributeInput, SetPlanInput, SetScriptVisibilityInput, SetUserRoleInput,
+    AccountDetailsOutput, AccountIdInput, AccountsPageOutput, AuditEventsPageOutput, ClientIdInput,
+    ClientOutput, ClientsOutput, CreateIconInput, CreateScriptInput, DoneOutput,
+    GetStatsHistoryInput, IconCreatedOutput, IconIdInput, ListAccountsInput, ListAuditEventsInput,
+    ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput, PlanOutput, PlansOutput,
+    ReportIdInput, ReportOutput, ReportsPageOutput, RevokedOutput, ScriptContentInput,
+    ScriptIdInput, ScriptOutput, ScriptsPageOutput, SessionIdInput, SessionsPageOutput,
+    SetAccountPlanInput, SetClientInput, SetPlanInput, SetScriptVisibilityInput, SetUserRoleInput,
     StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput, UserOutput,
     UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
     GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
-    UpdateScript, UserSummary,
+    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
+    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
 };
-use crate::domains::attributes::{AttributesError, AttributesService, ListAttributes};
 use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
 use crate::domains::icons::{FetchIcon, IconsError, IconsService};
@@ -46,7 +43,7 @@ use crate::domains::sessions::Session;
 /// Told to every client at initialization, so a model knows what it's
 /// connected to before it lists the tools.
 const INSTRUCTIONS: &str = "Administration of a fyde server: users, accounts and their plans, \
-sessions, scripts and their icons, client applications, default attributes, and the reports \
+sessions, scripts and their icons, client applications, and the reports \
 clients upload after running a script. `list_audit_events` tells who changed what, \
 `get_stats_history` how the server grew. Every call acts as the signed-in admin. The server never sees anything users \
 encrypted (documents, master keys), so no tool can read or return it. Listings are paginated \
@@ -186,7 +183,6 @@ fn image_mime_type(content: &[u8]) -> Option<&'static str> {
 pub struct AdminTools {
     admin: Arc<dyn AdminService>,
     clients: Arc<dyn ClientsService>,
-    attributes: Arc<dyn AttributesService>,
     icons: Arc<dyn IconsService>,
     audit: Arc<dyn AuditService>,
 }
@@ -196,14 +192,12 @@ impl AdminTools {
     pub fn new(
         admin: Arc<dyn AdminService>,
         clients: Arc<dyn ClientsService>,
-        attributes: Arc<dyn AttributesService>,
         icons: Arc<dyn IconsService>,
         audit: Arc<dyn AuditService>,
     ) -> Self {
         Self {
             admin,
             clients,
-            attributes,
             icons,
             audit,
         }
@@ -784,34 +778,6 @@ impl AdminTools {
         Ok(Json(client.into()))
     }
 
-    // ----- Attributes -----
-
-    #[tool(
-        description = "Lists the attribute definitions (name, type, description) documents can \
-        carry: the defaults every user shares, then the calling admin's own. Attribute values \
-        stay inside documents' encrypted metadata.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_attributes(
-        &self,
-        Extension(parts): Extension<Parts>,
-    ) -> ToolResult<AttributesOutput> {
-        let user_id = caller(&parts)?.user_id();
-
-        let attributes = self
-            .attributes
-            .list(ListAttributes { user_id })
-            .await
-            .map_err(|err| match err {
-                AttributesError::Storage(detail) => internal_error(&detail, "list attributes"),
-                err => tool_error(err.to_string()),
-            })?;
-
-        Ok(Json(AttributesOutput {
-            attributes: attributes.into_iter().map(Into::into).collect(),
-        }))
-    }
-
     #[tool(
         description = "Deletes a client application from the registry. Reports it uploaded keep \
         its id.",
@@ -951,59 +917,6 @@ impl AdminTools {
             .map_err(admin_error("set plan"))?;
 
         Ok(Json(plan.into()))
-    }
-
-    // ----- Attributes, as an admin -----
-
-    #[tool(
-        description = "Creates a default attribute (one every user shares), or changes the \
-        description of the existing default with the same name. Its type can't change once \
-        created (documents' encrypted metadata may hold values of it), a name a user already \
-        defined for itself can't become a default, and defaults can't be retired.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn set_default_attribute(
-        &self,
-        Parameters(input): Parameters<SetDefaultAttributeInput>,
-    ) -> ToolResult<AttributeOutput> {
-        let attribute = self
-            .admin
-            .set_default_attribute(SetDefaultAttribute {
-                name: input.name,
-                r#type: Some(input.attribute_type.into()),
-                description: input.description,
-            })
-            .await
-            .map_err(admin_error("set default attribute"))?;
-
-        Ok(Json(attribute.into()))
-    }
-
-    #[tool(
-        description = "Lists the attributes a user defined for itself, on top of the defaults, \
-        by name.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_user_attributes(
-        &self,
-        Parameters(input): Parameters<UserIdInput>,
-    ) -> ToolResult<AttributesOutput> {
-        let user_id = parse_uuid("user_id", &input.user_id)?;
-
-        let attributes = self
-            .admin
-            .list_user_attributes(ListUserAttributes { user_id })
-            .await
-            .map_err(admin_error("list user attributes"))?;
-
-        Ok(Json(AttributesOutput {
-            attributes: attributes.into_iter().map(Into::into).collect(),
-        }))
     }
 
     // ----- History -----

@@ -1,7 +1,6 @@
 pub(crate) mod account_deletion;
 pub(crate) mod accounts;
 pub(crate) mod admin;
-pub(crate) mod attributes;
 pub(crate) mod audit;
 pub(crate) mod changelog;
 pub(crate) mod clients;

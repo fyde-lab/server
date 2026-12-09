@@ -16,7 +16,6 @@ use tower_http::trace::TraceLayer;
 use domains::account_deletion::{self, DefaultAccountDeletionService};
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
-use domains::attributes::{self, DefaultAttributesService, PostgresAttributesStorage};
 use domains::audit::{self, DefaultAuditService, PostgresAuditStorage};
 use domains::changelog::{
     self, DefaultService as DefaultChangelogService, PostgresChangelogStorage,
@@ -170,14 +169,6 @@ pub(crate) async fn serve_with_limits(
     let clients_service: Arc<dyn clients::ClientsService> =
         Arc::new(DefaultClientsService::new(Arc::new(clients_storage)));
 
-    let attributes_storage = PostgresAttributesStorage::new(pool.clone());
-    let attributes_service: Arc<dyn attributes::AttributesService> =
-        Arc::new(DefaultAttributesService::new(
-            Arc::new(attributes_storage),
-            uuid_provider.clone(),
-            transactor.clone(),
-        ));
-
     let icons_storage = PostgresIconsStorage::new(pool.clone());
     let icons_service: Arc<dyn icons::IconsService> = Arc::new(DefaultIconsService::new(
         Arc::new(icons_storage),
@@ -231,7 +222,6 @@ pub(crate) async fn serve_with_limits(
             sessions_service.clone(),
             scripts_service.clone(),
             changelog_service.clone(),
-            attributes_service.clone(),
             transactor.clone(),
         ));
 
@@ -247,7 +237,6 @@ pub(crate) async fn serve_with_limits(
         scripts_service.clone(),
         icons_service.clone(),
         changelog_service.clone(),
-        attributes_service.clone(),
         reports_service.clone(),
         account_deletion_service.clone(),
         audit_service.clone(),
@@ -264,7 +253,6 @@ pub(crate) async fn serve_with_limits(
             mcp::AdminTools::new(
                 admin_service.clone(),
                 clients_service.clone(),
-                attributes_service.clone(),
                 icons_service.clone(),
                 audit_service.clone(),
             ),
@@ -303,7 +291,6 @@ pub(crate) async fn serve_with_limits(
         .add_service(scripts::server(scripts_service))
         .add_service(icons::server(icons_service))
         .add_service(usage::server(usage_service))
-        .add_service(attributes::server(attributes_service))
         .add_service(reports::server(reports_service))
         .add_service(status::server())
         // Admin-only: see `tools::auth::ADMIN_PATH_PREFIXES`.

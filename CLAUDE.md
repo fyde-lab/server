@@ -122,8 +122,8 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   client-side, not proven to the server.
 - **account_deletion** (`account_deletion.v1.AccountDeletionService`) — no storage: erases a
   user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
-  entries, attribute definitions, the user row with its OPAQUE record, master and recovery keys,
-  its size released, then its account), in one unit of work per user. A user deleting its own
+  entries, the user row with its OPAQUE record, master and recovery keys, its size released,
+  then its account), in one unit of work per user. A user deleting its own
   account (`StartDeleteAccount`/`FinishDeleteAccount`) first proves its password again with
   `users`' password check (an OPAQUE login exchange for the session's user whose `login_id` can
   never finish a login, nor another user's check), and is then **only marked deleted**
@@ -168,10 +168,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **stats** — one sample of `admin`'s `GetStats` counters per UTC day (`stats_samples`), taken
   by `lib.rs`'s hourly `sample_stats` job (`AdminService::record_stats_sample`, a no-op once
   today has one), listed by `GetStatsHistory`.
-- **attributes** — definitions only (values stay in client-encrypted metadata). Defaults
-  have `user_id NULL`; a user can't redefine a default's name; max 100 per user. Admins add defaults with
-  `SetDefaultAttribute`: an existing default's type never changes (encrypted values may hold
-  it), a name a user already defined can't become one, and defaults are never retired.
+- **No attributes domain** — the server holds no attribute definitions (nor values): the
+  defaults are compiled into `fyde-sdk`, and each user's own travel as client-encrypted
+  changelog entries. Migration `0030` dropped the former `attributes` table.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
   Scoped per user: `consume_since` takes the session's user (never caller-supplied) and
   streams only that user's entries, from history (`list_since` filters on `user_id`) and the
@@ -211,7 +210,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **mcp** (`domains/mcp/`) — an MCP server (rmcp, streamable HTTP, stateless, JSON
   responses) on its own port, exposing administration to AI agents: one tool per
   `admin.v1`/`clients.v1` RPC, plus what the admin panel reads elsewhere (`get_script`
-  with its source, `get_icon`, `list_attributes`). A transport adapter like a
+  with its source, `get_icon`). A transport adapter like a
   `grpc_handler.rs` (`handler.rs` tools, `models.rs` JSON shapes): no business logic, it
   calls the same services. **Adding an admin RPC means adding its tool too.** Every HTTP
   request must carry `authorization: Bearer <session token>` of an admin, checked per
@@ -230,7 +229,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 single input struct deriving **`validator::Validate`** (`#[validate(length(..))]`,
 `custom(function = "..")` for charset checks colocated in `models.rs`); call validation at the
 top of the method and map failures to the domain's error (see `users/service.rs`'s `validate`
-via `ErrorsService`, or `admin`/`attributes`'s `invalid_input`). Fields sourced from the
+via `ErrorsService`, or `admin`'s `invalid_input`). Fields sourced from the
 authenticated session or computed server-side need no rule. Return an error naming the field
 and constraint.
 

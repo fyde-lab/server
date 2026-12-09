@@ -155,6 +155,9 @@ pub fn random_username() -> String {
 /// or digits; below that it treats the page as a scan and OCRs it, which
 /// needs the OCR model and reads only what's drawn on the page. A
 /// transcript a test checks must come from a `text` above that.
+// `#[allow(dead_code)]`: see `wait_for` (unused by
+// `custom_attributes_sync_test.rs`).
+#[allow(dead_code)]
 pub fn build_pdf(text: &str) -> Vec<u8> {
     let mut doc = lopdf::Document::with_version("1.5");
 
@@ -210,6 +213,9 @@ pub fn build_pdf(text: &str) -> Vec<u8> {
 
 /// Writes a real PDF containing `text` to a temporary file, for tests that
 /// need a path to pass to `Service::upload`.
+// `#[allow(dead_code)]`: see `wait_for` (unused by
+// `custom_attributes_sync_test.rs`).
+#[allow(dead_code)]
 pub fn write_temp_pdf(text: &str) -> tempfile::NamedTempFile {
     let mut file = tempfile::Builder::new().suffix(".pdf").tempfile().unwrap();
     file.write_all(&build_pdf(text)).unwrap();

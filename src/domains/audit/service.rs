@@ -9,9 +9,8 @@ use super::storage_postgres::AuditStorage;
 use super::{AuditEvent, AuditEventsPage, AuditService, ListAuditEvents, RecordAuditEvent, Result};
 
 /// The longest a recorded target id is kept, in characters: every id the
-/// admin API takes is far shorter (a UUID, a plan or client id, an
-/// attribute name), so anything longer is truncated rather than stored
-/// whole.
+/// admin API takes is far shorter (a UUID, a plan or client id), so
+/// anything longer is truncated rather than stored whole.
 const MAX_TARGET_ID_LEN: usize = 128;
 
 /// Whether `method` (a gRPC path, or `mcp/<tool>`) is an action worth

@@ -5,7 +5,6 @@ use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
 use crate::domains::accounts::Account;
-use crate::domains::attributes::AttributeType;
 use crate::domains::plans::Plan;
 use crate::domains::reports::DeviceType;
 use crate::domains::scripts::{Script, ScriptParameter, ScriptParameterType};
@@ -349,21 +348,6 @@ pub struct SetPlan {
     pub max_sessions: u32,
     #[validate(range(max = MAX_PLAN_SIZE))]
     pub max_size: u64,
-}
-
-/// Input to [`super::AdminService::set_default_attribute`]. `attributes`
-/// validates the name, type and description itself.
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct SetDefaultAttribute {
-    pub name: String,
-    pub r#type: Option<AttributeType>,
-    pub description: String,
-}
-
-/// Input to [`super::AdminService::list_user_attributes`].
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct ListUserAttributes {
-    pub user_id: Uuid,
 }
 
 /// Input to [`super::AdminService::list_audit_events`].

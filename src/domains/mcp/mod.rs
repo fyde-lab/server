@@ -1,7 +1,7 @@
 //! An MCP (Model Context Protocol) server exposing the server's
 //! administration to AI agents: every action of the admin API
 //! (`admin.v1.AdminService`, `clients.v1.ClientsService`) and what the admin
-//! panel reads besides (a script's source, icons, attribute definitions) is
+//! panel reads besides (a script's source, icons) is
 //! a tool — the reports clients upload after a run especially, which is what
 //! an agent investigating failing scripts needs.
 //!

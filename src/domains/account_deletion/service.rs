@@ -5,7 +5,6 @@ use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
 use crate::domains::accounts::{self, AccountsError, AccountsService};
-use crate::domains::attributes::{self, AttributesService};
 use crate::domains::changelog;
 use crate::domains::scripts::{self, ScriptsService};
 use crate::domains::sessions::{self, SessionsService};
@@ -38,7 +37,6 @@ pub struct DefaultAccountDeletionService {
     sessions: Arc<dyn SessionsService>,
     scripts: Arc<dyn ScriptsService>,
     changelog: Arc<dyn changelog::Service>,
-    attributes: Arc<dyn AttributesService>,
     transactor: Arc<dyn Transactor>,
 }
 
@@ -49,7 +47,6 @@ impl DefaultAccountDeletionService {
         sessions: Arc<dyn SessionsService>,
         scripts: Arc<dyn ScriptsService>,
         changelog: Arc<dyn changelog::Service>,
-        attributes: Arc<dyn AttributesService>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
@@ -58,7 +55,6 @@ impl DefaultAccountDeletionService {
             sessions,
             scripts,
             changelog,
-            attributes,
             transactor,
         }
     }
@@ -99,12 +95,6 @@ impl DefaultAccountDeletionService {
             .await
             .map_err(storage_err(format!(
                 "failed to delete the changelog entries of user {user_id}"
-            )))?;
-        self.attributes
-            .delete_all_for_user(attributes::DeleteUserAttributes { user_id })
-            .await
-            .map_err(storage_err(format!(
-                "failed to delete the attributes of user {user_id}"
             )))?;
         // Last of the children: sessions are soft-deleted, so rows elsewhere
         // may still name one (revoked or not), and their rows go only with
@@ -310,7 +300,6 @@ impl AccountDeletionService for DefaultAccountDeletionService {
 mod tests {
     use super::*;
     use crate::domains::accounts::MockAccountsService;
-    use crate::domains::attributes::MockAttributesService;
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::scripts::{MockScriptsService, ScriptsError};
     use crate::domains::sessions::{MockSessionsService, SessionsError};
@@ -327,7 +316,6 @@ mod tests {
         sessions: MockSessionsService,
         scripts: MockScriptsService,
         changelog: MockChangelogService,
-        attributes: MockAttributesService,
     }
 
     impl Mocks {
@@ -338,7 +326,6 @@ mod tests {
                 sessions: MockSessionsService::new(),
                 scripts: MockScriptsService::new(),
                 changelog: MockChangelogService::new(),
-                attributes: MockAttributesService::new(),
             }
         }
 
@@ -349,7 +336,6 @@ mod tests {
                 Arc::new(self.sessions),
                 Arc::new(self.scripts),
                 Arc::new(self.changelog),
-                Arc::new(self.attributes),
                 transactor,
             )
         }
@@ -384,12 +370,6 @@ mod tests {
             .with(eq(changelog::DeleteUserEntries { user_id }))
             .times(1)
             .return_once(|_| Ok(12));
-        mocks
-            .attributes
-            .expect_delete_all_for_user()
-            .with(eq(attributes::DeleteUserAttributes { user_id }))
-            .times(1)
-            .return_once(|_| Ok(3));
         mocks
             .sessions
             .expect_delete_all_for_user()

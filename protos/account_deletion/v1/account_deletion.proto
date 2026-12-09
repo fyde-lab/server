@@ -4,10 +4,10 @@ package account_deletion.v1;
 
 // Lets a signed-in user delete their own account and everything it holds on
 // the server: its sessions (every device is signed out), enabled scripts,
-// changelog entries (the whole encrypted vault), attribute definitions, the
-// user itself (its OPAQUE record, wrapped master key and recovery key) and
-// its account. Reports uploaded from its runs aren't touched: they were
-// never linked to it.
+// changelog entries (the whole encrypted vault), the user itself (its
+// OPAQUE record, wrapped master key and recovery key) and its account.
+// Reports uploaded from its runs aren't touched: they were never linked to
+// it.
 //
 // Deleting needs the password proven again, through an OPAQUE login
 // exchange split across two RPCs like `users.v1`'s `StartLogin` and

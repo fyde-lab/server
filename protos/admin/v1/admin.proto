@@ -119,19 +119,6 @@ service AdminService {
   // further writes. Fails with INVALID_ARGUMENT if a field is malformed.
   rpc SetPlan(SetPlanRequest) returns (SetPlanResponse);
 
-  // Creates a default attribute (one every user shares), or changes the
-  // description of the existing default with the same name. Fails with
-  // INVALID_ARGUMENT if a field is malformed, and FAILED_PRECONDITION when
-  // changing an existing default's type (documents' encrypted metadata may
-  // hold values of the old one, which the server can't see) or when a user
-  // already defined an attribute of its own under that name. Defaults can't
-  // be retired, for the same reason their type can't change.
-  rpc SetDefaultAttribute(SetDefaultAttributeRequest) returns (SetDefaultAttributeResponse);
-
-  // Lists the attributes a user defined on top of the defaults, by name.
-  // Fails with NOT_FOUND if the user doesn't exist.
-  rpc ListUserAttributes(ListUserAttributesRequest) returns (ListUserAttributesResponse);
-
   // Lists the admin actions the server recorded, newest first, optionally
   // filtered. Every call to an admin-only RPC that changes something (every
   // RPC of this service and `clients.v1.ClientsService` but the Get*/List*
@@ -617,61 +604,6 @@ message SetPlanRequest {
 
 message SetPlanResponse {}
 
-// The type an attribute's values must have. Mirrors
-// `attributes.v1.Attribute.Type`, redeclared here so this package stands on
-// its own.
-enum AttributeType {
-  ATTRIBUTE_TYPE_UNSPECIFIED = 0;
-  ATTRIBUTE_TYPE_STRING = 1;
-  ATTRIBUTE_TYPE_INTEGER = 2;
-  ATTRIBUTE_TYPE_FLOAT = 3;
-  ATTRIBUTE_TYPE_BOOLEAN = 4;
-  // An ISO 8601 YYYY-MM-DD calendar date.
-  ATTRIBUTE_TYPE_DATE = 5;
-  // An amount of money, in an ISO 4217 currency's minor unit.
-  ATTRIBUTE_TYPE_AMOUNT = 6;
-  // One value picked among a closed list of options.
-  ATTRIBUTE_TYPE_SELECT = 7;
-}
-
-// The definition of an attribute documents can carry. Its values stay in
-// documents' client-encrypted metadata, which the server never sees.
-message Attribute {
-  // Canonical string form of a UUID.
-  string id = 1;
-  // The snake_case name values are stored under, e.g. "net_pay".
-  string name = 2;
-  AttributeType type = 3;
-  string description = 4;
-  // Whether this is a default attribute, shared by every user.
-  bool is_default = 5;
-  // Canonical string form of the UUID of the user who defined it, empty
-  // for a default.
-  string user_id = 6;
-}
-
-message SetDefaultAttributeRequest {
-  // snake_case ASCII, from 1 to 64 characters.
-  string name = 1;
-  // ATTRIBUTE_TYPE_UNSPECIFIED is rejected with INVALID_ARGUMENT.
-  AttributeType type = 2;
-  // At most 1024 bytes.
-  string description = 3;
-}
-
-message SetDefaultAttributeResponse {
-  Attribute attribute = 1;
-}
-
-message ListUserAttributesRequest {
-  // Canonical string form of a UUID.
-  string user_id = 1;
-}
-
-message ListUserAttributesResponse {
-  repeated Attribute attributes = 1;
-}
-
 // An admin action the server recorded (see ListAuditEvents).
 message AuditEvent {
   // Canonical string form of a UUID.
@@ -685,9 +617,8 @@ message AuditEvent {
   // "mcp/<tool>" for a call to the admin MCP server's tool.
   string method = 4;
   // The id of what the action targeted (a user, account, session, script,
-  // plan, client or attribute name), empty when there's none (e.g.
-  // CreateScript, before it exists) or the call was refused before its
-  // target was read.
+  // plan or client), empty when there's none (e.g. CreateScript, before it
+  // exists) or the call was refused before its target was read.
   string target_id = 5;
   // "OK", or the name of the gRPC status code the call failed with, e.g.
   // "NOT_FOUND", "PERMISSION_DENIED". "ERROR" for an MCP tool that failed.
