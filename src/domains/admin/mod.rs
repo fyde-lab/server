@@ -8,9 +8,9 @@ pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
     AccountDetails, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount, GetReport,
     GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports, ListScripts,
-    ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    ScriptDetails, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
-    UpdateScript, UserDetails, UserSummary, UsersPage,
+    ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, ScriptDetails,
+    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserDetails,
+    UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -18,7 +18,6 @@ use async_trait::async_trait;
 #[cfg(test)]
 use mockall::automock;
 
-use crate::domains::attributes::Attribute;
 use crate::domains::audit::AuditEventsPage;
 use crate::domains::icons::Icon;
 use crate::domains::plans::Plan;
@@ -163,17 +162,6 @@ pub trait AdminService: Send + Sync {
     /// one, returning it. Fails with [`AdminError::InvalidInput`] if a
     /// field is out of bounds.
     async fn set_plan(&self, input: SetPlan) -> Result<Plan>;
-
-    /// Creates a default attribute, or changes the description of the
-    /// existing one. Fails with [`AdminError::InvalidInput`] if a field is
-    /// malformed, and [`AdminError::FailedPrecondition`] when changing an
-    /// existing default's type or when a user already defined the name.
-    async fn set_default_attribute(&self, input: SetDefaultAttribute) -> Result<Attribute>;
-
-    /// Lists the attributes `input.user_id` defined on top of the
-    /// defaults, by name. Fails with [`AdminError::NotFound`] if the user
-    /// doesn't exist.
-    async fn list_user_attributes(&self, input: ListUserAttributes) -> Result<Vec<Attribute>>;
 
     /// Lists the recorded admin actions, newest first, a page at a time,
     /// matching every filter given. Fails with [`AdminError::InvalidInput`]

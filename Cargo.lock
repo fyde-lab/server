@@ -1820,7 +1820,7 @@ dependencies = [
 [[package]]
 name = "fyde-sdk"
 version = "0.1.0"
-source = "git+https://github.com/fyde-lab/sdk.git?branch=master#0a1582cbbe9a5a46833352538d298b84b4d446b9"
+source = "git+https://github.com/fyde-lab/sdk.git?branch=custom-attributes-changelog#285c995ad07b368c8e1f926a58937bc35d47c3b3"
 dependencies = [
  "aes-gcm",
  "android-native-keyring-store",

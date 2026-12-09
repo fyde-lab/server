@@ -8,12 +8,10 @@ use uuid::Uuid;
 use super::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
     GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUserAttributes, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetDefaultAttribute, SetPlan, SetScriptVisibility, SetUserRole,
-    Stats, UpdateScript, UserSummary,
+    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
+    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserSummary,
 };
 use crate::domains::accounts::Account;
-use crate::domains::attributes::{Attribute, AttributeType};
 use crate::domains::audit::AuditEvent;
 use crate::domains::plans::Plan;
 use crate::domains::reports::{DeviceType, ReportSummary};
@@ -36,12 +34,10 @@ use proto::{
     GetStatsResponse, GetUserRequest, GetUserResponse, ListAccountsRequest, ListAccountsResponse,
     ListAuditEventsRequest, ListAuditEventsResponse, ListPlansRequest, ListPlansResponse,
     ListReportsRequest, ListReportsResponse, ListScriptsRequest, ListScriptsResponse,
-    ListSessionsRequest, ListSessionsResponse, ListUserAttributesRequest,
-    ListUserAttributesResponse, ListUsersRequest, ListUsersResponse, ReportDeviceType,
-    RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
-    RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse,
-    SetDefaultAttributeRequest, SetDefaultAttributeResponse, SetPlanRequest, SetPlanResponse,
-    SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
+    ListSessionsRequest, ListSessionsResponse, ListUsersRequest, ListUsersResponse,
+    ReportDeviceType, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
+    RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest,
+    SetPlanResponse, SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
     SetUserRoleResponse, StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole,
     UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
@@ -202,19 +198,6 @@ fn time_bound(field: &str, secs: i64) -> Result<Option<SystemTime>, Status> {
         Err(_) => Err(Status::invalid_argument(format!(
             "invalid {field}: must not be negative"
         ))),
-    }
-}
-
-fn attribute_type_into_domain(r#type: i32) -> Option<AttributeType> {
-    match proto::AttributeType::try_from(r#type) {
-        Ok(proto::AttributeType::String) => Some(AttributeType::String),
-        Ok(proto::AttributeType::Integer) => Some(AttributeType::Integer),
-        Ok(proto::AttributeType::Float) => Some(AttributeType::Float),
-        Ok(proto::AttributeType::Boolean) => Some(AttributeType::Boolean),
-        Ok(proto::AttributeType::Date) => Some(AttributeType::Date),
-        Ok(proto::AttributeType::Amount) => Some(AttributeType::Amount),
-        Ok(proto::AttributeType::Select) => Some(AttributeType::Select),
-        Ok(proto::AttributeType::Unspecified) | Err(_) => None,
     }
 }
 
@@ -695,45 +678,6 @@ impl AdminServiceTrait for GrpcService {
         Ok(Response::new(SetPlanResponse {}))
     }
 
-    async fn set_default_attribute(
-        &self,
-        request: Request<SetDefaultAttributeRequest>,
-    ) -> Result<Response<SetDefaultAttributeResponse>, Status> {
-        auth::audit_target(&request, &request.get_ref().name);
-        let request = request.into_inner();
-
-        let attribute = self
-            .service
-            .set_default_attribute(SetDefaultAttribute {
-                name: request.name,
-                r#type: attribute_type_into_domain(request.r#type),
-                description: request.description,
-            })
-            .await
-            .map_err(|err| to_status(err, "set default attribute"))?;
-
-        Ok(Response::new(SetDefaultAttributeResponse {
-            attribute: Some(attribute.into()),
-        }))
-    }
-
-    async fn list_user_attributes(
-        &self,
-        request: Request<ListUserAttributesRequest>,
-    ) -> Result<Response<ListUserAttributesResponse>, Status> {
-        let user_id = parse_uuid("user_id", &request.into_inner().user_id)?;
-
-        let attributes = self
-            .service
-            .list_user_attributes(ListUserAttributes { user_id })
-            .await
-            .map_err(|err| to_status(err, "list user attributes"))?;
-
-        Ok(Response::new(ListUserAttributesResponse {
-            attributes: attributes.into_iter().map(Into::into).collect(),
-        }))
-    }
-
     async fn list_audit_events(
         &self,
         request: Request<ListAuditEventsRequest>,
@@ -813,31 +757,6 @@ impl From<AuditEvent> for proto::AuditEvent {
             method: event.method().to_string(),
             target_id: event.target_id().unwrap_or_default().to_string(),
             status_code: event.status_code().to_string(),
-        }
-    }
-}
-
-impl From<Attribute> for proto::Attribute {
-    fn from(attribute: Attribute) -> Self {
-        let r#type = match attribute.r#type() {
-            AttributeType::String => proto::AttributeType::String,
-            AttributeType::Integer => proto::AttributeType::Integer,
-            AttributeType::Float => proto::AttributeType::Float,
-            AttributeType::Boolean => proto::AttributeType::Boolean,
-            AttributeType::Date => proto::AttributeType::Date,
-            AttributeType::Amount => proto::AttributeType::Amount,
-            AttributeType::Select => proto::AttributeType::Select,
-        };
-        Self {
-            id: attribute.id().to_string(),
-            name: attribute.name().to_string(),
-            r#type: r#type as i32,
-            description: attribute.description().to_string(),
-            is_default: attribute.is_default(),
-            user_id: attribute
-                .user_id()
-                .map(|user_id| user_id.to_string())
-                .unwrap_or_default(),
         }
     }
 }
@@ -1996,57 +1915,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
-    }
-
-    #[tokio::test]
-    async fn an_admin_adds_a_default_attribute_but_never_changes_its_type() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
-        let mut client = client(&url).await;
-
-        let attribute = client
-            .set_default_attribute(authorized(
-                SetDefaultAttributeRequest {
-                    name: "policy_number".to_string(),
-                    r#type: proto::AttributeType::String as i32,
-                    description: "Policy".to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .attribute
-            .unwrap();
-        assert!(attribute.is_default);
-        assert_eq!(attribute.user_id, "");
-
-        let err = client
-            .set_default_attribute(authorized(
-                SetDefaultAttributeRequest {
-                    name: "policy_number".to_string(),
-                    r#type: proto::AttributeType::Integer as i32,
-                    description: String::new(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-
-        let attributes = client
-            .list_user_attributes(authorized(
-                ListUserAttributesRequest {
-                    user_id: alice_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .attributes;
-        assert!(attributes.is_empty());
     }
 
     #[tokio::test]

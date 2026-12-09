@@ -431,20 +431,17 @@ mod tests {
                 "get_stats_history",
                 "get_user",
                 "list_accounts",
-                "list_attributes",
                 "list_audit_events",
                 "list_clients",
                 "list_plans",
                 "list_reports",
                 "list_scripts",
                 "list_sessions",
-                "list_user_attributes",
                 "list_users",
                 "revoke_session",
                 "revoke_user_sessions",
                 "set_account_plan",
                 "set_client",
-                "set_default_attribute",
                 "set_plan",
                 "set_script_visibility",
                 "set_user_role",
@@ -680,25 +677,6 @@ mod tests {
                 .any(|plan| plan["id"] == "pro"),
             "{plans}"
         );
-
-        let attribute = output(
-            call(
-                &client,
-                "set_default_attribute",
-                json!({ "name": "policy_number", "type": "string", "description": "Policy" }),
-            )
-            .await,
-        );
-        assert_eq!(attribute["is_default"], true, "{attribute}");
-        let attributes = output(
-            call(
-                &client,
-                "list_user_attributes",
-                json!({ "user_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(attributes["attributes"], json!([]), "{attributes}");
 
         // The server's background job samples the stats as it starts, at
         // most once a day.
