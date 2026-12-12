@@ -34,8 +34,8 @@ ignore = [
 ]
 
 [licenses]
-# Permissive licenses only, plus the weak-copyleft ones listed in
-# `exceptions` for the crates that need them.
+# Permissive licenses only, plus the copyleft ones listed in `exceptions`
+# for the crates that need them.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -52,10 +52,14 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
-exceptions = []
+exceptions = [
+    # fyde-sdk, the tests/ suite's dev-dependency: AGPL, like this server.
+    { crate = "fyde-sdk", allow = ["AGPL-3.0-or-later"] },
+]
 
 [licenses.private]
-# fyde-server itself (`publish = false`) has no license field.
+# fyde-server itself (`publish = false`, AGPL-3.0-or-later) isn't checked:
+# the allow list is for dependencies.
 ignore = true
 
 [bans]
