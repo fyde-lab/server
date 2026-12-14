@@ -2,10 +2,10 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
-/// The billing/quota unit every user belongs to. Created alongside its
-/// first user at registration (see
-/// `users::UsersService::finish_registration`), which becomes the account's
-/// principal user.
+/// The billing/quota unit every user belongs to. Created for the user
+/// holding it: at registration (see
+/// `users::UsersService::finish_registration`), or when it's moved out of
+/// another account (`users::UsersService::move_to_account`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub(super) id: Uuid,
@@ -17,7 +17,8 @@ pub struct Account {
     /// its quotas.
     pub(super) plan_id: String,
     pub(super) created_at: SystemTime,
-    /// The user owning this account: the one whose registration created it.
+    /// The user holding this account (a `users::Role::AccountHolder` or
+    /// `users::Role::Admin`): deleting it deletes the account.
     pub(super) principal_user_id: Uuid,
 }
 
@@ -46,13 +47,13 @@ impl Account {
 /// Input to [`super::AccountsService::create`]. Not validated: neither
 /// field is client-supplied — `principal_user_id` is the id
 /// `users::DefaultUsersService::finish_registration` generates for the user
-/// it's about to create.
+/// it's about to create, or the user `move_to_account` moves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAccount {
     pub principal_user_id: Uuid,
     /// The id of the [`crate::domains::plans::Plan`] the account starts on,
-    /// chosen by `users::DefaultUsersService::finish_registration` from the
-    /// principal user's role, never client-supplied.
+    /// chosen by `users::DefaultUsersService` (from the principal user's
+    /// role at registration), never client-supplied.
     pub plan_id: String,
 }
 
@@ -77,6 +78,15 @@ pub struct FetchAccountPlan {
 /// stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReserveSize {
+    pub account_id: Uuid,
+    pub delta_bytes: u64,
+}
+
+/// Input to [`super::AccountsService::add_size`]. Not validated, for the
+/// same reason as [`ReserveSize`]: `delta_bytes` is a user's own
+/// `total_size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddSize {
     pub account_id: Uuid,
     pub delta_bytes: u64,
 }

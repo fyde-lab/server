@@ -340,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_admin_is_denied_every_rpc() {
         let (url, database) = start_server().await;
-        let token = insert_user(&database, "alice", "user").await;
+        let token = insert_user(&database, "alice", "account_holder").await;
         let mut grpc = client(&url).await;
 
         let list = grpc

@@ -8,9 +8,9 @@ use uuid::Uuid;
 use super::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
     GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript,
-    UserSummary,
+    ListReports, ListScripts, ListSessions, ListUsers, MoveUserToAccount, RevokeSession,
+    RevokeUserSessions, ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole,
+    Stats, UpdateScript, UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::audit::AuditEvent;
@@ -36,10 +36,10 @@ use proto::{
     ListAccountsRequest, ListAccountsResponse, ListAuditEventsRequest, ListAuditEventsResponse,
     ListPlansRequest, ListPlansResponse, ListReportsRequest, ListReportsResponse,
     ListScriptsRequest, ListScriptsResponse, ListSessionsRequest, ListSessionsResponse,
-    ListUsersRequest, ListUsersResponse, ReportDeviceType, RevokeSessionRequest,
-    RevokeSessionResponse, RevokeUserSessionsRequest, RevokeUserSessionsResponse,
-    SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest, SetPlanResponse,
-    SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
+    ListUsersRequest, ListUsersResponse, MoveUserToAccountRequest, MoveUserToAccountResponse,
+    ReportDeviceType, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
+    RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest,
+    SetPlanResponse, SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
     SetUserRoleResponse, StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole,
     UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
@@ -160,17 +160,27 @@ fn device_type_filter(device_type: i32) -> Result<Option<DeviceType>, Status> {
     }
 }
 
-/// Maps a proto role filter to the domain's: `None` (no filter) for
-/// USER_ROLE_UNSPECIFIED, INVALID_ARGUMENT for a value this server doesn't
-/// know.
-fn role_filter(role: i32) -> Result<Option<Role>, Status> {
+/// Maps a proto role to the domain's: `None` for USER_ROLE_UNSPECIFIED,
+/// INVALID_ARGUMENT for a value this server doesn't know.
+fn role_into_domain(role: i32) -> Result<Option<Role>, Status> {
     match UserRole::try_from(role) {
         Ok(UserRole::Unspecified) => Ok(None),
-        Ok(UserRole::User) => Ok(Some(Role::User)),
+        Ok(UserRole::AccountHolder) => Ok(Some(Role::AccountHolder)),
         Ok(UserRole::Admin) => Ok(Some(Role::Admin)),
+        Ok(UserRole::AccountUser) => Ok(Some(Role::AccountUser)),
         Err(_) => Err(Status::invalid_argument(format!(
             "invalid role: unknown value {role}"
         ))),
+    }
+}
+
+impl From<Role> for UserRole {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::AccountHolder => UserRole::AccountHolder,
+            Role::Admin => UserRole::Admin,
+            Role::AccountUser => UserRole::AccountUser,
+        }
     }
 }
 
@@ -230,7 +240,8 @@ impl AdminServiceTrait for GrpcService {
     ) -> Result<Response<ListUsersResponse>, Status> {
         let request = request.into_inner();
         let page = request.page.unwrap_or_default();
-        let role = role_filter(request.role)?;
+        // No filter for USER_ROLE_UNSPECIFIED.
+        let role = role_into_domain(request.role)?;
         let sort = user_sort(request.sort)?;
 
         let page = self
@@ -287,13 +298,9 @@ impl AdminServiceTrait for GrpcService {
         auth::audit_target(&request, &request.get_ref().user_id);
         let request = request.into_inner();
         let user_id = parse_uuid("user_id", &request.user_id)?;
-        let role = match UserRole::try_from(request.role) {
-            Ok(UserRole::User) => Role::User,
-            Ok(UserRole::Admin) => Role::Admin,
-            Ok(UserRole::Unspecified) | Err(_) => {
-                return Err(Status::invalid_argument("invalid role"));
-            }
-        };
+        // Which roles can be set is the service's call.
+        let role = role_into_domain(request.role)?
+            .ok_or_else(|| Status::invalid_argument("invalid role: missing"))?;
 
         self.service
             .set_user_role(SetUserRole {
@@ -305,6 +312,29 @@ impl AdminServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "set user role"))?;
 
         Ok(Response::new(SetUserRoleResponse {}))
+    }
+
+    async fn move_user_to_account(
+        &self,
+        request: Request<MoveUserToAccountRequest>,
+    ) -> Result<Response<MoveUserToAccountResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().user_id);
+        let request = request.into_inner();
+        let user_id = parse_uuid("user_id", &request.user_id)?;
+        let account_id = parse_optional_uuid("account_id", &request.account_id)?;
+
+        let account_id = self
+            .service
+            .move_user_to_account(MoveUserToAccount {
+                user_id,
+                account_id,
+            })
+            .await
+            .map_err(|err| to_status(err, "move user to account"))?;
+
+        Ok(Response::new(MoveUserToAccountResponse {
+            account_id: account_id.to_string(),
+        }))
     }
 
     async fn delete_user(
@@ -859,10 +889,7 @@ impl From<UserSummary> for proto::User {
         Self {
             id: user.id().to_string(),
             username: user.username().to_string(),
-            role: match user.role() {
-                Role::User => UserRole::User,
-                Role::Admin => UserRole::Admin,
-            } as i32,
+            role: UserRole::from(user.role()) as i32,
             language: user.language().to_string(),
             created_at: unix_secs(user.created_at()),
             total_size: user.total_size(),
@@ -995,6 +1022,37 @@ mod tests {
         (user_id, token)
     }
 
+    /// Inserts `username` as an account user of `account_id` (its holder
+    /// inserted already), storing `total_size` bytes counted against the
+    /// account, returning its id.
+    async fn insert_account_user(
+        pool: &PgPool,
+        username: &str,
+        account_id: Uuid,
+        total_size: i64,
+    ) -> Uuid {
+        let user_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
+             VALUES ($1, $2, $3, 1700000000, $4, 'account_user', $5, 'en')",
+        )
+        .bind(user_id)
+        .bind(username)
+        .bind(vec![1u8, 2, 3])
+        .bind(account_id)
+        .bind(total_size)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE accounts SET total_size = total_size + $1 WHERE id = $2")
+            .bind(total_size)
+            .bind(account_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        user_id
+    }
+
     fn authorized<T>(message: T, token: &str) -> Request<T> {
         let mut request = Request::new(message);
         request
@@ -1011,7 +1069,7 @@ mod tests {
     async fn an_admin_lists_every_user_with_its_plan() {
         let (url, database) = start_server().await;
         let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
-        let (user_id, _) = insert_user(&database, "alice", "user").await;
+        let (user_id, _) = insert_user(&database, "alice", "account_holder").await;
 
         let response = client(&url)
             .await
@@ -1036,7 +1094,7 @@ mod tests {
     #[tokio::test]
     async fn a_regular_user_is_denied_every_admin_rpc() {
         let (url, database) = start_server().await;
-        let (_, token) = insert_user(&database, "alice", "user").await;
+        let (_, token) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         let err = client
@@ -1080,7 +1138,7 @@ mod tests {
             .set_user_role(authorized(
                 SetUserRoleRequest {
                     user_id: other_id.to_string(),
-                    role: UserRole::User as i32,
+                    role: UserRole::AccountHolder as i32,
                 },
                 &root_token,
             ))
@@ -1104,7 +1162,7 @@ mod tests {
             .set_user_role(authorized(
                 SetUserRoleRequest {
                     user_id: root_id.to_string(),
-                    role: UserRole::User as i32,
+                    role: UserRole::AccountHolder as i32,
                 },
                 &root_token,
             ))
@@ -1118,8 +1176,8 @@ mod tests {
     async fn deleting_a_user_removes_everything_it_owns() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (user_id, user_token) = insert_user(&database, "alice", "user").await;
-        let (bystander_id, _) = insert_user(&database, "bob", "user").await;
+        let (user_id, user_token) = insert_user(&database, "alice", "account_holder").await;
+        let (bystander_id, _) = insert_user(&database, "bob", "account_holder").await;
         let script_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO scripts (id, user_id, version, script, last_updated, is_public) VALUES ($1, $2, 1, 'return {}', 1700000000, TRUE)",
@@ -1171,8 +1229,8 @@ mod tests {
             GetStatsResponse {
                 user_count: 2,
                 admin_count: 1,
-                // Alice's account stays.
-                account_count: 3,
+                // Alice held her account: it went with her.
+                account_count: 2,
                 open_session_count: 2,
                 script_count: 0,
                 public_script_count: 0,
@@ -1180,8 +1238,7 @@ mod tests {
                 total_size: 6,
             }
         );
-        // Without alice, nor what she stored.
-        let account = client
+        let err = client
             .get_account(authorized(
                 GetAccountRequest {
                     account_id: user_id.to_string(),
@@ -1189,10 +1246,8 @@ mod tests {
                 &admin_token,
             ))
             .await
-            .unwrap()
-            .into_inner();
-        assert!(account.users.is_empty());
-        assert_eq!(account.account.unwrap().total_size, 0);
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
         let err = client
             .get_user(authorized(
                 GetUserRequest {
@@ -1211,24 +1266,105 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
+    /// Asserts `user_id` is now an account holder, of an account of its
+    /// own on the free plan storing only its `total_size`, returning that
+    /// account's id.
+    async fn assert_rehomed(
+        client: &mut AdminServiceClient<Channel>,
+        admin_token: &str,
+        user_id: Uuid,
+        previous_account_id: Uuid,
+        total_size: u64,
+    ) -> String {
+        let user = client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let summary = user.user.unwrap();
+        assert_eq!(summary.role, UserRole::AccountHolder as i32);
+        assert_eq!(summary.plan_id, "free");
+        assert_eq!(summary.total_size, total_size);
+        assert_ne!(summary.account_id, previous_account_id.to_string());
+        let account = user.account.unwrap();
+        assert_eq!(account.id, summary.account_id);
+        assert_eq!(account.principal_user_id, user_id.to_string());
+        assert_eq!(account.total_size, total_size);
+        summary.account_id
+    }
+
     #[tokio::test]
-    async fn deleting_an_account_removes_it_and_every_user_it_holds() {
+    async fn deleting_a_holder_moves_its_account_user_to_a_free_account_it_holds() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, alice_token) = insert_user(&database, "alice", "user").await;
-        let (bob_id, _) = insert_user(&database, "bob", "user").await;
-        // A second user on alice's account.
-        let carol_id = Uuid::now_v7();
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
+        let carol_id = insert_account_user(&database, "carol", alice_id, 5).await;
+        // Carol's session, on alice's account.
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'carol', $2, 1700000000, $3, 'user', 0, 'en')",
+            "INSERT INTO sessions (id, user_id, name, token_digest, created_at) VALUES ($1, $2, 'phone', $3, 1700000000)",
         )
+        .bind(Uuid::now_v7())
         .bind(carol_id)
-        .bind(vec![1u8, 2, 3])
-        .bind(alice_id)
+        .bind(crate::domains::sessions::token_digest("token-carol"))
         .execute(&*database)
         .await
         .unwrap();
+        let mut client = client(&url).await;
+
+        client
+            .delete_user(authorized(
+                DeleteUserRequest {
+                    user_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        // Alice's account went with her.
+        let err = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        // Carol holds an account of her own, with what she stores, and is
+        // still signed in.
+        let account_id = assert_rehomed(&mut client, &admin_token, carol_id, alice_id, 5).await;
+        let account = client
+            .get_account(authorized(GetAccountRequest { account_id }, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(account.users.len(), 1);
+        assert_eq!(account.sessions.len(), 1);
+        let stats = client
+            .get_stats(authorized(GetStatsRequest {}, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((stats.user_count, stats.account_count), (2, 2));
+        assert_eq!(stats.total_size, 3 + 5);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_deletes_its_holder_and_moves_its_account_users_out() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, alice_token) = insert_user(&database, "alice", "account_holder").await;
+        let (bob_id, _) = insert_user(&database, "bob", "account_holder").await;
+        // Two account users on alice's account.
+        let carol_id = insert_account_user(&database, "carol", alice_id, 1).await;
+        let dave_id = insert_account_user(&database, "dave", alice_id, 2).await;
         sqlx::query(
             "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, 'x', 1)",
         )
@@ -1259,18 +1395,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
-        for user_id in [alice_id, carol_id] {
-            let err = client
-                .get_user(authorized(
-                    GetUserRequest {
-                        user_id: user_id.to_string(),
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code(), tonic::Code::NotFound);
-        }
+        let err = client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        // Each account user now holds an account of its own.
+        let carols = assert_rehomed(&mut client, &admin_token, carol_id, alice_id, 1).await;
+        let daves = assert_rehomed(&mut client, &admin_token, dave_id, alice_id, 2).await;
+        assert_ne!(carols, daves);
         // Another account is untouched.
         client
             .get_user(authorized(
@@ -1286,9 +1424,10 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(stats.user_count, 2);
-        assert_eq!(stats.account_count, 2);
-        assert_eq!(stats.changelog_entry_count, 0);
+        assert_eq!(stats.user_count, 4);
+        assert_eq!(stats.account_count, 4);
+        // Carol's entry moved with her.
+        assert_eq!(stats.changelog_entry_count, 1);
         // Alice's session went with her.
         let err = client
             .get_stats(authorized(GetStatsRequest {}, &alice_token))
@@ -1340,17 +1479,7 @@ mod tests {
         let (url, database) = start_server().await;
         let (root_id, root_token) = insert_user(&database, "root", "admin").await;
         // Another user on root's account, which must survive the refusal.
-        let other_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'aaron', $2, 1600000000, $3, 'user', 0, 'en')",
-        )
-        .bind(other_id)
-        .bind(vec![1u8, 2, 3])
-        .bind(root_id)
-        .execute(&*database)
-        .await
-        .unwrap();
+        insert_account_user(&database, "aaron", root_id, 0).await;
         let mut client = client(&url).await;
 
         let err = client
@@ -1396,11 +1525,161 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
+    async fn move_user(
+        client: &mut AdminServiceClient<Channel>,
+        token: &str,
+        user_id: Uuid,
+        account_id: &str,
+    ) -> Result<String, Status> {
+        client
+            .move_user_to_account(authorized(
+                MoveUserToAccountRequest {
+                    user_id: user_id.to_string(),
+                    account_id: account_id.to_string(),
+                },
+                token,
+            ))
+            .await
+            .map(|response| response.into_inner().account_id)
+    }
+
+    async fn user_summary(
+        client: &mut AdminServiceClient<Channel>,
+        token: &str,
+        user_id: Uuid,
+    ) -> proto::User {
+        client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: user_id.to_string(),
+                },
+                token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .user
+            .unwrap()
+    }
+
+    async fn account_total_size(
+        client: &mut AdminServiceClient<Channel>,
+        token: &str,
+        account_id: &str,
+    ) -> Result<u64, Status> {
+        client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: account_id.to_string(),
+                },
+                token,
+            ))
+            .await
+            .map(|response| response.into_inner().account.unwrap().total_size)
+    }
+
+    #[tokio::test]
+    async fn an_admin_moves_a_user_into_another_account_and_back_out_to_its_own() {
+        let (url, database) = start_server().await;
+        let (root_id, root_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
+        let (bob_id, _) = insert_user(&database, "bob", "account_holder").await;
+        let mut client = client(&url).await;
+
+        // Into bob's account: alice's own, left empty, goes, and her size
+        // counts against bob's.
+        let moved_to = move_user(&mut client, &root_token, alice_id, &bob_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(moved_to, bob_id.to_string());
+        let alice = user_summary(&mut client, &root_token, alice_id).await;
+        assert_eq!(alice.role, UserRole::AccountUser as i32);
+        assert_eq!(alice.account_id, bob_id.to_string());
+        let err = account_total_size(&mut client, &root_token, &alice_id.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(
+            account_total_size(&mut client, &root_token, &bob_id.to_string())
+                .await
+                .unwrap(),
+            6
+        );
+
+        // Refused: already there, an admin, a holder whose account still
+        // has other users, an unknown account or user, a malformed id.
+        for (user_id, account_id, code) in [
+            (
+                alice_id,
+                bob_id.to_string(),
+                tonic::Code::FailedPrecondition,
+            ),
+            (root_id, bob_id.to_string(), tonic::Code::FailedPrecondition),
+            (bob_id, String::new(), tonic::Code::FailedPrecondition),
+            (alice_id, Uuid::now_v7().to_string(), tonic::Code::NotFound),
+            (Uuid::now_v7(), String::new(), tonic::Code::NotFound),
+            (
+                alice_id,
+                "not-a-uuid".to_string(),
+                tonic::Code::InvalidArgument,
+            ),
+        ] {
+            let err = move_user(&mut client, &root_token, user_id, &account_id)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{user_id} to {account_id:?}");
+        }
+
+        // Out to a new account of her own, on the free plan, with her size.
+        let own = move_user(&mut client, &root_token, alice_id, "")
+            .await
+            .unwrap();
+        let alice = user_summary(&mut client, &root_token, alice_id).await;
+        assert_eq!(alice.role, UserRole::AccountHolder as i32);
+        assert_eq!(alice.account_id, own);
+        assert_eq!(alice.plan_id, "free");
+        assert_eq!(
+            account_total_size(&mut client, &root_token, &own)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            account_total_size(&mut client, &root_token, &bob_id.to_string())
+                .await
+                .unwrap(),
+            3
+        );
+
+        // Audited against the user moved.
+        let response = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(20),
+                    target_id: alice_id.to_string(),
+                    ..Default::default()
+                },
+                &root_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            response
+                .events
+                .iter()
+                .all(|event| event.method == "/admin.v1.AdminService/MoveUserToAccount"),
+            "{:?}",
+            response.events
+        );
+        assert_eq!(response.total, 5);
+    }
+
     #[tokio::test]
     async fn an_admin_moves_an_account_to_another_plan() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (user_id, _) = insert_user(&database, "alice", "user").await;
+        let (user_id, _) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         client
@@ -1445,7 +1724,7 @@ mod tests {
     async fn an_admin_revokes_every_session_of_a_user() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (user_id, _) = insert_user(&database, "alice", "user").await;
+        let (user_id, _) = insert_user(&database, "alice", "account_holder").await;
 
         let response = client(&url)
             .await
@@ -1624,7 +1903,7 @@ mod tests {
     #[tokio::test]
     async fn a_regular_user_cant_write_scripts_or_icons() {
         let (url, database) = start_server().await;
-        let (_, token) = insert_user(&database, "alice", "user").await;
+        let (_, token) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         let err = client
@@ -1834,7 +2113,7 @@ mod tests {
     #[tokio::test]
     async fn a_regular_user_cant_list_reports() {
         let (url, database) = start_server().await;
-        let (_, token) = insert_user(&database, "alice", "user").await;
+        let (_, token) = insert_user(&database, "alice", "account_holder").await;
 
         let err = client(&url)
             .await
@@ -1855,14 +2134,14 @@ mod tests {
     async fn every_admin_action_is_audited_with_its_target_and_outcome() {
         let (url, database) = start_server().await;
         let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
-        let (user_id, user_token) = insert_user(&database, "alice", "user").await;
+        let (user_id, user_token) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         client
             .set_user_role(authorized(
                 SetUserRoleRequest {
                     user_id: user_id.to_string(),
-                    role: UserRole::User as i32,
+                    role: UserRole::AccountHolder as i32,
                 },
                 &admin_token,
             ))
@@ -1962,23 +2241,43 @@ mod tests {
     async fn an_admin_filters_and_sorts_users() {
         let (url, database) = start_server().await;
         let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
+        let zoe_id = insert_account_user(&database, "zoe", alice_id, 0).await;
         let mut client = client(&url).await;
 
-        let response = client
+        for (role, user_id) in [
+            (UserRole::Admin, admin_id),
+            (UserRole::AccountHolder, alice_id),
+            (UserRole::AccountUser, zoe_id),
+        ] {
+            let response = client
+                .list_users(authorized(
+                    ListUsersRequest {
+                        page: page(10),
+                        role: role as i32,
+                        ..Default::default()
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.total, 1, "{role:?}");
+            assert_eq!(response.users[0].id, user_id.to_string(), "{role:?}");
+            assert_eq!(response.users[0].role, role as i32);
+        }
+        let err = client
             .list_users(authorized(
                 ListUsersRequest {
                     page: page(10),
-                    role: UserRole::User as i32,
+                    role: 42,
                     ..Default::default()
                 },
                 &admin_token,
             ))
             .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.total, 1);
-        assert_eq!(response.users[0].id, alice_id.to_string());
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
         let response = client
             .list_users(authorized(
@@ -1993,7 +2292,14 @@ mod tests {
             .unwrap()
             .into_inner();
         let ids: Vec<_> = response.users.iter().map(|user| user.id.clone()).collect();
-        assert_eq!(ids, vec![alice_id.to_string(), admin_id.to_string()]);
+        assert_eq!(
+            ids,
+            vec![
+                alice_id.to_string(),
+                admin_id.to_string(),
+                zoe_id.to_string()
+            ]
+        );
 
         let response = client
             .list_users(authorized(
@@ -2014,7 +2320,7 @@ mod tests {
     async fn an_admin_reads_an_account_and_every_session() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         // `insert_user` gives each user an account with its own id.
@@ -2141,7 +2447,7 @@ mod tests {
     async fn get_script_tells_how_many_users_enabled_it() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
         let mut client = client(&url).await;
 
         let created = client

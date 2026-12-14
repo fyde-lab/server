@@ -22,19 +22,19 @@ use super::models::{
     AccountDetailsOutput, AccountIdInput, AccountsPageOutput, AuditEventsPageOutput, ClientIdInput,
     ClientOutput, ClientsOutput, CreateIconInput, CreateScriptInput, DoneOutput,
     GetStatsHistoryInput, IconCreatedOutput, IconIdInput, ListAccountsInput, ListAuditEventsInput,
-    ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput, PlanOutput, PlansOutput,
-    ReportIdInput, ReportOutput, ReportsPageOutput, RevokedOutput, ScriptContentInput,
-    ScriptIdInput, ScriptOutput, ScriptsPageOutput, SessionIdInput, SessionsPageOutput,
-    SetAccountPlanInput, SetClientInput, SetPlanInput, SetScriptVisibilityInput, SetUserRoleInput,
-    StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput, UserOutput,
-    UsersPageOutput, parse_timestamp,
+    ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput, MoveUserToAccountInput,
+    MovedUserOutput, PlanOutput, PlansOutput, ReportIdInput, ReportOutput, ReportsPageOutput,
+    RevokedOutput, ScriptContentInput, ScriptIdInput, ScriptOutput, ScriptsPageOutput,
+    SessionIdInput, SessionsPageOutput, SetAccountPlanInput, SetClientInput, SetPlanInput,
+    SetScriptVisibilityInput, SetUserRoleInput, StatsHistoryOutput, StatsOutput, UpdateScriptInput,
+    UserDetailsOutput, UserIdInput, UserOutput, UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
     GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
-    UserSummary,
+    ListReports, ListScripts, ListSessions, ListUsers, MoveUserToAccount, RevokeSession,
+    RevokeUserSessions, ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole,
+    UpdateScript, UserSummary,
 };
 use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
@@ -278,8 +278,12 @@ impl AdminTools {
     }
 
     #[tool(
-        description = "Changes a user's role to \"user\" or \"admin\", effective on its very next \
-        call. Demoting an admin also closes its admin sessions. An admin can't change its own role.",
+        description = "Promotes an account holder to \"admin\", or demotes an admin to \
+        \"account_holder\" (it keeps holding its account), effective on its very next call. \
+        Demoting an admin also closes its admin sessions. Setting the role a user already has \
+        does nothing. An account user's role can't change (move it to an account of its own with \
+        `move_user_to_account` first), nor can \"account_user\" be set. An admin can't change its \
+        own role.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -308,10 +312,47 @@ impl AdminTools {
     }
 
     #[tool(
+        description = "Moves a user into another account, as one of its account users, or, \
+        without an `account_id`, into a new account on the \"free\" plan, which it then holds. \
+        What the user stores moves with it, counted against the new account even past its plan's \
+        limits. Moving the holder of an account with no other user deletes that account. Refused \
+        for an admin, a user already in that account, or the holder of an account that still has \
+        other users. Returns the account the user now belongs to.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn move_user_to_account(
+        &self,
+        Parameters(input): Parameters<MoveUserToAccountInput>,
+    ) -> ToolResult<MovedUserOutput> {
+        let user_id = parse_uuid("user_id", &input.user_id)?;
+        let account_id = parse_optional_uuid("account_id", input.account_id.as_deref())?;
+
+        let account_id = self
+            .admin
+            .move_user_to_account(MoveUserToAccount {
+                user_id,
+                account_id,
+            })
+            .await
+            .map_err(admin_error("move user to account"))?;
+
+        Ok(Json(MovedUserOutput {
+            account_id: account_id.to_string(),
+        }))
+    }
+
+    #[tool(
         description = "Permanently deletes a user and everything it owns on the server: its \
         sessions, changelog entries (its encrypted documents), scripts (disabled for every user \
-        that had them enabled). Never its account, which stays (without that user) until \
-        `delete_account` deletes it. Can't be undone. An admin can't delete itself.",
+        that had them enabled). Deleting an account's holder (\"account_holder\" or \"admin\") \
+        deletes its account too: each of its account users then moves to a new account on the \
+        \"free\" plan, which it holds, taking what it stores along. Deleting an account user keeps \
+        its account. Can't be undone. An admin can't delete itself.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -336,10 +377,10 @@ impl AdminTools {
     }
 
     #[tool(
-        description = "Permanently deletes an account and everything it holds on the server: \
-        each of its users, as `delete_user` deletes one, then the account itself, all at once (a \
-        failure partway through deletes nothing). Can't be undone. An admin can't delete the \
-        account it belongs to.",
+        description = "Permanently deletes an account by deleting its holder as `delete_user` \
+        does: the account goes with it, and each of its account users moves to a new account on \
+        the \"free\" plan, which it holds, all at once (a failure partway through deletes \
+        nothing). Can't be undone. An admin can't delete the account it belongs to.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

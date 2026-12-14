@@ -6,7 +6,7 @@ use crate::domains::plans::{FetchPlanById, Plan, PlansService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    Account, AccountsError, AccountsPage, AccountsService, AccountsStats, DeleteAccount,
+    Account, AccountsError, AccountsPage, AccountsService, AccountsStats, AddSize, DeleteAccount,
     FetchAccountById, FetchAccountPlan, ListAccounts, ListAccountsByIds, NewAccount, ReleaseSize,
     ReserveSize, Result, SetAccountPlan, storage_postgres::AccountsStorage,
 };
@@ -132,6 +132,12 @@ impl AccountsService for DefaultAccountsService {
                     .add_to_total_size(account_id, delta_bytes)
                     .await
             })
+            .await
+    }
+
+    async fn add_size(&self, input: AddSize) -> Result<()> {
+        self.storage
+            .add_to_total_size(input.account_id, input.delta_bytes)
             .await
     }
 
@@ -841,6 +847,29 @@ mod tests {
             .release_size(ReleaseSize {
                 account_id,
                 delta_bytes: 42,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn adds_size_without_checking_the_plan() {
+        // Init: no plan is fetched, so a `MockPlansService` call would fail.
+        let mut storage = MockAccountsStorage::new();
+        let account_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_add_to_total_size()
+            .with(eq(account_id), eq(1 << 40))
+            .times(1)
+            .return_once(|_, _| Ok(()));
+
+        // Run
+        service(storage, MockUuidProvider::new(), MockClockProvider::new())
+            .add_size(AddSize {
+                account_id,
+                delta_bytes: 1 << 40,
             })
             .await
             .unwrap();

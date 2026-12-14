@@ -74,13 +74,14 @@ fn plan_id_charset(id: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Every account has a single user, and nothing enforces `max_users` yet:
-/// any other value would promise what the server doesn't do.
+/// Nothing enforces `max_users` yet (`MoveUserToAccount` may put any number
+/// of users in an account): any other value would promise what the server
+/// doesn't do.
 fn single_user(max_users: u32) -> Result<(), ValidationError> {
     if max_users != 1 {
         return Err(invalid(
             "range",
-            "must be 1: every account has a single user".to_string(),
+            "must be 1: max_users isn't enforced yet".to_string(),
         ));
     }
     Ok(())
@@ -231,7 +232,9 @@ pub struct GetUser {
     pub user_id: Uuid,
 }
 
-/// Input to [`super::AdminService::set_user_role`].
+/// Input to [`super::AdminService::set_user_role`]. `role` is checked by
+/// the service: only [`Role::Admin`] and [`Role::AccountHolder`] can be
+/// set.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct SetUserRole {
     /// The admin making the change, from its authenticated session — never
@@ -239,6 +242,17 @@ pub struct SetUserRole {
     pub actor_id: Uuid,
     pub user_id: Uuid,
     pub role: Role,
+}
+
+/// Input to [`super::AdminService::move_user_to_account`]. Nothing to
+/// validate beyond the ids being UUIDs, which their types already guarantee
+/// (the transports parse them, an empty `account_id` reading as `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct MoveUserToAccount {
+    pub user_id: Uuid,
+    /// The account to move the user into, or `None` for a new account on
+    /// the free plan, which the user then holds.
+    pub account_id: Option<Uuid>,
 }
 
 /// Input to [`super::AdminService::delete_user`].

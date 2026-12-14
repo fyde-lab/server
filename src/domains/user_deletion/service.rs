@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
-use crate::domains::accounts::{self, AccountsService};
+use crate::domains::accounts::{self, AccountsError, AccountsService};
 use crate::domains::changelog;
 use crate::domains::scripts::{self, ScriptsService};
 use crate::domains::sessions::{self, SessionsService};
@@ -15,6 +15,10 @@ use super::{
     DeleteUserData, FinishDeleteUser, PurgeDeletedUsers, Result, StartDeleteUser,
     UserDeletionError, UserDeletionService,
 };
+
+/// How many of a deleted holder's account users are listed at once, to be
+/// moved out of its account before it's deleted.
+const REHOME_BATCH: u32 = 100;
 
 fn invalid_input(errors: ValidationErrors) -> UserDeletionError {
     UserDeletionError::InvalidInput(errors.to_string())
@@ -78,12 +82,61 @@ impl DefaultUserDeletionService {
         Ok(user)
     }
 
-    /// Deletes `user` and everything it holds, but not its account. Runs
-    /// inside the caller's unit of work. Children first: every table below
-    /// references `users`.
+    /// Moves each account user of `holder`'s account to a new account of
+    /// its own (on the free plan, which it holds), taking what it stores
+    /// along, so the account is left with `holder` alone. Runs inside the
+    /// caller's unit of work. A page at a time: a moved user leaves the
+    /// listing, so it always starts at 0.
+    async fn rehome_account_users(&self, holder: &User) -> Result<()> {
+        let account_id = holder.account_id();
+        loop {
+            let account_users = self
+                .users
+                .list(users::ListUsers {
+                    offset: 0,
+                    limit: REHOME_BATCH,
+                    username_contains: None,
+                    role: Some(Role::AccountUser),
+                    plan_id: None,
+                    account_id: Some(account_id),
+                    sort: users::UserSort::CreatedAsc,
+                })
+                .await
+                .map_err(storage_err(format!(
+                    "failed to list the users of account {account_id}"
+                )))?
+                .users;
+            if account_users.is_empty() {
+                return Ok(());
+            }
+            for account_user in account_users {
+                let user_id = account_user.id();
+                self.users
+                    .move_to_account(users::MoveToAccount {
+                        user_id,
+                        account_id: None,
+                    })
+                    .await
+                    .map_err(storage_err(format!(
+                        "failed to move user {user_id} out of account {account_id}"
+                    )))?;
+            }
+        }
+    }
+
+    /// Deletes `user` and everything it holds. Runs inside the caller's
+    /// unit of work. If it holds its account (see [`Role::holds_account`]),
+    /// the account goes too, its account users each moved to an account of
+    /// their own first; an account user's account is kept. Children first:
+    /// every table below references `users`.
     async fn erase(&self, user: &User) -> Result<()> {
         let user_id = user.id();
         let account_id = user.account_id();
+        let holds_account = user.role().holds_account();
+
+        if holds_account {
+            self.rehome_account_users(user).await?;
+        }
 
         self.scripts
             .delete_all_for_user(scripts::DeleteUserScripts { user_id })
@@ -116,10 +169,7 @@ impl DefaultUserDeletionService {
                 }
             })?;
 
-        // What the user stored no longer counts against its account, which
-        // outlives it: only `admin::AdminService::delete_account` deletes an
-        // account (it may keep pointing at the deleted user as its
-        // principal until then).
+        // What the user stored no longer counts against its account.
         self.accounts
             .release_size(accounts::ReleaseSize {
                 account_id,
@@ -128,7 +178,23 @@ impl DefaultUserDeletionService {
             .await
             .map_err(storage_err(format!(
                 "failed to release user {user_id}'s size from account {account_id}"
-            )))
+            )))?;
+
+        if holds_account {
+            // Empty now: its other users were moved out above.
+            self.accounts
+                .delete(accounts::DeleteAccount { account_id })
+                .await
+                .map_err(|err| match err {
+                    AccountsError::HasUsers => UserDeletionError::Storage(format!(
+                        "account {account_id} still has users other than its holder {user_id}, which aren't its account users"
+                    )),
+                    err => UserDeletionError::Storage(format!(
+                        "failed to delete account {account_id} of its holder {user_id}: {err}"
+                    )),
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -333,9 +399,9 @@ mod tests {
             .return_once(move |_| Ok(Some(returned)));
     }
 
-    /// Sets up every step of erasing `user`. Its account is never deleted:
-    /// `MockAccountsService` fails the test if `delete` is called.
-    fn expect_erasure(mocks: &mut Mocks, user: &User) {
+    /// Sets up every step of erasing `user` itself, children first, its
+    /// size released from its account.
+    fn expect_user_erased(mocks: &mut Mocks, user: &User) {
         let user_id = user.id();
         mocks
             .scripts
@@ -372,6 +438,75 @@ mod tests {
             .return_once(|_| Ok(()));
     }
 
+    /// Expects the account users of `holder`'s account to be listed once
+    /// per page in `pages`, in order, always from the first (each page is
+    /// moved out before the next listing), and each of them moved to a new
+    /// account of its own.
+    fn expect_account_users_moved_out(
+        users: &mut MockUsersService,
+        holder: &User,
+        pages: Vec<Vec<User>>,
+    ) {
+        let account_id = holder.account_id();
+        for user in pages.iter().flatten() {
+            users
+                .expect_move_to_account()
+                .with(eq(users::MoveToAccount {
+                    user_id: user.id(),
+                    account_id: None,
+                }))
+                .times(1)
+                .return_once(|_| Ok(Uuid::now_v7()));
+        }
+        let calls = pages.len();
+        let pages = std::sync::Mutex::new(std::collections::VecDeque::from(pages));
+        users
+            .expect_list()
+            .withf(move |input| input.account_id == Some(account_id))
+            .times(calls)
+            .returning(move |input| {
+                assert_eq!(
+                    input,
+                    users::ListUsers {
+                        offset: 0,
+                        limit: REHOME_BATCH,
+                        username_contains: None,
+                        role: Some(Role::AccountUser),
+                        plan_id: None,
+                        account_id: Some(account_id),
+                        sort: users::UserSort::CreatedAsc,
+                    }
+                );
+                let users = pages.lock().unwrap().pop_front().unwrap();
+                Ok(users::UsersPage {
+                    total: users.len() as u64,
+                    users,
+                })
+            });
+    }
+
+    fn expect_account_deleted(accounts: &mut MockAccountsService, account_id: Uuid) {
+        accounts
+            .expect_delete()
+            .with(eq(accounts::DeleteAccount { account_id }))
+            .times(1)
+            .return_once(|_| Ok(()));
+    }
+
+    /// Sets up every step of erasing `user`, whatever its role: a holder's
+    /// account (without account users) is deleted with it, an account
+    /// user's is kept (`MockAccountsService` fails the test if `delete` is
+    /// called).
+    fn expect_erasure(mocks: &mut Mocks, user: &User) {
+        if user.role().holds_account() {
+            expect_account_users_moved_out(&mut mocks.users, user, vec![Vec::new()]);
+        }
+        expect_user_erased(mocks, user);
+        if user.role().holds_account() {
+            expect_account_deleted(&mut mocks.accounts, user.account_id());
+        }
+    }
+
     fn finish_input(user: &User) -> FinishDeleteUser {
         FinishDeleteUser {
             user_id: user.id(),
@@ -397,17 +532,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_user_and_everything_it_owns_but_not_its_account_in_one_unit_of_work() {
+    async fn deleting_a_holder_deletes_everything_it_owns_and_its_account_in_one_unit_of_work() {
+        for role in [Role::AccountHolder, Role::Admin] {
+            // Init
+            let mut mocks = Mocks::new();
+            let transactor = Arc::new(FakeTransactor::new());
+
+            // Variables
+            let user = FakeUser::new()
+                .with_role(role)
+                .with_total_size(1024)
+                .build();
+
+            // Mocks: no account user to move out.
+            expect_user(&mut mocks.users, &user);
+            expect_erasure(&mut mocks, &user);
+
+            // Run
+            mocks
+                .service(transactor.clone())
+                .delete_user(DeleteUserData { user_id: user.id() })
+                .await
+                .unwrap();
+
+            // Asserts: one unit of work, its account deleted with it (see
+            // `expect_erasure`).
+            assert_eq!(transactor.commits(), 1, "{role}");
+            assert_eq!(transactor.rollbacks(), 0, "{role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_user_keeps_its_account() {
         // Init
         let mut mocks = Mocks::new();
         let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let user = FakeUser::new().with_total_size(1024).build();
+        let user = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_total_size(1024)
+            .build();
 
-        // Mocks
+        // Mocks: its size released from its account, which nothing deletes
+        // (nor lists the users of).
         expect_user(&mut mocks.users, &user);
-        expect_erasure(&mut mocks, &user);
+        expect_user_erased(&mut mocks, &user);
 
         // Run
         mocks
@@ -416,10 +586,185 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts: one unit of work, its size released from its account
-        // (see `expect_erasure`), the account itself left in place.
+        // Asserts
         assert_eq!(transactor.commits(), 1);
         assert_eq!(transactor.rollbacks(), 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_holder_moves_each_of_its_account_users_to_an_account_of_its_own() {
+        for count in [1, 2] {
+            // Init
+            let mut mocks = Mocks::new();
+            let transactor = Arc::new(FakeTransactor::new());
+
+            // Variables
+            let holder = FakeUser::new().with_total_size(10).build();
+            let account_users: Vec<_> = (0..count)
+                .map(|_| {
+                    FakeUser::new()
+                        .with_role(Role::AccountUser)
+                        .with_account_id(holder.account_id())
+                        .build()
+                })
+                .collect();
+
+            // Mocks: each moved out before the account is deleted, its
+            // holder with it.
+            expect_user(&mut mocks.users, &holder);
+            expect_account_users_moved_out(
+                &mut mocks.users,
+                &holder,
+                vec![account_users, Vec::new()],
+            );
+            expect_user_erased(&mut mocks, &holder);
+            expect_account_deleted(&mut mocks.accounts, holder.account_id());
+
+            // Run
+            mocks
+                .service(transactor.clone())
+                .delete_user(DeleteUserData {
+                    user_id: holder.id(),
+                })
+                .await
+                .unwrap();
+
+            // Asserts: all in one unit of work.
+            assert_eq!(transactor.commits(), 1, "{count} account users");
+            assert_eq!(transactor.rollbacks(), 0, "{count} account users");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_holder_moves_its_account_users_out_a_page_at_a_time() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let holder = FakeUser::new().build();
+        let page = |_| {
+            FakeUser::new()
+                .with_role(Role::AccountUser)
+                .with_account_id(holder.account_id())
+                .build()
+        };
+
+        // Mocks
+        expect_user(&mut mocks.users, &holder);
+        expect_account_users_moved_out(
+            &mut mocks.users,
+            &holder,
+            vec![vec![page(0)], vec![page(1)], Vec::new()],
+        );
+        expect_user_erased(&mut mocks, &holder);
+        expect_account_deleted(&mut mocks.accounts, holder.account_id());
+
+        // Run
+        mocks
+            .service(transactor.clone())
+            .delete_user(DeleteUserData {
+                user_id: holder.id(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(transactor.commits(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_holder_deletes_nothing_if_an_account_user_cant_be_moved_out() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let holder = FakeUser::new().build();
+        let moved = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_account_id(holder.account_id())
+            .build();
+        let failing = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_account_id(holder.account_id())
+            .build();
+
+        // Mocks: nothing of the holder is deleted, nor its account.
+        expect_user(&mut mocks.users, &holder);
+        let returned = vec![moved.clone(), failing.clone()];
+        mocks.users.expect_list().times(1).return_once(move |_| {
+            Ok(users::UsersPage {
+                total: 2,
+                users: returned,
+            })
+        });
+        mocks
+            .users
+            .expect_move_to_account()
+            .with(eq(users::MoveToAccount {
+                user_id: moved.id(),
+                account_id: None,
+            }))
+            .times(1)
+            .return_once(|_| Ok(Uuid::now_v7()));
+        mocks
+            .users
+            .expect_move_to_account()
+            .with(eq(users::MoveToAccount {
+                user_id: failing.id(),
+                account_id: None,
+            }))
+            .times(1)
+            .return_once(|_| Err(UsersError::Storage("boom".to_string())));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_user(DeleteUserData {
+                user_id: holder.id(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts: the first move is rolled back with the rest.
+        assert!(matches!(err, UserDeletionError::Storage(_)), "{err:?}");
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_holder_rolls_everything_back_if_its_account_cant_be_deleted() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let holder = FakeUser::new().build();
+
+        // Mocks: e.g. a second holder in the account, which isn't moved out.
+        expect_user(&mut mocks.users, &holder);
+        expect_account_users_moved_out(&mut mocks.users, &holder, vec![Vec::new()]);
+        expect_user_erased(&mut mocks, &holder);
+        mocks
+            .accounts
+            .expect_delete()
+            .times(1)
+            .return_once(|_| Err(AccountsError::HasUsers));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_user(DeleteUserData {
+                user_id: holder.id(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, UserDeletionError::Storage(_)), "{err:?}");
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]
@@ -428,8 +773,8 @@ mod tests {
         let mut mocks = Mocks::new();
         let transactor = Arc::new(FakeTransactor::new());
 
-        // Variables
-        let user = FakeUser::new().build();
+        // Variables: an account user, whose erasure starts at its scripts.
+        let user = FakeUser::new().with_role(Role::AccountUser).build();
 
         // Mocks
         expect_user(&mut mocks.users, &user);
@@ -744,8 +1089,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts: each user's own unit of work; their accounts stay (see
-        // `expect_erasure`).
+        // Asserts: each user's own unit of work (their accounts go with
+        // them, see `expect_erasure`).
         assert_eq!(purged, 2);
         assert_eq!(transactor.commits(), 2);
         assert_eq!(transactor.rollbacks(), 0);
@@ -758,7 +1103,10 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let failing = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
+        let failing = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_deleted_at(UNIX_EPOCH)
+            .build();
         let erased = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
 
         // Mocks: `failing`'s erasure stops at its scripts.
@@ -800,7 +1148,10 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let failing = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
+        let failing = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_deleted_at(UNIX_EPOCH)
+            .build();
         let erased = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
 
         // Mocks: pages of one, `failing` filling the first; the next ones

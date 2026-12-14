@@ -5,11 +5,12 @@ package user_deletion.v1;
 // Lets a signed-in user delete their own user and everything it holds on
 // the server: its sessions (every device is signed out), enabled scripts,
 // changelog entries (the whole encrypted vault), and the user itself (its
-// OPAQUE record, wrapped master key and recovery key);
-// its size no longer counts against its account. Never the account itself:
-// the account (its plan, its other users) is managed outside of this
-// service, by an admin (see `admin.v1.AdminService.DeleteAccount`). Reports
-// uploaded from its runs aren't touched: they were never linked to it.
+// OPAQUE record, wrapped master key and recovery key). If the user holds
+// its account (see `admin.v1.UserRole`), the account goes with it: each of
+// its account users then moves to a new account on the "free" plan, which
+// it holds. An account user's account is kept, its size no longer counting
+// the user's. Reports uploaded from its runs aren't touched: they were never
+// linked to it.
 //
 // Deleting needs the password proven again, through an OPAQUE login
 // exchange split across two RPCs like `users.v1`'s `StartLogin` and

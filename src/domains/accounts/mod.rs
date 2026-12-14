@@ -5,8 +5,9 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeAccount;
 pub use models::{
-    Account, AccountsPage, AccountsStats, DeleteAccount, FetchAccountById, FetchAccountPlan,
-    ListAccounts, ListAccountsByIds, NewAccount, ReleaseSize, ReserveSize, SetAccountPlan,
+    Account, AccountsPage, AccountsStats, AddSize, DeleteAccount, FetchAccountById,
+    FetchAccountPlan, ListAccounts, ListAccountsByIds, NewAccount, ReleaseSize, ReserveSize,
+    SetAccountPlan,
 };
 pub use service::DefaultAccountsService;
 pub use storage_postgres::PostgresAccountsStorage;
@@ -44,9 +45,10 @@ impl From<TransactorError> for AccountsError {
 /// `users.account_id`), carrying the [`Plan`] whose quotas its users
 /// share.
 ///
-/// Not exposed as its own gRPC service: an account is only ever created as
-/// part of registering its first, principal user (see
-/// `users::UsersService::finish_registration`), and only ever managed
+/// Not exposed as its own gRPC service: an account is only ever created for
+/// the user holding it, its principal user, as it registers (see
+/// `users::UsersService::finish_registration`) or moves out of another
+/// account (`users::UsersService::move_to_account`), and only ever managed
 /// through `admin`, so other code depends on this trait in-process instead.
 #[cfg_attr(test, automock)]
 #[async_trait]
@@ -72,11 +74,19 @@ pub trait AccountsService: Send + Sync {
     /// stored is persisted, in the same transaction.
     async fn reserve_size(&self, input: ReserveSize) -> Result<()>;
 
+    /// Adds `input.delta_bytes` to `input.account_id`'s total size without
+    /// checking its plan: for what's already stored elsewhere and moves to
+    /// this account with its user (see `users::UsersService::move_to_account`),
+    /// which is kept even past the plan's limits, which then only block
+    /// further writes. Unlike [`Self::reserve_size`], never for new data.
+    async fn add_size(&self, input: AddSize) -> Result<()>;
+
     /// Deletes an account. Fails with [`AccountsError::NotFound`] if it
     /// doesn't exist, or [`AccountsError::HasUsers`] if any user still
     /// belongs to it (users must be removed first). Called by
-    /// `admin::AdminService::delete_account` once it has deleted every
-    /// user of the account: deleting a user never deletes its account.
+    /// `user_deletion` once it has deleted the account's holder (and moved
+    /// its other users out), and by `admin` for an account its holder
+    /// leaves.
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
 
     /// Fetches every account in `input.account_ids`, in no particular

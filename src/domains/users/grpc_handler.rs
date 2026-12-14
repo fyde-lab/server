@@ -31,11 +31,13 @@ use proto::{
     users_service_server::{UsersService as UsersServiceTrait, UsersServiceServer},
 };
 
+/// `users.v1` only tells admins apart: a user's place in its account
+/// (holder or not) is `admin.v1`'s alone, so both are `ROLE_USER` here.
 impl From<Role> for ProtoRole {
     fn from(role: Role) -> Self {
         match role {
             Role::Admin => ProtoRole::Admin,
-            Role::User => ProtoRole::User,
+            Role::AccountHolder | Role::AccountUser => ProtoRole::User,
         }
     }
 }
@@ -582,7 +584,7 @@ fn anonymous_user() -> User {
         total_size: 0,
         language: unic_langid::langid!("en"),
         created_at: std::time::UNIX_EPOCH,
-        role: Role::User,
+        role: Role::AccountHolder,
         account_id: Uuid::nil(),
         deleted_at: None,
     }
@@ -612,6 +614,13 @@ mod tests {
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
+
+    #[test]
+    fn only_admins_are_told_apart_from_other_users() {
+        assert_eq!(ProtoRole::from(Role::Admin), ProtoRole::Admin);
+        assert_eq!(ProtoRole::from(Role::AccountHolder), ProtoRole::User);
+        assert_eq!(ProtoRole::from(Role::AccountUser), ProtoRole::User);
+    }
 
     /// The service under test, plus the database backing it, which must be
     /// kept alive for as long as the service is used: dropping it drops the

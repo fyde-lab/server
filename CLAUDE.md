@@ -123,9 +123,12 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
 - **user_deletion** (`user_deletion.v1.UserDeletionService`) — no storage: erases a
   user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
   entries, the user row with its OPAQUE record, master and recovery keys, its size released from
-  its account), in one unit of work per user. **Never its account**: a
-  user may only delete itself, accounts are managed by admins (`admin`'s `DeleteAccount`), so the
-  account outlives it (still naming it as `principal_user_id`). A user deleting itself
+  its account), in one unit of work per user (`erase`). **A holder takes its account along**
+  (`Role::holds_account`: an `account_holder` or an `admin`): first each of the account's
+  `account_user`s is moved to a new `free` account it holds (`users::move_to_account` with no
+  account, its size moving along without a quota check), listed a page at a time from offset 0;
+  then the holder is erased and the emptied account deleted (`accounts::delete`), all in the same
+  unit of work. Erasing an account user keeps its account. A user deleting itself
   (`StartDeleteUser`/`FinishDeleteUser`) first proves its password again with
   `users`' password check (an OPAQUE login exchange for the session's user whose `login_id` can
   never finish a login, nor another user's check), and is then **only marked deleted**
@@ -138,27 +141,43 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `PURGE_BATCH` at a time; one that fails is logged and skipped for the rest of the pass (left
   out of its next listings, so it never holds back the others), and stays marked for the next
   pass. Until then the username stays taken. `admin`'s `DeleteUser` erases at once
-  (`delete_user`, its account kept too). A wrong password is `PERMISSION_DENIED`, never
+  (`delete_user`, the same erasure). A wrong password is `PERMISSION_DENIED`, never
   `UNAUTHENTICATED` (clients read that as a dead session); an admin can't delete itself, nor change a marked user's role, so
   the purge never erases an admin (both `FAILED_PRECONDITION`). Reports are kept: never linked
   to a user.
+- **users / roles** — `users.role` is `admin`, `account_holder` or `account_user` (CHECK
+  `users_role_known`, migration `0031`). Every account has exactly one holder, an
+  `account_holder` or an `admin` (an admin holds its own account), named by
+  `accounts.principal_user_id`, and any number of `account_user`s. Registration makes an
+  `account_holder` (or an `admin`, per `AdminBootstrap`) of a new account. `users.v1` only tells
+  admins apart (`ROLE_USER` for both others); `admin.v1`'s `UserRole` has all three. Only
+  `admin`'s `MoveUserToAccount` makes an account user (`users::move_to_account`: sets
+  `users.account_id` + role and moves the user's `total_size` from one account to the other
+  with `accounts::release_size`/`add_size`, the latter never checking the plan; with no account
+  it creates a `free` one the user holds). `SetUserRole` only promotes a holder to admin or
+  demotes an admin to holder (no-op if unchanged): `ACCOUNT_USER` is `INVALID_ARGUMENT`, an
+  account user target `FAILED_PRECONDITION`.
 - **accounts / plans** — every user belongs to an account; registration creates account +
   user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded; admins create
   or replace plans with `SetPlan` (`max_users` must be 1). Quotas are enforced in `service.rs` inside the caller's unit of work: size
   (`changelog::record` → `users::add_to_total_size` → `accounts::reserve_size`), enabled
   scripts (`scripts::enable`), open sessions (`users::finish_login` returns
   `SessionLimitReached` as a normal response; the client retries with `replace_session_id`).
-  `max_users` is not enforced.
+  `max_users` is not enforced (`MoveUserToAccount` may put more users in an account).
 - **admin** (`admin.v1.AdminService`) and **clients** (`clients.v1.ClientsService`) are
   admin-only. Access is enforced once in `tools::auth` for every path under
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
   itself, nor delete the account it belongs to.
-  `DeleteAccount` (`AdminService::delete_account`) erases an account at once: in one unit of
-  work, it lists the account's users a page at a time (`users::list` filtered on the account,
-  always from offset 0, each page erased before the next) and erases each through
-  `user_deletion::delete_user` (nested, savepoints), then deletes the account row
-  (`accounts::delete`, which refuses an account that still has users).
+  `DeleteAccount` (`AdminService::delete_account`) deletes the account's holder (its
+  `principal_user_id`, when it's one of its users) through `user_deletion::delete_user` (nested,
+  savepoints), which deletes the account and re-homes its account users; an account without
+  its holder is deleted alone (`accounts::delete` refuses one that still has users).
+  `MoveUserToAccount` (`move_user_to_account`, one unit of work) moves a user into an account as
+  an account user, or (empty `account_id`) into a new `free` account it holds, returning the
+  resulting account id: refused (`FAILED_PRECONDITION`) for an admin, a user already in that
+  account, or the holder of an account with other users; moving the sole user of an account
+  deletes that emptied account.
   Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
   enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
   them through the `scripts`/`icons` services, after validating every field in

@@ -26,26 +26,47 @@ service AdminService {
   // NOT_FOUND if it doesn't exist.
   rpc GetUser(GetUserRequest) returns (GetUserResponse);
 
-  // Changes a user's role. Takes effect on the user's very next call, on
-  // every session it has open. Demoting an admin also closes its admin
-  // sessions (see `users.v1.FinishLoginRequest.admin_session`). Fails with
-  // NOT_FOUND if the user doesn't exist, and FAILED_PRECONDITION when
-  // targeting the calling admin itself (so an admin can never lock itself
-  // out).
+  // Promotes an account holder to USER_ROLE_ADMIN, or demotes an admin to
+  // USER_ROLE_ACCOUNT_HOLDER (it stays its account's holder either way).
+  // Takes effect on the user's very next call, on every session it has
+  // open. Demoting an admin also closes its admin sessions (see
+  // `users.v1.FinishLoginRequest.admin_session`). Setting the role it
+  // already has is a no-op. Fails with INVALID_ARGUMENT for
+  // USER_ROLE_ACCOUNT_USER (an account user is made by MoveUserToAccount,
+  // never by a role change), NOT_FOUND if the user doesn't exist, and
+  // FAILED_PRECONDITION for an account user (it holds no account: move it
+  // to an account of its own first) or when targeting the calling admin
+  // itself (so an admin can never lock itself out).
   rpc SetUserRole(SetUserRoleRequest) returns (SetUserRoleResponse);
+
+  // Moves a user into another account, as one of its USER_ROLE_ACCOUNT_USER
+  // users, or, with an empty `account_id`, into a new account on the
+  // "free" plan, which it then holds (USER_ROLE_ACCOUNT_HOLDER). What the
+  // user stores moves with it: its size no longer counts against its
+  // previous account and counts against the new one, even past the new
+  // plan's limits (which then only block further writes). Moving the holder
+  // of an account that has no other user deletes that account, left empty.
+  // Fails with NOT_FOUND if the user or the account doesn't exist, and
+  // FAILED_PRECONDITION if the user is an admin, already belongs to that
+  // account, or holds an account that still has other users (delete them or
+  // move them out first).
+  rpc MoveUserToAccount(MoveUserToAccountRequest) returns (MoveUserToAccountResponse);
 
   // Deletes a user and everything it owns on the server: its sessions, its
   // changelog entries, its scripts (disabled for every user that had them
-  // enabled). Never its account, which stays (without that user) until
-  // DeleteAccount deletes it. Fails with NOT_FOUND if the user doesn't
+  // enabled). Deleting its account's holder (an account holder, or an
+  // admin: an admin holds its account too) deletes the account as well:
+  // each of its account users then moves to a new account on the "free"
+  // plan, which it holds, taking what it stores along. Deleting an account
+  // user keeps its account. All in one transaction (a failure partway
+  // through deletes nothing). Fails with NOT_FOUND if the user doesn't
   // exist, and FAILED_PRECONDITION when targeting the calling admin itself.
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
 
-  // Deletes an account and everything it holds on the server: each of its
-  // users, as DeleteUser deletes one, then the account itself, all in one
-  // transaction (a failure partway through deletes nothing). Fails with
-  // NOT_FOUND if the account doesn't exist, and FAILED_PRECONDITION when
-  // the calling admin belongs to it.
+  // Deletes an account: deletes its holder as DeleteUser does, which
+  // deletes the account and moves each of its account users to a new
+  // account of its own. Fails with NOT_FOUND if the account doesn't exist,
+  // and FAILED_PRECONDITION when the calling admin belongs to it.
   rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse);
 
   // Lists every plan an account can be on.
@@ -142,12 +163,21 @@ service AdminService {
   rpc GetStatsHistory(GetStatsHistoryRequest) returns (GetStatsHistoryResponse);
 }
 
-// A user's privilege level. Mirrors `users.v1.Role`, redeclared here so
-// this package stands on its own.
+// A user's role: its privilege level and its place in its account. Every
+// account has exactly one holder (an account holder or an admin, whoever
+// created it or was given it), and any number of account users.
 enum UserRole {
   USER_ROLE_UNSPECIFIED = 0;
-  USER_ROLE_USER = 1;
+  // Holds its account (it created it, or got it when it was moved out of
+  // another one): deleting it deletes the account. `users.v1.ROLE_USER`.
+  USER_ROLE_ACCOUNT_HOLDER = 1;
+  // Server administrator, holding its own account like an account holder.
+  // `users.v1.ROLE_ADMIN`.
   USER_ROLE_ADMIN = 2;
+  // Belongs to an account another user holds (see MoveUserToAccount).
+  // Should that holder be deleted, it moves to a new account on the "free"
+  // plan, which it then holds. `users.v1.ROLE_USER`.
+  USER_ROLE_ACCOUNT_USER = 3;
 }
 
 // Pagination shared by every listing below.
@@ -313,6 +343,20 @@ message DeleteUserRequest {
 }
 
 message DeleteUserResponse {}
+
+message MoveUserToAccountRequest {
+  // Canonical string form of a UUID.
+  string user_id = 1;
+  // Canonical string form of a UUID, or empty for a new account on the
+  // "free" plan, which the user then holds.
+  string account_id = 2;
+}
+
+message MoveUserToAccountResponse {
+  // Canonical string form of the UUID of the account the user now belongs
+  // to: `account_id`, or the new account's.
+  string account_id = 1;
+}
 
 message DeleteAccountRequest {
   // Canonical string form of a UUID.

@@ -1,6 +1,8 @@
-//! Deleting a user and everything it holds on the server, never its
-//! account (only `admin::AdminService::delete_account` deletes one). A user
-//! asking for it (`user_deletion.v1`, after proving its password again) is
+//! Deleting a user and everything it holds on the server. A user holding
+//! its account (an account holder or an admin) takes the account along: its
+//! account users are first moved to an account of their own each (see
+//! `users::UsersService::move_to_account`); an account user's account is
+//! kept. A user asking for it (`user_deletion.v1`, after proving its password again) is
 //! only marked deleted (`users::UsersService::mark_deleted`), which signs it
 //! out everywhere at once; the purge job ([`start_purge_job`]) then erases
 //! each marked user, in one unit of work per user. An admin deleting a user
@@ -67,8 +69,11 @@ pub trait UserDeletionService: Send + Sync {
 
     /// Deletes `input.user_id` and everything it holds, children first, and
     /// releases its size from its account, in one unit of work (nested in
-    /// the caller's, if any): a failure partway through deletes nothing.
-    /// Never deletes the account, which outlives its users. Fails with
+    /// the caller's, if any): a failure partway through deletes nothing. If
+    /// the user holds its account (`users::Role::holds_account`), the
+    /// account is deleted too, once each of its account users has moved to
+    /// a new account on the free plan, which it holds, taking what it
+    /// stores along; an account user's account is kept. Fails with
     /// [`UserDeletionError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUserData) -> Result<()>;
 

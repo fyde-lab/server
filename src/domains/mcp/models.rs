@@ -123,18 +123,27 @@ pub struct UserIdInput {
     pub user_id: String,
 }
 
+/// A user's role: its privilege level and its place in its account. Every
+/// account has one holder ("account_holder" or "admin") and any number of
+/// "account_user"s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RoleValue {
-    User,
+    /// A server administrator, holding its own account.
     Admin,
+    /// Holds its account: deleting it deletes the account (its account
+    /// users then each move to a new "free" account of their own).
+    AccountHolder,
+    /// Belongs to an account another user holds.
+    AccountUser,
 }
 
 impl From<Role> for RoleValue {
     fn from(role: Role) -> Self {
         match role {
-            Role::User => Self::User,
             Role::Admin => Self::Admin,
+            Role::AccountHolder => Self::AccountHolder,
+            Role::AccountUser => Self::AccountUser,
         }
     }
 }
@@ -142,8 +151,9 @@ impl From<Role> for RoleValue {
 impl From<RoleValue> for Role {
     fn from(role: RoleValue) -> Self {
         match role {
-            RoleValue::User => Self::User,
             RoleValue::Admin => Self::Admin,
+            RoleValue::AccountHolder => Self::AccountHolder,
+            RoleValue::AccountUser => Self::AccountUser,
         }
     }
 }
@@ -152,7 +162,20 @@ impl From<RoleValue> for Role {
 pub struct SetUserRoleInput {
     /// The user's id, a UUID.
     pub user_id: String,
+    /// "admin" to promote an account holder, "account_holder" to demote an
+    /// admin. "account_user" is refused: `move_user_to_account` makes one.
     pub role: RoleValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct MoveUserToAccountInput {
+    /// The user's id, a UUID.
+    pub user_id: String,
+    /// The account to move the user into, a UUID (another user's
+    /// `account_id`). Absent or empty for a new account on the "free" plan,
+    /// which the user then holds.
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -216,7 +239,8 @@ pub struct SetPlanInput {
     /// The plan's id: lowercase ASCII letters, digits and '-', from 1 to 64
     /// characters, e.g. "basic". An existing plan is replaced.
     pub id: String,
-    /// Must be 1: every account has a single user.
+    /// Must be 1. Not enforced: `move_user_to_account` may put more users
+    /// in an account.
     pub max_users: u32,
     /// Scripts an account may have enabled at once, across its users.
     pub max_scripts: u32,
@@ -761,6 +785,12 @@ impl DoneOutput {
     pub(super) fn new(done: impl Into<String>) -> Self {
         Self { done: done.into() }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct MovedUserOutput {
+    /// The account the user now belongs to, a UUID.
+    pub account_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]

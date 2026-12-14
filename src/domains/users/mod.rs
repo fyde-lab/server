@@ -8,7 +8,7 @@ pub use models::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
     FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted,
+    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, MoveToAccount, NewUser, RecoveryKey, RecoveryStarted,
     RemoveFromTotalSize, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
     StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
     UserSort, UsersPage, UsersStats,
@@ -249,6 +249,19 @@ pub trait UsersService: Send + Sync {
     /// Changes `input.user_id`'s role. Fails with [`UsersError::NotFound`]
     /// if the user doesn't exist.
     async fn set_role(&self, input: SetRole) -> Result<()>;
+
+    /// Moves `input.user_id` into `input.account_id`, as one of its
+    /// [`Role::AccountUser`]s, or, with no `account_id`, into a new account
+    /// on the free plan, which it then holds ([`Role::AccountHolder`]), in
+    /// one unit of work. What the user stores moves with it: its
+    /// [`User::total_size`] is released from its previous account and added
+    /// to the new one, even past the new plan's limits (which then only
+    /// block further writes). Returns the id of the account it now belongs
+    /// to. The caller vets the move first (an admin is never moved, nor the
+    /// holder of an account that still has other users) and deals with the
+    /// account it leaves. Fails with [`UsersError::NotFound`] if the user
+    /// doesn't exist.
+    async fn move_to_account(&self, input: MoveToAccount) -> Result<Uuid>;
 
     /// Deletes `input.user_id`. Fails with [`UsersError::NotFound`] if the
     /// user doesn't exist. Everything referencing the user (its sessions,

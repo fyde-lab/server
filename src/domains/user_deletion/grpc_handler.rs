@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_oneself_marks_it_then_the_purge_erases_it_but_not_its_account() {
+    async fn deleting_oneself_marks_it_then_the_purge_erases_it_with_its_account() {
         let harness = harness().await;
         let session = register(&harness, "alice", "correct horse").await;
         let account_id = user_by_id(&harness, &session).await.unwrap().account_id();
@@ -375,16 +375,94 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // Her account stays, without what she stored.
+        // She held her account: it went with her.
+        assert!(
+            harness
+                .accounts
+                .fetch_by_id(FetchAccountById { account_id })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // The username is free again.
+        register(&harness, "alice", "another password").await;
+    }
+
+    #[tokio::test]
+    async fn the_purge_moves_a_deleted_holders_account_users_to_accounts_of_their_own() {
+        let harness = harness().await;
+        let alice = register(&harness, "alice", "correct horse").await;
+        let bob = register(&harness, "bob", "battery staple").await;
+        let account_id = user_by_id(&harness, &alice).await.unwrap().account_id();
+        // What bob stores, counted against his account.
+        harness
+            .users
+            .add_to_total_size(users::AddToTotalSize {
+                user_id: bob.user_id(),
+                delta_bytes: 7,
+            })
+            .await
+            .unwrap();
+        // Bob joins alice's account.
+        harness
+            .users
+            .move_to_account(users::MoveToAccount {
+                user_id: bob.user_id(),
+                account_id: Some(account_id),
+            })
+            .await
+            .unwrap();
         let account = harness
             .accounts
             .fetch_by_id(FetchAccountById { account_id })
             .await
             .unwrap()
-            .expect("the account outlives its user");
-        assert_eq!(account.total_size(), 0);
-        // The username is free again.
-        register(&harness, "alice", "another password").await;
+            .unwrap();
+        assert_eq!(account.total_size(), 7);
+
+        delete_user(&harness, &alice, "correct horse")
+            .await
+            .unwrap();
+        let purged = harness
+            .grpc
+            .service
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
+            .await
+            .unwrap();
+
+        assert_eq!(purged, 1);
+        assert!(
+            harness
+                .accounts
+                .fetch_by_id(FetchAccountById { account_id })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Bob holds a new free account, with what he stores, and is still
+        // signed in.
+        let bob_user = user_by_id(&harness, &bob).await.unwrap();
+        assert_eq!(bob_user.role(), Role::AccountHolder);
+        assert_ne!(bob_user.account_id(), account_id);
+        let account = harness
+            .accounts
+            .fetch_by_id(FetchAccountById {
+                account_id: bob_user.account_id(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.principal_user_id(), bob.user_id());
+        assert_eq!(account.plan_id(), "free");
+        assert_eq!(account.total_size(), 7);
+        assert!(
+            harness
+                .sessions
+                .fetch_by_token(bob.token())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

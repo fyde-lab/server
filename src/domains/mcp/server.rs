@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn a_regular_user_is_forbidden() {
         let (url, database) = start_server().await;
-        let (_, token) = insert_user(&database, "alice", "user").await;
+        let (_, token) = insert_user(&database, "alice", "account_holder").await;
 
         let response =
             post_initialize(&url, &[("authorization", &format!("Bearer {token}"))]).await;
@@ -439,6 +439,7 @@ mod tests {
                 "list_scripts",
                 "list_sessions",
                 "list_users",
+                "move_user_to_account",
                 "revoke_session",
                 "revoke_user_sessions",
                 "set_account_plan",
@@ -556,7 +557,7 @@ mod tests {
             call(
                 &root,
                 "set_user_role",
-                json!({ "user_id": other_id.to_string(), "role": "user" }),
+                json!({ "user_id": other_id.to_string(), "role": "account_holder" }),
             )
             .await,
         );
@@ -568,14 +569,14 @@ mod tests {
 
         let users = output(call(&root, "list_users", json!({ "username_contains": "oth" })).await);
         assert_eq!(users["total"], 1);
-        assert_eq!(users["users"][0]["role"], "user");
+        assert_eq!(users["users"][0]["role"], "account_holder");
     }
 
     #[tokio::test]
     async fn the_tools_that_change_something_are_audited() {
         let (url, database) = start_server().await;
         let (admin_id, token) = insert_user(&database, "root", "admin").await;
-        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let (other_id, _) = insert_user(&database, "other", "account_holder").await;
         let client = connect(&url, &token).await;
 
         output(
@@ -624,7 +625,7 @@ mod tests {
     async fn an_admin_deletes_an_account_but_never_its_own() {
         let (url, database) = start_server().await;
         let (admin_id, token) = insert_user(&database, "root", "admin").await;
-        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let (other_id, _) = insert_user(&database, "other", "account_holder").await;
         let client = connect(&url, &token).await;
 
         // `insert_user` gives each user an account sharing its id.
@@ -693,10 +694,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_admin_moves_a_user_to_another_account_and_out_to_its_own() {
+        let (url, database) = start_server().await;
+        let (_, token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, _) = insert_user(&database, "alice", "account_holder").await;
+        let (bob_id, _) = insert_user(&database, "bob", "account_holder").await;
+        let client = connect(&url, &token).await;
+
+        let moved = output(
+            call(
+                &client,
+                "move_user_to_account",
+                json!({ "user_id": alice_id.to_string(), "account_id": bob_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(moved["account_id"], bob_id.to_string());
+        let alice = output(
+            call(
+                &client,
+                "get_user",
+                json!({ "user_id": alice_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(alice["user"]["role"], "account_user", "{alice}");
+        // Her own account, left empty, went.
+        let message = error_message(
+            call(
+                &client,
+                "get_account",
+                json!({ "account_id": alice_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(message, "account not found");
+        // Bob's account still has alice: he can't leave it.
+        let message = error_message(
+            call(
+                &client,
+                "move_user_to_account",
+                json!({ "user_id": bob_id.to_string() }),
+            )
+            .await,
+        );
+        assert!(message.contains("other users"), "{message}");
+        // An account user can't be promoted.
+        let message = error_message(
+            call(
+                &client,
+                "set_user_role",
+                json!({ "user_id": alice_id.to_string(), "role": "admin" }),
+            )
+            .await,
+        );
+        assert!(message.contains("account user"), "{message}");
+
+        // Out to a new account of her own, without an `account_id`.
+        let moved = output(
+            call(
+                &client,
+                "move_user_to_account",
+                json!({ "user_id": alice_id.to_string() }),
+            )
+            .await,
+        );
+        let account_id = moved["account_id"].as_str().unwrap().to_string();
+        let account = output(
+            call(
+                &client,
+                "get_account",
+                json!({ "account_id": account_id.clone() }),
+            )
+            .await,
+        );
+        assert_eq!(account["account"]["plan_id"], "free", "{account}");
+        assert_eq!(
+            account["account"]["principal_user_id"],
+            alice_id.to_string()
+        );
+        assert_eq!(account["users"][0]["role"], "account_holder", "{account}");
+
+        // Audited against the user moved.
+        let page = output(
+            call(
+                &client,
+                "list_audit_events",
+                json!({ "target_id": alice_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(page["total"], 3, "{page}");
+        assert_eq!(page["events"][0]["method"], "mcp/move_user_to_account");
+    }
+
+    #[tokio::test]
     async fn an_admin_reads_accounts_sessions_and_sets_plans() {
         let (url, database) = start_server().await;
         let (_, token) = insert_user(&database, "root", "admin").await;
-        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let (other_id, _) = insert_user(&database, "other", "account_holder").await;
         let client = connect(&url, &token).await;
 
         let user = output(

@@ -103,6 +103,11 @@ pub trait UsersStorage: Send + Sync {
     /// `user_id` doesn't match a known account.
     async fn set_role(&self, user_id: Uuid, role: Role) -> Result<()>;
 
+    /// Replaces `user_id`'s account with `account_id` and its role with
+    /// `role`, leaving its `total_size` untouched. Fails with
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known user.
+    async fn set_account(&self, user_id: Uuid, account_id: Uuid, role: Role) -> Result<()>;
+
     /// Deletes the user matching `user_id`, returning whether a user was
     /// actually deleted. Every row referencing it (sessions, scripts,
     /// changelog entries, ...) must already be gone.
@@ -422,6 +427,27 @@ impl UsersStorage for PostgresUsersStorage {
         Ok(())
     }
 
+    async fn set_account(&self, user_id: Uuid, account_id: Uuid, role: Role) -> Result<()> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query("UPDATE users SET account_id = $1, role = $2 WHERE id = $3")
+            .bind(account_id)
+            .bind(role.to_string())
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!(
+                    "failed to move user {user_id} to account {account_id} as {role}: {err}"
+                ))
+            })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
+
+        Ok(())
+    }
+
     async fn delete(&self, user_id: Uuid) -> Result<bool> {
         let mut conn = self.connection().await?;
         let result = sqlx::query("DELETE FROM users WHERE id = $1")
@@ -550,7 +576,7 @@ mod tests {
             total_size: 0,
             language: "en".parse().unwrap(),
             created_at: from_unix_secs(1_700_000_000),
-            role: Role::User,
+            role: Role::AccountHolder,
             account_id,
             deleted_at: None,
         }
@@ -992,7 +1018,176 @@ mod tests {
         storage.insert(&user(&pool, "carol").await).await.unwrap();
 
         assert_eq!(storage.count_by_role(Role::Admin).await.unwrap(), 1);
-        assert_eq!(storage.count_by_role(Role::User).await.unwrap(), 2);
+        assert_eq!(storage.count_by_role(Role::AccountHolder).await.unwrap(), 2);
+        assert_eq!(storage.count_by_role(Role::AccountUser).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn inserts_and_lists_users_of_each_role() {
+        let (storage, pool) = storage().await;
+        let mut admin = user(&pool, "alice").await;
+        admin.role = Role::Admin;
+        let holder = user(&pool, "bob").await;
+        let mut account_user = user(&pool, "carol").await;
+        account_user.role = Role::AccountUser;
+        account_user.account_id = holder.account_id;
+        for user in [&admin, &holder, &account_user] {
+            storage.insert(user).await.unwrap();
+        }
+
+        for (role, expected) in [
+            (Role::Admin, &admin),
+            (Role::AccountHolder, &holder),
+            (Role::AccountUser, &account_user),
+        ] {
+            let (users, total) = storage
+                .list(&ListUsers {
+                    role: Some(role),
+                    ..listing(0, 10)
+                })
+                .await
+                .unwrap();
+            assert_eq!((users, total), (vec![expected.clone()], 1), "{role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_database_refuses_an_unknown_role() {
+        let (_storage, pool) = storage().await;
+        let account_id = Uuid::now_v7();
+        crate::testing::insert_fixture_account(&pool, account_id).await;
+
+        let err = sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role) \
+             VALUES ($1, 'alice', $2, 1700000000, $1, 'user')",
+        )
+        .bind(account_id)
+        .bind(vec![1u8])
+        .execute(&*pool)
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("users_role_known"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_account_roles_migration_makes_every_user_its_accounts_holder() {
+        let (_storage, pool) = storage().await;
+        // Back to the schema before migration 0031, with rows of the time:
+        // a user, an admin, an account its user was deleted from, and one
+        // naming a principal that isn't its user.
+        sqlx::raw_sql(
+            "ALTER TABLE users DROP CONSTRAINT users_role_known; \
+             ALTER TABLE users ALTER COLUMN role SET DEFAULT 'user'",
+        )
+        .execute(&*pool)
+        .await
+        .unwrap();
+        let pg = pool.pool().clone();
+        let insert = |id: Uuid, username: &'static str, role: &'static str| {
+            let pool = pg.clone();
+            async move {
+                crate::testing::insert_fixture_account(&pool, id).await;
+                sqlx::query(
+                    "INSERT INTO users (id, username, opaque_record, created_at, account_id, role) \
+                     VALUES ($1, $2, $3, 1700000000, $1, $4)",
+                )
+                .bind(id)
+                .bind(username)
+                .bind(vec![1u8])
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let (alice, root, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        insert(alice, "alice", "user").await;
+        insert(root, "root", "admin").await;
+        insert(bob, "bob", "user").await;
+        sqlx::query("UPDATE accounts SET principal_user_id = $1 WHERE id = $2")
+            .bind(Uuid::now_v7())
+            .bind(bob)
+            .execute(&*pool)
+            .await
+            .unwrap();
+        let emptied = Uuid::now_v7();
+        crate::testing::insert_fixture_account(&pool, emptied).await;
+
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0031_users_account_roles.sql"
+        ))
+        .execute(&*pool)
+        .await
+        .unwrap();
+
+        let roles: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, role FROM users ORDER BY id")
+            .fetch_all(&*pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            roles,
+            vec![
+                (alice, "account_holder".to_string()),
+                (root, "admin".to_string()),
+                (bob, "account_holder".to_string()),
+            ]
+        );
+        let principals: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT id, principal_user_id FROM accounts ORDER BY id")
+                .fetch_all(&*pool)
+                .await
+                .unwrap();
+        assert_eq!(principals, vec![(alice, alice), (root, root), (bob, bob)]);
+        // A row inserted without a role holds its account.
+        insert_without_role(&pool).await;
+    }
+
+    /// Inserts a user without a role, asserting it reads back as an account
+    /// holder.
+    async fn insert_without_role(pool: &PgPool) {
+        let id = Uuid::now_v7();
+        crate::testing::insert_fixture_user(pool, id).await;
+        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "account_holder");
+    }
+
+    #[tokio::test]
+    async fn moves_a_user_to_another_account_with_its_new_role() {
+        let (storage, pool) = storage().await;
+        let user = user(&pool, "alice").await;
+        storage.insert(&user).await.unwrap();
+        storage.add_to_total_size(user.id, 7).await.unwrap();
+        let account_id = Uuid::now_v7();
+        crate::testing::insert_fixture_account(&pool, account_id).await;
+
+        storage
+            .set_account(user.id, account_id, Role::AccountUser)
+            .await
+            .unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched.account_id, account_id);
+        assert_eq!(fetched.role, Role::AccountUser);
+        assert_eq!(fetched.total_size, 7);
+    }
+
+    #[tokio::test]
+    async fn moving_an_unknown_user_fails_with_not_found() {
+        let (storage, pool) = storage().await;
+        let account_id = Uuid::now_v7();
+        crate::testing::insert_fixture_account(&pool, account_id).await;
+
+        let err = storage
+            .set_account(Uuid::now_v7(), account_id, Role::AccountUser)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
     }
 
     #[tokio::test]

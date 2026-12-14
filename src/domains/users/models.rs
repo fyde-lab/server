@@ -382,6 +382,19 @@ pub struct SetRole {
     pub role: Role,
 }
 
+/// Input to [`super::UsersService::move_to_account`]. Not validated here:
+/// only reachable through `admin::AdminService::move_user_to_account`,
+/// which validates its own input and checks the move is allowed first, and
+/// `user_deletion`, which moves an account's users out of it before
+/// deleting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveToAccount {
+    pub user_id: Uuid,
+    /// The account to move the user into, as one of its account users, or
+    /// `None` for a new account on the free plan, which the user holds.
+    pub account_id: Option<Uuid>,
+}
+
 /// Input to [`super::UsersService::delete`]. Not validated here, for the
 /// same reason as [`SetRole`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,20 +440,36 @@ pub enum AdminBootstrap {
     FirstUser,
 }
 
-/// A user account's privilege level. A newly registered account is a
-/// [`Role::User`] unless [`AdminBootstrap`] names it.
+/// A user's role: its privilege level and its place in its account. Every
+/// account has exactly one holder (an [`Role::AccountHolder`] or an
+/// [`Role::Admin`], named by the account's `principal_user_id`) and any
+/// number of [`Role::AccountUser`]s. A newly registered user holds the
+/// account registration creates for it: an [`Role::AccountHolder`], unless
+/// [`AdminBootstrap`] names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
+    /// Server administrator, holding its own account like an account
+    /// holder.
     Admin,
-    User,
+    /// Holds its account (it created it, or got it when it was moved out
+    /// of another one): deleting it deletes the account.
+    AccountHolder,
+    /// Belongs to an account another user holds.
+    AccountUser,
 }
 
 impl Role {
     fn as_str(&self) -> &'static str {
         match self {
             Role::Admin => "admin",
-            Role::User => "user",
+            Role::AccountHolder => "account_holder",
+            Role::AccountUser => "account_user",
         }
+    }
+
+    /// Whether a user with this role holds its account (an admin does too).
+    pub fn holds_account(self) -> bool {
+        matches!(self, Role::Admin | Role::AccountHolder)
     }
 }
 
@@ -456,7 +485,8 @@ impl std::str::FromStr for Role {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "admin" => Ok(Role::Admin),
-            "user" => Ok(Role::User),
+            "account_holder" => Ok(Role::AccountHolder),
+            "account_user" => Ok(Role::AccountUser),
             other => Err(format!("unknown role: {other}")),
         }
     }
@@ -630,7 +660,7 @@ impl FakeUser {
                     .parse()
                     .expect("random_language must produce a well-formed BCP 47 tag"),
                 created_at: crate::testing::random_past_time(),
-                role: Role::User,
+                role: Role::AccountHolder,
                 account_id: Uuid::now_v7(),
                 deleted_at: None,
             },
@@ -859,7 +889,7 @@ mod tests {
                 total_size: 42,
                 language: "fr".parse().unwrap(),
                 created_at,
-                role: Role::User,
+                role: Role::AccountHolder,
                 account_id,
                 deleted_at: None,
             }

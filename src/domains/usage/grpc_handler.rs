@@ -118,7 +118,7 @@ mod tests {
         crate::testing::insert_fixture_account(&database, user_id).await;
         sqlx::query(
             "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'alice', $2, 1700000000, $1, 'user', 42, 'en')",
+             VALUES ($1, 'alice', $2, 1700000000, $1, 'account_holder', 42, 'en')",
         )
         .bind(user_id)
         .bind(vec![1u8, 2, 3])

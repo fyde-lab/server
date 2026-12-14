@@ -8,9 +8,9 @@ pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
     AccountDetails, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser, GetAccount,
     GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
-    UserDetails, UserSummary, UsersPage,
+    ListScripts, ListSessions, ListUsers, MoveUserToAccount, RevokeSession, RevokeUserSessions,
+    ScriptContent, ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole,
+    UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -72,27 +72,48 @@ pub trait AdminService: Send + Sync {
     /// Fails with [`AdminError::NotFound`] if the user doesn't exist.
     async fn get_user(&self, input: GetUser) -> Result<UserDetails>;
 
-    /// Changes `input.user_id`'s role. Fails with
-    /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
-    /// so an admin can never lock itself (and possibly everyone) out, and
-    /// [`AdminError::NotFound`] if the user doesn't exist.
+    /// Promotes the account holder `input.user_id` to an admin, or demotes
+    /// the admin `input.user_id` to an account holder (it holds its account
+    /// either way, see [`crate::domains::users::Role`]), closing its admin
+    /// sessions; setting the role it already has is a no-op. Fails with
+    /// [`AdminError::InvalidInput`] for an account user role (only
+    /// [`AdminService::move_user_to_account`] makes one),
+    /// [`AdminError::FailedPrecondition`] if the user is an account user
+    /// (it holds no account), is marked deleted, or is `input.actor_id`
+    /// itself (so an admin can never lock itself, and possibly everyone,
+    /// out), and [`AdminError::NotFound`] if the user doesn't exist.
     async fn set_user_role(&self, input: SetUserRole) -> Result<()>;
+
+    /// Moves `input.user_id` into `input.account_id`, as one of its account
+    /// users, or, with no `account_id`, into a new account on the free
+    /// plan, which it then holds, in one unit of work, returning the id of
+    /// the account it now belongs to. What it stores moves with it, even
+    /// past the new plan's limits. Moving the holder of an account that has
+    /// no other user deletes that account, left empty. The plan's
+    /// `max_users` isn't enforced. Fails with [`AdminError::NotFound`] if
+    /// the user or the account doesn't exist, and
+    /// [`AdminError::FailedPrecondition`] if the user is an admin, already
+    /// belongs to that account, or holds an account that still has other
+    /// users.
+    async fn move_user_to_account(&self, input: MoveUserToAccount) -> Result<uuid::Uuid>;
 
     /// Deletes `input.user_id` and everything it owns on the server, in one
     /// unit of work: its sessions, its scripts (disabled for every user that
-    /// had them enabled), its changelog entries, its attribute definitions.
-    /// Never its account, which stays (its size released of what the user
-    /// stored) until [`AdminService::delete_account`] deletes it. Fails with
+    /// had them enabled), its changelog entries. Deleting its account's
+    /// holder (an account holder or an admin) deletes the account too, each
+    /// of its account users moved to a new free account of its own first;
+    /// deleting an account user keeps its account (see
+    /// `user_deletion::UserDeletionService::delete_user`). Fails with
     /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
     /// and [`AdminError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUser) -> Result<()>;
 
-    /// Deletes `input.account_id` and everything it holds on the server:
-    /// each of its users, as [`AdminService::delete_user`] deletes one, then
-    /// the account itself, all in one unit of work (a failure partway
-    /// through deletes nothing). Fails with [`AdminError::NotFound`] if the
-    /// account doesn't exist, and [`AdminError::FailedPrecondition`] if
-    /// `input.actor_id` belongs to it.
+    /// Deletes `input.account_id` by deleting its holder as
+    /// [`AdminService::delete_user`] does, which deletes the account and
+    /// moves each of its account users to a new account of its own, all in
+    /// one unit of work (a failure partway through deletes nothing). Fails
+    /// with [`AdminError::NotFound`] if the account doesn't exist, and
+    /// [`AdminError::FailedPrecondition`] if `input.actor_id` belongs to it.
     async fn delete_account(&self, input: DeleteAccount) -> Result<()>;
 
     /// Lists every plan an account can be on.

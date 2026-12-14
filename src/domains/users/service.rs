@@ -9,7 +9,7 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::domains::accounts::{
-    AccountsError, AccountsService, FetchAccountPlan, NewAccount, ReleaseSize, ReserveSize,
+    AccountsError, AccountsService, AddSize, FetchAccountPlan, NewAccount, ReleaseSize, ReserveSize,
 };
 use crate::domains::errors::{self, ErrorsService};
 use crate::domains::plans::{ADMIN_PLAN_ID, FREE_PLAN_ID};
@@ -26,8 +26,8 @@ use super::{
     AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
     FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
     FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted, RemoveFromTotalSize, Result,
-    RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
+    MarkUserDeleted, MoveToAccount, NewUser, RecoveryKey, RecoveryStarted, RemoveFromTotalSize,
+    Result, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole, StartChangePassword,
     StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User, UsersError, UsersPage,
     UsersService, UsersStats, storage_postgres::UsersStorage,
 };
@@ -309,11 +309,11 @@ impl UsersService for DefaultUsersService {
                 let (role, plan_id) = if is_admin {
                     (Role::Admin, ADMIN_PLAN_ID)
                 } else {
-                    (Role::User, FREE_PLAN_ID)
+                    (Role::AccountHolder, FREE_PLAN_ID)
                 };
 
                 // Every user belongs to an account, and a newly registered
-                // user always gets a fresh one with itself as principal. The
+                // user always gets a fresh one it holds, as principal. The
                 // account is created first since `users.account_id`
                 // references it, which is why the user's id is generated up
                 // front.
@@ -816,7 +816,9 @@ impl UsersService for DefaultUsersService {
                 // Whoever may have known the old password is logged out.
                 // That also frees every slot the user held towards its
                 // plan's session limit, so opening the new session below
-                // can't exceed it: plans allow a single user per account.
+                // only exceeds it if the account's other users (see
+                // `move_to_account`) fill it, which isn't checked here:
+                // recovering an account is never refused for its limit.
                 self.sessions
                     .revoke_all_for_user(RevokeUserSessions { user_id })
                     .await
@@ -892,6 +894,76 @@ impl UsersService for DefaultUsersService {
 
     async fn set_role(&self, input: SetRole) -> Result<()> {
         self.storage.set_role(input.user_id, input.role).await
+    }
+
+    async fn move_to_account(&self, input: MoveToAccount) -> Result<Uuid> {
+        let MoveToAccount {
+            user_id,
+            account_id,
+        } = input;
+
+        // The user's size leaves one account for the other along with the
+        // user itself, so neither account's total drifts from its users'.
+        self.transactor
+            .transaction(async {
+                let user = self
+                    .storage
+                    .fetch_by_id(user_id)
+                    .await?
+                    .ok_or(UsersError::NotFound)?;
+
+                // Into an existing account, as one of its users; out of any,
+                // into a new one it holds, like registration's (never on the
+                // admin plan: an admin is never moved).
+                let (account_id, role) = match account_id {
+                    Some(account_id) => (account_id, Role::AccountUser),
+                    None => {
+                        let account = self
+                            .accounts
+                            .create(NewAccount {
+                                principal_user_id: user_id,
+                                plan_id: FREE_PLAN_ID.to_string(),
+                            })
+                            .await
+                            .map_err(|err| {
+                                UsersError::Storage(format!(
+                                    "failed to create an account for user {user_id}: {err}"
+                                ))
+                            })?;
+                        (account.id(), Role::AccountHolder)
+                    }
+                };
+
+                let delta_bytes = user.total_size();
+                let previous_account_id = user.account_id();
+                self.accounts
+                    .release_size(ReleaseSize {
+                        account_id: previous_account_id,
+                        delta_bytes,
+                    })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to release user {user_id}'s {delta_bytes} bytes from account {previous_account_id}: {err}"
+                        ))
+                    })?;
+                // Already stored: kept even past the new plan's limit.
+                self.accounts
+                    .add_size(AddSize {
+                        account_id,
+                        delta_bytes,
+                    })
+                    .await
+                    .map_err(|err| {
+                        UsersError::Storage(format!(
+                            "failed to add user {user_id}'s {delta_bytes} bytes to account {account_id}: {err}"
+                        ))
+                    })?;
+
+                self.storage.set_account(user_id, account_id, role).await?;
+                Ok(account_id)
+            })
+            .await
     }
 
     async fn delete(&self, input: DeleteUser) -> Result<()> {
@@ -1421,7 +1493,7 @@ mod tests {
 
         let (role, plan) = register_under(bootstrap, "Root").await;
 
-        assert_eq!((role, plan.as_str()), (Role::User, FREE_PLAN_ID));
+        assert_eq!((role, plan.as_str()), (Role::AccountHolder, FREE_PLAN_ID));
     }
 
     #[tokio::test]
@@ -1429,7 +1501,7 @@ mod tests {
         // Not even the very first account: the user count isn't read.
         let (role, plan) = register_under(AdminBootstrap::Nobody, "first").await;
 
-        assert_eq!((role, plan.as_str()), (Role::User, FREE_PLAN_ID));
+        assert_eq!((role, plan.as_str()), (Role::AccountHolder, FREE_PLAN_ID));
     }
 
     #[tokio::test]
@@ -2390,7 +2462,7 @@ mod tests {
         let mut uuid_provider = MockUuidProvider::new();
         let mut opaque = MockOpaqueServer::new();
 
-        let user = FakeUser::new().with_role(Role::User).build();
+        let user = FakeUser::new().with_role(Role::AccountHolder).build();
         expect_successful_login(&mut storage, &mut uuid_provider, &mut opaque, &user);
         // No expectations on `accounts`/`sessions`: nothing is read, opened
         // or closed.
@@ -3552,6 +3624,209 @@ mod tests {
         .await
         .unwrap_err();
 
+        assert!(matches!(err, UsersError::Storage(_)));
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
+    }
+
+    /// Expects `user`'s size to leave its account for `account_id`, without
+    /// checking `account_id`'s plan (no `reserve_size`).
+    fn expect_size_moved(accounts: &mut MockAccountsService, user: &User, account_id: Uuid) {
+        accounts
+            .expect_release_size()
+            .with(eq(ReleaseSize {
+                account_id: user.account_id(),
+                delta_bytes: user.total_size(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+        accounts
+            .expect_add_size()
+            .with(eq(AddSize {
+                account_id,
+                delta_bytes: user.total_size(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+    }
+
+    #[tokio::test]
+    async fn move_to_account_makes_the_user_one_of_the_accounts_users_with_its_size() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new().with_total_size(4096).build();
+        let account_id = Uuid::now_v7();
+
+        // Mocks
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .with(eq(user.id()))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        expect_size_moved(&mut accounts, &user, account_id);
+        storage
+            .expect_set_account()
+            .with(eq(user.id()), eq(account_id), eq(Role::AccountUser))
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+
+        // Run
+        let moved_to = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            accounts,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
+        )
+        .move_to_account(MoveToAccount {
+            user_id: user.id(),
+            account_id: Some(account_id),
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(moved_to, account_id);
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn move_to_account_without_an_account_gives_the_user_a_free_account_it_holds() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new()
+            .with_role(Role::AccountUser)
+            .with_total_size(10)
+            .build();
+        let account = FakeAccount::new()
+            .with_principal_user_id(user.id())
+            .with_plan_id(FREE_PLAN_ID)
+            .build();
+
+        // Mocks
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        let created = account.clone();
+        accounts
+            .expect_create()
+            .with(eq(NewAccount {
+                principal_user_id: user.id(),
+                plan_id: FREE_PLAN_ID.to_string(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(created));
+        expect_size_moved(&mut accounts, &user, account.id());
+        storage
+            .expect_set_account()
+            .with(eq(user.id()), eq(account.id()), eq(Role::AccountHolder))
+            .times(1)
+            .return_once(|_, _, _| Ok(()));
+
+        // Run
+        let moved_to = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            accounts,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
+        )
+        .move_to_account(MoveToAccount {
+            user_id: user.id(),
+            account_id: None,
+        })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(moved_to, account.id());
+        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn move_to_account_rejects_an_unknown_user() {
+        // Init: nothing is created nor moved.
+        let mut storage = MockUsersStorage::new();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = service(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            MockAccountsService::new(),
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+        )
+        .move_to_account(MoveToAccount {
+            user_id: Uuid::now_v7(),
+            account_id: None,
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn move_to_account_rolls_the_size_back_if_the_user_cant_be_moved() {
+        // Init
+        let mut storage = MockUsersStorage::new();
+        let mut accounts = MockAccountsService::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let user = FakeUser::new().with_total_size(1).build();
+        let account_id = Uuid::now_v7();
+
+        // Mocks
+        let returned = user.clone();
+        storage
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+        expect_size_moved(&mut accounts, &user, account_id);
+        storage
+            .expect_set_account()
+            .times(1)
+            .return_once(|_, _, _| Err(UsersError::Storage("boom".to_string())));
+
+        // Run
+        let err = service_with_transactor(
+            storage,
+            MockUuidProvider::new(),
+            MockSessionsService::new(),
+            accounts,
+            MockClockProvider::new(),
+            MockOpaqueServer::new(),
+            transactor.clone(),
+        )
+        .move_to_account(MoveToAccount {
+            user_id: user.id(),
+            account_id: Some(account_id),
+        })
+        .await
+        .unwrap_err();
+
+        // Asserts
         assert!(matches!(err, UsersError::Storage(_)));
         assert_eq!((transactor.commits(), transactor.rollbacks()), (0, 1));
     }

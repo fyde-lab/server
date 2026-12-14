@@ -560,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn authorize_denies_a_non_admin_the_admin_api() {
         let session = FakeSession::new().build();
-        let users = user_with_role(&session, Role::User);
+        let users = user_with_role(&session, Role::AccountHolder);
 
         let err = authorize(&users, ADMIN_PATH, &session).await.unwrap_err();
 
