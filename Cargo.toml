@@ -10,6 +10,11 @@ async-trait = "0.1.92"
 http = "1.5.0"
 opaque-ke = { version = "4.0.1", features = ["argon2"] }
 prost = "0.14.4"
+# Reads scripts and icons from the script store (`tools::store`), over
+# rustls on `ring` (installed by `HttpStoreClient::new`): no default
+# features, which would bring `aws-lc-rs` (banned in deny.toml).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rand = { version = "0.8.5", features = ["getrandom"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 serde = { version = "1.0.228", features = ["derive"] }

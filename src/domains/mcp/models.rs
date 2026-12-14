@@ -15,7 +15,7 @@ use crate::domains::audit::AuditEvent;
 use crate::domains::clients::Client;
 use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
-    Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
+    Script, ScriptMetadata, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
 use crate::domains::stats::StatsSample;
@@ -694,11 +694,12 @@ pub struct ScriptSummaryOutput {
     pub uses_browser: bool,
 }
 
-impl From<&Script> for ScriptSummaryOutput {
-    fn from(script: &Script) -> Self {
+impl From<&ScriptMetadata> for ScriptSummaryOutput {
+    fn from(script: &ScriptMetadata) -> Self {
         Self {
             id: script.id().to_string(),
-            owner_user_id: script.user_id().to_string(),
+            // Owners live in the store, which doesn't serve them.
+            owner_user_id: String::new(),
             name: script.name().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
@@ -747,7 +748,7 @@ impl From<Script> for ScriptOutput {
     fn from(script: Script) -> Self {
         Self {
             enabled_by_count: None,
-            summary: (&script).into(),
+            summary: script.metadata().into(),
             description: script.description().to_string(),
             script: script.script().to_string(),
             allowed_domains: script.allowed_domains().to_vec(),

@@ -15,8 +15,8 @@ use proto::{
     icons_service_server::{IconsService as IconsServiceTrait, IconsServiceServer},
 };
 
-/// Builds the gRPC server for the icons API, which only reads icons: admins
-/// create them, through `admin.v1.AdminService`. `service` is the sole
+/// Builds the gRPC server for the icons API, which only reads icons: they're
+/// created in the store (`tools::store`). `service` is the sole
 /// dependency: authentication is handled once for every RPC, in every
 /// domain, by the `tools::auth::AuthLayer` middleware wired into the
 /// transport server in `lib.rs` — not here.
@@ -74,24 +74,18 @@ impl From<Icon> for proto::Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::icons::CreateIcon;
-    use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
+    use crate::domains::icons::DefaultIconsService;
     use crate::domains::sessions::{FakeSession, Session};
-    use crate::tools::clock::DefaultClockProvider;
-    use crate::tools::postgres::TestDatabase;
-    use crate::tools::transactor::PostgresTransactor;
-    use crate::tools::uuid::DefaultUuidProvider;
+    use crate::tools::store::MockStoreClient;
 
-    async fn grpc_service() -> (GrpcService, TestDatabase) {
-        let pool = TestDatabase::create().await.unwrap();
-        let service: Arc<dyn IconsService> = Arc::new(DefaultIconsService::new(
-            Arc::new(PostgresIconsStorage::new(pool.clone())),
-            Arc::new(DefaultUuidProvider),
-            Arc::new(DefaultClockProvider),
-            Arc::new(PostgresTransactor::new(pool.clone())),
-        ));
-
-        (GrpcService { service }, pool)
+    fn grpc_service(icon_id: Uuid, content: Vec<u8>) -> GrpcService {
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_icon()
+            .returning(move |id| Ok((id == icon_id).then(|| content.clone())));
+        GrpcService {
+            service: Arc::new(DefaultIconsService::new(Arc::new(store))),
+        }
     }
 
     fn fetch_request(session: &Session, id: &str) -> Request<FetchIconRequest> {
@@ -101,34 +95,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetches_a_created_icon() {
-        let (grpc, _pool) = grpc_service().await;
+    async fn fetches_an_icon_the_store_has() {
+        let icon_id = Uuid::now_v7();
+        let grpc = grpc_service(icon_id, vec![1, 2, 3]);
         let session = FakeSession::new().build();
 
-        let created: proto::Icon = grpc
-            .service
-            .create(CreateIcon {
-                content: vec![1, 2, 3],
-            })
-            .await
-            .unwrap()
-            .into();
         let fetched = grpc
-            .fetch_icon(fetch_request(&session, &created.id))
+            .fetch_icon(fetch_request(&session, &icon_id.to_string()))
             .await
             .unwrap()
             .into_inner()
             .icon
             .unwrap();
 
-        assert!(Uuid::parse_str(&created.id).is_ok());
-        assert_eq!(created.content, vec![1, 2, 3]);
-        assert_eq!(fetched, created);
+        assert_eq!(
+            fetched,
+            proto::Icon {
+                id: icon_id.to_string(),
+                content: vec![1, 2, 3],
+            }
+        );
     }
 
     #[tokio::test]
     async fn fetching_an_unknown_icon_returns_not_found() {
-        let (grpc, _pool) = grpc_service().await;
+        let grpc = grpc_service(Uuid::now_v7(), vec![1]);
         let session = FakeSession::new().build();
 
         let status = grpc
@@ -141,7 +132,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_icon_with_a_malformed_id_is_rejected() {
-        let (grpc, _pool) = grpc_service().await;
+        let grpc = grpc_service(Uuid::now_v7(), vec![1]);
         let session = FakeSession::new().build();
 
         let status = grpc
@@ -154,7 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetching_an_icon_without_a_session_fails_with_unauthenticated() {
-        let (grpc, _pool) = grpc_service().await;
+        let grpc = grpc_service(Uuid::now_v7(), vec![1]);
 
         let status = grpc
             .fetch_icon(Request::new(FetchIconRequest {

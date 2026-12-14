@@ -30,8 +30,9 @@ task lint-protos            # = cd protos && buf lint
   is made an admin, with `ADMIN_USER_LIMITS`; unset, no new user is: registration is open, so
   "first user is admin" would hand a fresh deployment to whoever registers first — that
   mode, `AdminBootstrap::FirstUser`, is only for `spawn_test_server`), `FYDE_MCP_ADDR`
-  (admin MCP server's address, default `0.0.0.0:40052`, `off` disables it). An invalid
-  `RUST_LOG`/`LOG_FORMAT`/`FYDE_MCP_ADDR` fails startup.
+  (admin MCP server's address, default `0.0.0.0:40052`, `off` disables it), `FYDE_STORE_URL`
+  (required: the script store's base URL, see **scripts / icons** below). An invalid
+  `RUST_LOG`/`LOG_FORMAT`/`FYDE_MCP_ADDR`/`FYDE_STORE_URL` fails startup.
 - Tests: unit tests are inline (`#[cfg(test)] mod tests`); the end-to-end suite is `tests/`
   (see Testing below).
   Storage and `grpc_handler.rs` tests create a throwaway, migrated database per test via
@@ -162,12 +163,12 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
   itself.
-  Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
-  enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
-  them through the `scripts`/`icons` services, after validating every field in
-  `admin/models.rs` (`ScriptContent`). An admin updates any script, whoever owns it.
-  `admin` lists users (with their limits; filters on role/username, sorts), scripts
-  (owner/type/visibility/name) and every session server-wide, reads one user with its
+  Scripts and icons are written in the store, never here: `AdminService`'s
+  `CreateScript`/`UpdateScript`/`SetScriptVisibility`/`DeleteScript`/`CreateIcon` are deprecated
+  and answer `FAILED_PRECONDITION` once their input validates (`admin/models.rs`'s
+  `ScriptContent`, still kept on the store's bounds). `admin` lists users (with their limits;
+  filters on role/username, sorts), the store's scripts (type/name; owners live in the store,
+  so an owner filter lists nothing) and every session server-wide, reads one user with its
   sessions and usage (`GetUser`: `enabled_scripts`, `open_sessions`), and sets a user's
   limits (`SetUserLimits`).
 - **audit** — the admin audit trail (`audit_events`), listed by `ListAuditEvents`. Recorded by
@@ -203,12 +204,17 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   id order (a stream drops one at or before the last it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
   given and releases their size (`users::remove_from_total_size`) in one unit of work: only
   clients can tell a dead entry (superseded, or about a deleted subject) from a live one.
-- **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
-  readable by any signed-in user, created only by admins (`admin.v1`'s `CreateIcon`).
-  Immutable once created, so clients cache them by id for good; `create` dedups by SHA-256 of
-  the content (same image → same id). Max 1 MiB. Not linked to any user: the table has no
-  creator column. `scripts` checks an `icon_id` exists (`IconsService::exists`) on
-  create/update.
+- **scripts / icons** — served from the script store (fyde-lab/store, `FYDE_STORE_URL`),
+  through `tools::store::StoreClient` (`HttpStoreClient`: its `/api/v1/` JSON, the listing
+  cached 30 s; `MockStoreClient`/`fake_store` in tests). The store is the source of truth: it
+  owns scripts, their versions, review and icons, and serves only each script's latest
+  approved version (all public). This server keeps only `user_scripts` (which user enabled
+  which store id, no foreign key since migration `0002`), so `enable` asks the store first
+  (outside the unit of work: never wait on the network holding the lock) and answers
+  `NotFound` for an id it doesn't serve; an enabled script the store dropped is left out of
+  `ListUserScripts` without shifting its pages. Listings page in memory over the store's
+  list. Icons are read-only here (`FetchIcon`), immutable, so clients cache them by id. The
+  old `scripts`/`icons` tables stay until `fyde-store import-from-server` has copied them.
 - **reports** (`reports.v1.ReportsService`) — `UploadReport` stores a report a client generated
   after running a script (a JSON object stored as sent, optional user note, device type, client
   id, script id + version, duration). Requires a session but is **never linked to a user**: the

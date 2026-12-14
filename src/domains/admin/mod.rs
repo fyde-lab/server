@@ -98,37 +98,31 @@ pub trait AdminService: Send + Sync {
     /// exist.
     async fn revoke_user_sessions(&self, input: RevokeUserSessions) -> Result<u64>;
 
-    /// Lists scripts, public or not, most recently updated first, a page
-    /// at a time, filtered as [`ListScripts`] says.
+    /// Lists the scripts the store serves, most recently updated first, a
+    /// page at a time, filtered as [`ListScripts`] says.
     async fn list_scripts(&self, input: ListScripts) -> Result<ScriptsPage>;
 
-    /// Fetches `input.script_id`, public or not, whoever owns it, with its
-    /// source and settings, and how many users have it enabled. Fails with
-    /// [`AdminError::NotFound`] if it doesn't exist.
+    /// Fetches `input.script_id` from the store, with its source and
+    /// settings, and how many users have it enabled. Fails with
+    /// [`AdminError::NotFound`] if the store serves no such script.
     async fn get_script(&self, input: GetScript) -> Result<ScriptDetails>;
 
-    /// Publishes or unpublishes `input.script_id`, whoever owns it. Fails
-    /// with [`AdminError::NotFound`] if it doesn't exist.
+    /// Deprecated: scripts are managed by the store (`tools::store`). Fails
+    /// with [`AdminError::InvalidInput`] if `input` is, and
+    /// [`AdminError::FailedPrecondition`] otherwise.
     async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()>;
 
-    /// Deletes `input.script_id`, whoever owns it. Fails with
-    /// [`AdminError::NotFound`] if it doesn't exist.
+    /// Deprecated, like [`Self::set_script_visibility`].
     async fn delete_script(&self, input: DeleteScript) -> Result<()>;
 
-    /// Creates a script owned by `input.actor_id`, at version 1. Fails with
-    /// [`AdminError::InvalidInput`] if a field is out of bounds, its type
-    /// unknown, or its icon doesn't exist.
+    /// Deprecated, like [`Self::set_script_visibility`].
     async fn create_script(&self, input: CreateScript) -> Result<Script>;
 
-    /// Replaces `input.script_id`'s content and metadata, whoever owns it,
-    /// incrementing its version. Fails with [`AdminError::NotFound`] if it
-    /// doesn't exist, and [`AdminError::InvalidInput`] like
-    /// [`Self::create_script`].
+    /// Deprecated, like [`Self::set_script_visibility`].
     async fn update_script(&self, input: UpdateScript) -> Result<Script>;
 
-    /// Stores `input.content` as an icon created by `input.actor_id`, or
-    /// returns the existing icon with the very same content. Fails with
-    /// [`AdminError::InvalidInput`] if the content is empty or too large.
+    /// Deprecated, like [`Self::set_script_visibility`]: icons are created
+    /// in the store too.
     async fn create_icon(&self, input: CreateIcon) -> Result<Icon>;
 
     /// Lists a page of the reports clients uploaded, most recently uploaded

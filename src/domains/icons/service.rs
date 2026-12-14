@@ -1,307 +1,100 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sha2::{Digest, Sha256};
-use validator::{Validate, ValidationErrors};
 
-use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
+use crate::tools::store::StoreClient;
 
-use super::storage_postgres::IconsStorage;
-use super::{CheckIconExists, CreateIcon, FetchIcon, Icon, IconsError, IconsService, Result};
+use super::{FetchIcon, Icon, IconsError, IconsService, Result};
 
-fn invalid_input(errors: ValidationErrors) -> IconsError {
-    IconsError::InvalidInput(errors.to_string())
-}
-
-/// Hex-encoded SHA-256 digest of an icon's content, which identifies
-/// identical images (see [`Icon::checksum`]'s doc comment).
-fn compute_checksum(content: &[u8]) -> String {
-    Sha256::digest(content)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// The default [`IconsService`] implementation: generates an icon's id and
-/// checksum, and reuses an existing icon with the same content rather than
-/// storing a copy, delegating persistence to an injected [`IconsStorage`]
-/// (inside an injected [`Transactor`] where several storage calls must be
-/// atomic).
+/// The default [`IconsService`] implementation, reading icons from the
+/// injected [`StoreClient`].
 pub struct DefaultIconsService {
-    storage: Arc<dyn IconsStorage>,
-    uuid_provider: Arc<dyn UuidProvider>,
-    clock_provider: Arc<dyn ClockProvider>,
-    transactor: Arc<dyn Transactor>,
+    store: Arc<dyn StoreClient>,
 }
 
 impl DefaultIconsService {
-    pub fn new(
-        storage: Arc<dyn IconsStorage>,
-        uuid_provider: Arc<dyn UuidProvider>,
-        clock_provider: Arc<dyn ClockProvider>,
-        transactor: Arc<dyn Transactor>,
-    ) -> Self {
-        Self {
-            storage,
-            uuid_provider,
-            clock_provider,
-            transactor,
-        }
+    pub fn new(store: Arc<dyn StoreClient>) -> Self {
+        Self { store }
     }
 }
 
 #[async_trait]
 impl IconsService for DefaultIconsService {
-    async fn create(&self, input: CreateIcon) -> Result<Icon> {
-        input.validate().map_err(invalid_input)?;
-        let CreateIcon { content } = input;
-        let checksum = compute_checksum(&content);
-
-        // Look-up and insert in one unit of work, so two concurrent calls
-        // with the same content can't both insert it.
-        self.transactor
-            .transaction(async {
-                if let Some(existing) = self.storage.fetch_by_checksum(&checksum).await? {
-                    return Ok(existing);
-                }
-
-                let icon = Icon {
-                    id: self.uuid_provider.generate(),
-                    content,
-                    checksum,
-                    created_at: self.clock_provider.now(),
-                };
-                self.storage.insert(&icon).await?;
-                Ok(icon)
-            })
-            .await
-    }
-
     async fn fetch(&self, input: FetchIcon) -> Result<Icon> {
         let FetchIcon { icon_id } = input;
 
-        self.storage
-            .fetch_by_id(icon_id)
+        let content = self
+            .store
+            .fetch_icon(icon_id)
             .await?
-            .ok_or(IconsError::NotFound)
-    }
-
-    async fn exists(&self, input: CheckIconExists) -> Result<bool> {
-        let CheckIconExists { icon_id } = input;
-
-        self.storage.exists(icon_id).await
+            .ok_or(IconsError::NotFound)?;
+        Ok(Icon {
+            id: icon_id,
+            content,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::icons::FakeIcon;
-    use crate::domains::icons::storage_postgres::MockIconsStorage;
-    use crate::tools::clock::MockClockProvider;
-    use crate::tools::transactor::FakeTransactor;
-    use crate::tools::uuid::MockUuidProvider;
+    use crate::tools::store::{MockStoreClient, StoreError};
     use mockall::predicate::*;
     use uuid::Uuid;
 
-    fn service(
-        storage: MockIconsStorage,
-        uuid_provider: MockUuidProvider,
-        clock_provider: MockClockProvider,
-        transactor: Arc<FakeTransactor>,
-    ) -> DefaultIconsService {
-        DefaultIconsService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            transactor,
-        )
-    }
-
     #[tokio::test]
-    async fn creates_an_icon_with_a_new_id_and_the_contents_checksum() {
-        // Init
-        let mut storage = MockIconsStorage::new();
-        let mut uuid_provider = MockUuidProvider::new();
-        let mut clock_provider = MockClockProvider::new();
-        let transactor = Arc::new(FakeTransactor::new());
-
-        // Variables
-        let id = Uuid::now_v7();
-        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let content = b"hello".to_vec();
-        // SHA-256 of "hello".
-        let checksum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        let expected = FakeIcon::new()
-            .with_id(id)
-            .with_content(content.clone())
-            .with_checksum(checksum)
-            .with_created_at(now)
-            .build();
-
-        // Mocks
-        storage
-            .expect_fetch_by_checksum()
-            .with(eq(checksum))
+    async fn fetches_an_icon_from_the_store() {
+        let icon_id = Uuid::now_v7();
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_icon()
+            .with(eq(icon_id))
             .times(1)
-            .return_once(|_| Ok(None));
-        uuid_provider.expect_generate().times(1).return_const(id);
-        clock_provider.expect_now().times(1).return_const(now);
-        let inserted = expected.clone();
-        storage
-            .expect_insert()
-            .withf(move |icon| *icon == inserted)
-            .times(1)
-            .return_once(|_| Ok(()));
+            .return_once(|_| Ok(Some(vec![1, 2, 3])));
 
-        // Run
-        let icon = service(storage, uuid_provider, clock_provider, transactor.clone())
-            .create(CreateIcon { content })
+        let icon = DefaultIconsService::new(Arc::new(store))
+            .fetch(FetchIcon { icon_id })
             .await
             .unwrap();
 
-        // Asserts
-        assert_eq!(icon, expected);
-        assert_eq!(transactor.commits(), 1);
+        assert_eq!(
+            icon,
+            Icon {
+                id: icon_id,
+                content: vec![1, 2, 3],
+            }
+        );
     }
 
     #[tokio::test]
-    async fn creating_an_icon_with_existing_content_returns_the_existing_icon() {
-        // Init
-        let mut storage = MockIconsStorage::new();
-        let transactor = Arc::new(FakeTransactor::new());
+    async fn fetching_an_icon_the_store_doesnt_have_fails_with_not_found() {
+        let mut store = MockStoreClient::new();
+        store.expect_fetch_icon().return_once(|_| Ok(None));
 
-        // Variables
-        let existing = FakeIcon::new().with_content(b"hello".to_vec()).build();
+        let err = DefaultIconsService::new(Arc::new(store))
+            .fetch(FetchIcon {
+                icon_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
 
-        // Mocks
-        let returned = existing.clone();
-        storage
-            .expect_fetch_by_checksum()
-            .times(1)
-            .return_once(move |_| Ok(Some(returned)));
-        storage.expect_insert().never();
-
-        // Run
-        let icon = service(
-            storage,
-            MockUuidProvider::new(),
-            MockClockProvider::new(),
-            transactor,
-        )
-        .create(CreateIcon {
-            content: b"hello".to_vec(),
-        })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(icon, existing);
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_content_before_touching_storage() {
-        // Run
-        let err = service(
-            MockIconsStorage::new(),
-            MockUuidProvider::new(),
-            MockClockProvider::new(),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(CreateIcon { content: vec![] })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, IconsError::InvalidInput(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn fetches_an_icon() {
-        // Init
-        let mut storage = MockIconsStorage::new();
-
-        // Variables
-        let icon = FakeIcon::new().build();
-
-        // Mocks
-        let returned = icon.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(icon.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned)));
-
-        // Run
-        let fetched = service(
-            storage,
-            MockUuidProvider::new(),
-            MockClockProvider::new(),
-            Arc::new(FakeTransactor::new()),
-        )
-        .fetch(FetchIcon { icon_id: icon.id() })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(fetched, icon);
-    }
-
-    #[tokio::test]
-    async fn fetching_an_unknown_icon_fails_with_not_found() {
-        // Init
-        let mut storage = MockIconsStorage::new();
-
-        // Mocks
-        storage
-            .expect_fetch_by_id()
-            .times(1)
-            .return_once(|_| Ok(None));
-
-        // Run
-        let err = service(
-            storage,
-            MockUuidProvider::new(),
-            MockClockProvider::new(),
-            Arc::new(FakeTransactor::new()),
-        )
-        .fetch(FetchIcon {
-            icon_id: Uuid::now_v7(),
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
         assert!(matches!(err, IconsError::NotFound), "{err:?}");
     }
 
     #[tokio::test]
-    async fn tells_whether_an_icon_exists() {
-        // Init
-        let mut storage = MockIconsStorage::new();
+    async fn a_store_failure_is_a_storage_error() {
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_icon()
+            .return_once(|_| Err(StoreError("unreachable".to_string())));
 
-        // Variables
-        let icon_id = Uuid::now_v7();
+        let err = DefaultIconsService::new(Arc::new(store))
+            .fetch(FetchIcon {
+                icon_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
 
-        // Mocks
-        storage
-            .expect_exists()
-            .with(eq(icon_id))
-            .times(1)
-            .return_once(|_| Ok(true));
-
-        // Run
-        let exists = service(
-            storage,
-            MockUuidProvider::new(),
-            MockClockProvider::new(),
-            Arc::new(FakeTransactor::new()),
-        )
-        .exists(CheckIconExists { icon_id })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert!(exists);
+        assert!(matches!(err, IconsError::Storage(_)), "{err:?}");
     }
 }

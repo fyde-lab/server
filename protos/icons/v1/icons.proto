@@ -8,9 +8,9 @@ package icons.v1;
 // icon never changes once created: an entity switching to another image
 // points at another icon.
 //
-// Icons are stored in clear and readable by every signed-in user, like the
-// public scripts that show them. Only admins create them, through
-// `admin.v1.AdminService`'s CreateIcon.
+// Icons are readable by every signed-in user, like the public scripts that
+// show them. They're created in the script store (fyde-lab/store), which
+// this server reads them from.
 service IconsService {
   // Fetches the icon matching `id`. Fails with NOT_FOUND if it doesn't
   // exist.

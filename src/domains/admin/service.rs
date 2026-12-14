@@ -5,11 +5,9 @@ use validator::{Validate, ValidationErrors};
 
 use crate::domains::audit::{self, AuditEventsPage, AuditService};
 use crate::domains::changelog;
-use crate::domains::icons::{self, Icon, IconsError, IconsService};
+use crate::domains::icons::Icon;
 use crate::domains::reports::{self, ReportsError, ReportsPage, ReportsService, StoredReport};
-use crate::domains::scripts::{
-    self, Script, ScriptSettings, ScriptsError, ScriptsPage, ScriptsService,
-};
+use crate::domains::scripts::{self, Script, ScriptsPage, ScriptsService};
 use crate::domains::sessions::{self, SessionsError, SessionsPage, SessionsService};
 use crate::domains::stats::{self, StatsSample, StatsService};
 use crate::domains::user_deletion::{self, UserDeletionError, UserDeletionService};
@@ -19,8 +17,8 @@ use crate::tools::transactor::Transactor;
 use super::{
     AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
     GetScript, GetStatsHistory, GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions,
-    ListUsers, Result, RevokeSession, RevokeUserSessions, ScriptContent, ScriptDetails,
-    SetScriptVisibility, SetUserLimits, SetUserRole, Stats, UpdateScript, UserDetails, UsersPage,
+    ListUsers, Result, RevokeSession, RevokeUserSessions, ScriptDetails, SetScriptVisibility,
+    SetUserLimits, SetUserRole, Stats, UpdateScript, UserDetails, UsersPage,
 };
 
 fn invalid_input(errors: ValidationErrors) -> AdminError {
@@ -43,12 +41,13 @@ fn script_not_found() -> AdminError {
     AdminError::NotFound("script not found".to_string())
 }
 
-/// Splits a validated [`ScriptContent`] into what `scripts` stores.
-fn into_settings(content: &mut ScriptContent) -> ScriptSettings {
-    ScriptSettings {
-        parameters: std::mem::take(&mut content.parameters),
-        allowed_domains: std::mem::take(&mut content.allowed_domains),
-    }
+/// What every script and icon write answers, once its input is valid:
+/// scripts and icons are written and reviewed in the store
+/// (`tools::store`), which this server only reads.
+fn managed_by_the_store() -> AdminError {
+    AdminError::FailedPrecondition(
+        "scripts and icons are managed by the script store: publish them there".to_string(),
+    )
 }
 
 /// The default [`AdminService`] implementation: validates each request and
@@ -60,7 +59,6 @@ pub struct DefaultAdminService {
     users: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
     scripts: Arc<dyn ScriptsService>,
-    icons: Arc<dyn IconsService>,
     changelog: Arc<dyn changelog::Service>,
     reports: Arc<dyn ReportsService>,
     user_deletion: Arc<dyn UserDeletionService>,
@@ -75,7 +73,6 @@ impl DefaultAdminService {
         users: Arc<dyn UsersService>,
         sessions: Arc<dyn SessionsService>,
         scripts: Arc<dyn ScriptsService>,
-        icons: Arc<dyn IconsService>,
         changelog: Arc<dyn changelog::Service>,
         reports: Arc<dyn ReportsService>,
         user_deletion: Arc<dyn UserDeletionService>,
@@ -87,7 +84,6 @@ impl DefaultAdminService {
             users,
             sessions,
             scripts,
-            icons,
             changelog,
             reports,
             user_deletion,
@@ -372,106 +368,27 @@ impl AdminService for DefaultAdminService {
 
     async fn set_script_visibility(&self, input: SetScriptVisibility) -> Result<()> {
         input.validate().map_err(invalid_input)?;
-        let SetScriptVisibility {
-            script_id,
-            is_public,
-        } = input;
-
-        self.scripts
-            .set_public(scripts::SetScriptVisibility {
-                script_id,
-                is_public,
-            })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::NotFound => script_not_found(),
-                err => AdminError::Storage(format!(
-                    "failed to set the visibility of script {script_id}: {err}"
-                )),
-            })
+        Err(managed_by_the_store())
     }
 
     async fn delete_script(&self, input: DeleteScript) -> Result<()> {
         input.validate().map_err(invalid_input)?;
-        let DeleteScript { script_id } = input;
-
-        self.scripts
-            .delete(scripts::DeleteScript { script_id })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::NotFound => script_not_found(),
-                err => AdminError::Storage(format!("failed to delete script {script_id}: {err}")),
-            })
+        Err(managed_by_the_store())
     }
 
     async fn create_script(&self, input: CreateScript) -> Result<Script> {
         input.validate().map_err(invalid_input)?;
-        let CreateScript {
-            actor_id,
-            mut content,
-        } = input;
-        let settings = into_settings(&mut content);
-
-        self.scripts
-            .create(scripts::NewScript {
-                user_id: actor_id,
-                name: content.name,
-                description: content.description,
-                short_description: content.short_description,
-                is_public: content.is_public,
-                icon_id: content.icon_id,
-                script: content.script,
-                settings,
-                r#type: content.script_type,
-                uses_browser: content.uses_browser,
-            })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::InvalidInput(message) => AdminError::InvalidInput(message),
-                err => AdminError::Storage(format!("failed to create script: {err}")),
-            })
+        Err(managed_by_the_store())
     }
 
     async fn update_script(&self, input: UpdateScript) -> Result<Script> {
         input.validate().map_err(invalid_input)?;
-        let UpdateScript {
-            script_id,
-            mut content,
-        } = input;
-        let settings = into_settings(&mut content);
-
-        self.scripts
-            .update(scripts::UpdateScript {
-                id: script_id,
-                name: content.name,
-                description: content.description,
-                short_description: content.short_description,
-                is_public: content.is_public,
-                icon_id: content.icon_id,
-                script: content.script,
-                settings,
-                r#type: content.script_type,
-                uses_browser: content.uses_browser,
-            })
-            .await
-            .map_err(|err| match err {
-                ScriptsError::NotFound => script_not_found(),
-                ScriptsError::InvalidInput(message) => AdminError::InvalidInput(message),
-                err => AdminError::Storage(format!("failed to update script {script_id}: {err}")),
-            })
+        Err(managed_by_the_store())
     }
 
     async fn create_icon(&self, input: CreateIcon) -> Result<Icon> {
         input.validate().map_err(invalid_input)?;
-        let CreateIcon { content } = input;
-
-        self.icons
-            .create(icons::CreateIcon { content })
-            .await
-            .map_err(|err| match err {
-                IconsError::InvalidInput(message) => AdminError::InvalidInput(message),
-                err => AdminError::Storage(format!("failed to create icon: {err}")),
-            })
+        Err(managed_by_the_store())
     }
 
     async fn list_reports(&self, input: ListReports) -> Result<ReportsPage> {
@@ -575,11 +492,13 @@ impl AdminService for DefaultAdminService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::admin::ScriptContent;
     use crate::domains::audit::{FakeAuditEvent, MockAuditService};
     use crate::domains::changelog::MockService as MockChangelogService;
-    use crate::domains::icons::{FakeIcon, MockIconsService};
     use crate::domains::reports::{DeviceType, FakeReportSummary, MockReportsService};
-    use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
+    use crate::domains::scripts::{
+        FakeScript, FakeScriptMetadata, MockScriptsService, ScriptsStats,
+    };
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::stats::MockStatsService;
     use crate::domains::user_deletion::MockUserDeletionService;
@@ -595,7 +514,6 @@ mod tests {
         users: MockUsersService,
         sessions: MockSessionsService,
         scripts: MockScriptsService,
-        icons: MockIconsService,
         changelog: MockChangelogService,
         reports: MockReportsService,
         user_deletion: MockUserDeletionService,
@@ -609,7 +527,6 @@ mod tests {
                 users: MockUsersService::new(),
                 sessions: MockSessionsService::new(),
                 scripts: MockScriptsService::new(),
-                icons: MockIconsService::new(),
                 changelog: MockChangelogService::new(),
                 reports: MockReportsService::new(),
                 user_deletion: MockUserDeletionService::new(),
@@ -623,7 +540,6 @@ mod tests {
                 Arc::new(self.users),
                 Arc::new(self.sessions),
                 Arc::new(self.scripts),
-                Arc::new(self.icons),
                 Arc::new(self.changelog),
                 Arc::new(self.reports),
                 Arc::new(self.user_deletion),
@@ -1339,7 +1255,7 @@ mod tests {
         let mut mocks = Mocks::new();
 
         // Variables
-        let scripts = vec![FakeScript::new().build()];
+        let scripts = vec![FakeScriptMetadata::new().build()];
 
         // Mocks
         let returned = scripts.clone();
@@ -1375,12 +1291,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gets_any_script_with_its_source() {
+    async fn gets_a_script_with_its_source() {
         // Init
         let mut mocks = Mocks::new();
 
         // Variables
-        let script = FakeScript::new().with_is_public(false).build();
+        let script = FakeScript::new().build();
         let script_id = script.id();
 
         // Mocks
@@ -1451,59 +1367,6 @@ mod tests {
         assert!(matches!(err, AdminError::InvalidInput(_)));
     }
 
-    #[tokio::test]
-    async fn sets_a_scripts_visibility() {
-        // Init
-        let mut mocks = Mocks::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        mocks
-            .scripts
-            .expect_set_public()
-            .with(eq(scripts::SetScriptVisibility {
-                script_id,
-                is_public: false,
-            }))
-            .times(1)
-            .return_once(|_| Ok(()));
-
-        // Run
-        mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .set_script_visibility(SetScriptVisibility {
-                script_id,
-                is_public: false,
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn deleting_an_unknown_script_fails_with_not_found() {
-        // Init
-        let mut mocks = Mocks::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        mocks
-            .scripts
-            .expect_delete()
-            .with(eq(scripts::DeleteScript { script_id }))
-            .times(1)
-            .return_once(|_| Err(ScriptsError::NotFound));
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .delete_script(DeleteScript { script_id })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::NotFound(_)));
-    }
-
     fn content() -> ScriptContent {
         ScriptContent {
             name: "Ameli".to_string(),
@@ -1529,314 +1392,66 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn creates_a_script_owned_by_the_calling_admin() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Variables
-        let actor_id = Uuid::now_v7();
-        let content = content();
-        let created = FakeScript::new().with_user_id(actor_id).build();
-
-        // Mocks
-        let expected = scripts::NewScript {
-            user_id: actor_id,
-            name: content.name.clone(),
-            description: content.description.clone(),
-            short_description: content.short_description.clone(),
-            is_public: true,
-            icon_id: content.icon_id,
-            script: content.script.clone(),
-            settings: ScriptSettings {
-                parameters: content.parameters.clone(),
-                allowed_domains: content.allowed_domains.clone(),
-            },
-            r#type: "scraper".to_string(),
-            uses_browser: true,
-        };
-        let returned = created.clone();
-        mocks
-            .scripts
-            .expect_create()
-            .with(eq(expected))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let script = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .create_script(CreateScript { actor_id, content })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(script, created);
+    fn assert_managed_by_the_store(result: Result<impl std::fmt::Debug>) {
+        let err = result.unwrap_err();
+        assert!(matches!(err, AdminError::FailedPrecondition(_)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn create_script_rejects_out_of_bounds_content_before_storing_anything() {
-        let cases: [fn(&mut ScriptContent); 15] = [
-            |c| c.name = String::new(),
-            |c| c.name = "a".repeat(129),
-            |c| c.short_description = "a".repeat(257),
-            |c| c.script = String::new(),
-            |c| c.script = "a".repeat(1024 * 1024 + 1),
-            |c| c.allowed_domains = vec![String::new()],
-            |c| c.allowed_domains = vec!["a.fr".to_string(); 65],
-            |c| {
-                c.parameters
-                    .get_mut("username")
-                    .expect("content() has a username parameter")
-                    .label = String::new()
-            },
-            |c| choices(c, &["email", "sms"]).parameter_type = scripts::ScriptParameterType::Number,
-            |c| {
-                choices(c, &[]).choices = (0..33)
-                    .map(|i| choice(&format!("value-{i}"), "Label"))
-                    .collect()
-            },
-            |c| choices(c, &["email"]).choices.push(choice("", "Vide")),
-            |c| {
-                choices(c, &["email"])
-                    .choices
-                    .push(choice(&"a".repeat(129), "Long"))
-            },
-            |c| choices(c, &["email"]).choices.push(choice("sms", "")),
-            |c| {
-                choices(c, &["email"])
-                    .choices
-                    .push(choice("sms", &"a".repeat(129)))
-            },
-            |c| {
-                choices(c, &["email", "sms", "email"]);
-            },
-        ];
+    async fn script_and_icon_writes_are_refused_for_the_store() {
+        // No expectation on any mock: nothing is written anywhere.
+        let service = Mocks::new().service(Arc::new(FakeTransactor::new()));
+        let script_id = Uuid::now_v7();
 
-        for change in cases {
-            let mut content = content();
-            change(&mut content);
-
-            // No `expect_create()`: nothing must be stored.
-            let err = Mocks::new()
-                .service(Arc::new(FakeTransactor::new()))
+        assert_managed_by_the_store(
+            service
+                .set_script_visibility(SetScriptVisibility {
+                    script_id,
+                    is_public: false,
+                })
+                .await,
+        );
+        assert_managed_by_the_store(service.delete_script(DeleteScript { script_id }).await);
+        assert_managed_by_the_store(
+            service
                 .create_script(CreateScript {
                     actor_id: Uuid::now_v7(),
-                    content,
+                    content: content(),
                 })
-                .await
-                .unwrap_err();
-
-            assert!(matches!(err, AdminError::InvalidInput(_)), "{err:?}");
-        }
-    }
-
-    fn choice(value: &str, label: &str) -> scripts::ScriptParameterChoice {
-        scripts::ScriptParameterChoice {
-            value: value.to_string(),
-            label: label.to_string(),
-        }
-    }
-
-    /// Gives [`content`]'s username parameter one choice per value (its
-    /// label the value uppercased), returning the parameter for further
-    /// changes.
-    fn choices<'a>(
-        content: &'a mut ScriptContent,
-        values: &[&str],
-    ) -> &'a mut scripts::ScriptParameter {
-        let parameter = content
-            .parameters
-            .get_mut("username")
-            .expect("content() has a username parameter");
-        parameter.choices = values
-            .iter()
-            .map(|value| choice(value, &value.to_uppercase()))
-            .collect();
-        parameter
+                .await,
+        );
+        assert_managed_by_the_store(
+            service
+                .update_script(UpdateScript {
+                    script_id,
+                    content: content(),
+                })
+                .await,
+        );
+        assert_managed_by_the_store(
+            service
+                .create_icon(CreateIcon {
+                    content: vec![1, 2, 3],
+                })
+                .await,
+        );
     }
 
     #[tokio::test]
-    async fn creates_a_script_whose_string_parameter_has_choices() {
-        // Init
-        let mut mocks = Mocks::new();
+    async fn script_writes_still_reject_invalid_input_first() {
+        let service = Mocks::new().service(Arc::new(FakeTransactor::new()));
+        let mut empty_name = content();
+        empty_name.name = String::new();
 
-        // Variables
-        let mut content = content();
-        choices(&mut content, &["email", "sms"]).choices[1].label = "a".repeat(128);
-        let parameters = content.parameters.clone();
-
-        // Mocks
-        mocks
-            .scripts
-            .expect_create()
-            .withf(move |new| new.settings.parameters == parameters)
-            .times(1)
-            .return_once(|_| Ok(FakeScript::new().build()));
-
-        // Run
-        mocks
-            .service(Arc::new(FakeTransactor::new()))
+        let script = service
             .create_script(CreateScript {
                 actor_id: Uuid::now_v7(),
-                content,
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn create_script_reports_an_unknown_icon_as_invalid_input() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Mocks
-        mocks
-            .scripts
-            .expect_create()
-            .times(1)
-            .return_once(|_| Err(ScriptsError::InvalidInput("unknown icon".to_string())));
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .create_script(CreateScript {
-                actor_id: Uuid::now_v7(),
-                content: content(),
+                content: empty_name,
             })
             .await
             .unwrap_err();
 
-        // Asserts
-        assert!(matches!(err, AdminError::InvalidInput(_)));
-    }
-
-    #[tokio::test]
-    async fn updates_any_script() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Variables
-        let script_id = Uuid::now_v7();
-        let content = content();
-        let updated = FakeScript::new().with_id(script_id).build();
-
-        // Mocks
-        let expected = scripts::UpdateScript {
-            id: script_id,
-            name: content.name.clone(),
-            description: content.description.clone(),
-            short_description: content.short_description.clone(),
-            is_public: true,
-            icon_id: content.icon_id,
-            script: content.script.clone(),
-            settings: ScriptSettings {
-                parameters: content.parameters.clone(),
-                allowed_domains: content.allowed_domains.clone(),
-            },
-            r#type: "scraper".to_string(),
-            uses_browser: true,
-        };
-        let returned = updated.clone();
-        mocks
-            .scripts
-            .expect_update()
-            .with(eq(expected))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let script = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .update_script(UpdateScript { script_id, content })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(script, updated);
-    }
-
-    #[tokio::test]
-    async fn updating_an_unknown_script_fails_with_not_found() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Mocks
-        mocks
-            .scripts
-            .expect_update()
-            .times(1)
-            .return_once(|_| Err(ScriptsError::NotFound));
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .update_script(UpdateScript {
-                script_id: Uuid::now_v7(),
-                content: content(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::NotFound(_)));
-    }
-
-    #[tokio::test]
-    async fn creates_an_icon() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Variables
-        let icon = FakeIcon::new().with_content(vec![1, 2, 3]).build();
-
-        // Mocks
-        let returned = icon.clone();
-        mocks
-            .icons
-            .expect_create()
-            .with(eq(icons::CreateIcon {
-                content: vec![1, 2, 3],
-            }))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let created = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .create_icon(CreateIcon {
-                content: vec![1, 2, 3],
-            })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(created, icon);
-    }
-
-    #[tokio::test]
-    async fn create_icon_reports_rejected_content_as_invalid_input() {
-        // Init
-        let mut mocks = Mocks::new();
-
-        // Mocks
-        mocks
-            .icons
-            .expect_create()
-            .times(1)
-            .return_once(|_| Err(IconsError::InvalidInput("content: length".to_string())));
-
-        // Run
-        let err = mocks
-            .service(Arc::new(FakeTransactor::new()))
-            .create_icon(CreateIcon {
-                content: Vec::new(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, AdminError::InvalidInput(_)));
+        assert!(matches!(script, AdminError::InvalidInput(_)), "{script:?}");
     }
 
     #[tokio::test]

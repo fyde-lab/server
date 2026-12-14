@@ -215,6 +215,7 @@ async fn require_admin(
 mod tests {
     use super::*;
     use crate::tools::postgres::TestDatabase;
+    use crate::tools::store::{StoreScript, fake_store, fake_store_script};
     use rmcp::ServiceExt;
     use rmcp::model::{CallToolRequestParams, CallToolResult};
     use rmcp::service::RunningService;
@@ -225,6 +226,11 @@ mod tests {
 
     /// Starts a server with its MCP endpoint, returning that endpoint's URL.
     async fn start_server() -> (String, TestDatabase) {
+        start_server_with(Vec::new()).await
+    }
+
+    /// [`start_server`], its store serving `scripts`.
+    async fn start_server_with(scripts: Vec<StoreScript>) -> (String, TestDatabase) {
         // rmcp's client and reqwest use rustls, built without a default
         // provider here (fyde-sdk picks `ring` and installs it the same way).
         #[allow(
@@ -243,6 +249,7 @@ mod tests {
                 grpc,
                 Some(mcp),
                 pool,
+                Arc::new(fake_store(scripts)),
                 crate::domains::users::AdminBootstrap::Nobody,
                 crate::ServerLimits::default(),
             )
@@ -707,64 +714,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_creates_reads_and_updates_a_script() {
-        let (url, database) = start_server().await;
-        let (admin_id, token) = insert_user(&database, "root", "admin").await;
+    async fn an_admin_reads_a_script_from_the_store_but_cant_write_one() {
+        let served = fake_store_script("Impots", 1_700_000_000);
+        let script_id = served.id.to_string();
+        let (url, database) = start_server_with(vec![served]).await;
+        let (_, token) = insert_user(&database, "root", "admin").await;
         let client = connect(&url, &token).await;
         let content = json!({
             "name": "Impots",
             "script": "return 1",
             "type": "scraper",
-            "allowed_domains": ["impots.gouv.fr"],
-            "parameters": {
-                "method": {
-                    "label": "Méthode",
-                    "choices": [{ "value": "sms", "label": "SMS" }],
-                },
-            },
         });
 
-        let created = output(call(&client, "create_script", json!({ "content": content })).await);
-        assert_eq!(created["owner_user_id"], admin_id.to_string());
-        assert_eq!(created["version"], 1);
-        let script_id = created["id"].as_str().unwrap().to_string();
-
-        let mut updated_content = content.clone();
-        updated_content["script"] = json!("return 2");
-        let updated = output(
+        let fetched = output(call(&client, "get_script", json!({ "script_id": script_id })).await);
+        let listed = output(call(&client, "list_scripts", json!({})).await);
+        let created =
+            error_message(call(&client, "create_script", json!({ "content": content })).await);
+        let updated = error_message(
             call(
                 &client,
                 "update_script",
-                json!({ "script_id": script_id, "content": updated_content }),
+                json!({ "script_id": script_id, "content": content }),
             )
             .await,
         );
-        assert_eq!(updated["version"], 2);
 
-        // Its creation is audited with the new script's id, as over gRPC.
-        let page = output(
-            call(
-                &client,
-                "list_audit_events",
-                json!({ "target_id": script_id }),
-            )
-            .await,
-        );
-        let methods: Vec<_> = page["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|event| event["method"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(methods, ["mcp/update_script", "mcp/create_script"]);
-
-        let fetched = output(call(&client, "get_script", json!({ "script_id": script_id })).await);
-        assert_eq!(fetched["script"], "return 2");
+        assert_eq!(fetched["script"], crate::tools::store::FAKE_SOURCE);
         assert_eq!(fetched["type"], "scraper");
-        assert_eq!(
-            fetched["parameters"]["method"]["choices"][0]["value"],
-            "sms"
-        );
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["scripts"][0]["id"], script_id);
+        assert!(created.contains("script store"), "{created}");
+        assert!(updated.contains("script store"), "{updated}");
     }
 
     fn headers(authorization: &str) -> HeaderMap {

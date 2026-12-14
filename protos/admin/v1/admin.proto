@@ -59,32 +59,39 @@ service AdminService {
   // with NOT_FOUND if the user doesn't exist.
   rpc RevokeUserSessions(RevokeUserSessionsRequest) returns (RevokeUserSessionsResponse);
 
-  // Lists every script, public or not, most recently updated first.
+  // Lists the scripts the script store serves (fyde-lab/store, every one
+  // approved and public), most recently updated first. Owners live in the
+  // store: `Script.owner_user_id` is empty, and filtering on an owner lists
+  // nothing.
   rpc ListScripts(ListScriptsRequest) returns (ListScriptsResponse);
 
-  // Publishes or unpublishes a script, whoever owns it, without changing
-  // its version. Fails with NOT_FOUND if it doesn't exist.
-  rpc SetScriptVisibility(SetScriptVisibilityRequest) returns (SetScriptVisibilityResponse);
+  // Deprecated: scripts are published and reviewed in the script store.
+  // Fails with INVALID_ARGUMENT if the request is malformed, and
+  // FAILED_PRECONDITION otherwise.
+  rpc SetScriptVisibility(SetScriptVisibilityRequest) returns (SetScriptVisibilityResponse) {
+    option deprecated = true;
+  }
 
-  // Deletes a script, whoever owns it, disabling it for every user that had
-  // it enabled. Fails with NOT_FOUND if it doesn't exist.
-  rpc DeleteScript(DeleteScriptRequest) returns (DeleteScriptResponse);
+  // Deprecated, like SetScriptVisibility.
+  rpc DeleteScript(DeleteScriptRequest) returns (DeleteScriptResponse) {
+    option deprecated = true;
+  }
 
-  // Creates a script owned by the calling admin, at version 1. Fails with
-  // INVALID_ARGUMENT if a field is malformed or out of bounds, or if
-  // `icon_id` names no existing icon.
-  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse);
+  // Deprecated, like SetScriptVisibility.
+  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse) {
+    option deprecated = true;
+  }
 
-  // Replaces a script's content and metadata, whoever owns it, incrementing
-  // its version. Fails with NOT_FOUND if it doesn't exist, and
-  // INVALID_ARGUMENT like CreateScript.
-  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse);
+  // Deprecated, like SetScriptVisibility.
+  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse) {
+    option deprecated = true;
+  }
 
-  // Stores `content` as an icon created by the calling admin, for a script
-  // to point at, and returns its id. Storing an image that already exists,
-  // byte for byte, returns the existing icon's id rather than a copy. Fails
-  // with INVALID_ARGUMENT if `content` is empty or larger than 1 MiB.
-  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse);
+  // Deprecated, like SetScriptVisibility: icons are created in the script
+  // store too.
+  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse) {
+    option deprecated = true;
+  }
 
   // Lists the reports clients uploaded after running a script
   // (`reports.v1`), most recently uploaded first, without their content,
@@ -97,9 +104,9 @@ service AdminService {
   // exist.
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
 
-  // Fetches one script, public or not, whoever owns it, with its content
-  // (source, description, allowed domains, parameters...) and how many users
-  // have it enabled. Fails with NOT_FOUND if it doesn't exist.
+  // Fetches one script from the script store, with its content (source,
+  // description, allowed domains, parameters...) and how many users have it
+  // enabled. Fails with NOT_FOUND if the store serves no such script.
   rpc GetScript(GetScriptRequest) returns (GetScriptResponse);
 
   // Lists every open session on the server, newest first, optionally only

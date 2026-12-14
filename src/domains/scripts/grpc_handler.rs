@@ -57,8 +57,9 @@ impl ScriptsServiceTrait for GrpcService {
     }
 
     /// Enables `script_id` for the authenticated user. Enabling an
-    /// already-enabled script is a no-op. Fails with RESOURCE_EXHAUSTED if
-    /// the user already has as many scripts enabled as its quotas allow.
+    /// already-enabled script is a no-op. Fails with NOT_FOUND if the store
+    /// serves no such script, and RESOURCE_EXHAUSTED if the user already
+    /// has as many scripts enabled as its quotas allow.
     async fn enable_script(
         &self,
         request: Request<EnableScriptRequest>,
@@ -71,6 +72,7 @@ impl ScriptsServiceTrait for GrpcService {
             .await
             .map_err(|err| match err {
                 ScriptsError::QuotaExceeded(message) => Status::resource_exhausted(message),
+                ScriptsError::NotFound => Status::not_found("script not found"),
                 err => {
                     tracing::error!(
                         error = %err,
@@ -136,9 +138,8 @@ impl ScriptsServiceTrait for GrpcService {
         }))
     }
 
-    /// Lists the metadata of every script marked public, regardless of who
-    /// owns it or whether the authenticated user has it enabled, a page at
-    /// a time.
+    /// Lists the metadata of every script the store serves, regardless of
+    /// whether the authenticated user has it enabled, a page at a time.
     async fn list_public_scripts(
         &self,
         request: Request<ListPublicScriptsRequest>,
@@ -265,20 +266,95 @@ fn parameters_into_proto(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use super::*;
-    use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
-    use crate::domains::scripts::ScriptParameterChoice;
-    use crate::domains::scripts::{
-        DefaultScriptsService, NewScript, PostgresScriptsStorage, ScriptSettings,
-    };
-    use crate::domains::sessions::FakeSession;
+    use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
+    use crate::domains::sessions::{FakeSession, Session};
     use crate::domains::users::{DEFAULT_USER_LIMITS, FakeUser, MockUsersService};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::postgres::TestDatabase;
+    use crate::tools::store::{
+        MockStoreClient, StoreError, StoreParameter, StoreParameterChoice, StoreParameterType,
+        StoreScript,
+    };
     use crate::tools::transactor::{PostgresTransactor, Transactor};
-    use crate::tools::uuid::DefaultUuidProvider;
 
-    async fn grpc_service() -> (GrpcService, TestDatabase) {
+    const SOURCE: &str = "return fyde.documents()";
+
+    /// A script as the store serves it, updated at `last_updated` (Unix
+    /// seconds), with no source (as listed).
+    fn store_script(name: &str, last_updated: u64) -> StoreScript {
+        StoreScript {
+            id: Uuid::now_v7(),
+            name: name.to_string(),
+            version: 3,
+            last_updated: UNIX_EPOCH + Duration::from_secs(last_updated),
+            description: format!("{name}, described"),
+            short_description: format!("{name}, briefly"),
+            allowed_domains: vec!["example.com".to_string()],
+            script_type: "scraper".to_string(),
+            parameters: HashMap::from([
+                (
+                    "username".to_string(),
+                    StoreParameter {
+                        label: "Identifiant".to_string(),
+                        placeholder: "email@example.com".to_string(),
+                        parameter_type: StoreParameterType::String,
+                        required: true,
+                        secret: false,
+                        choices: vec![
+                            StoreParameterChoice {
+                                value: "email".to_string(),
+                                label: "E-mail".to_string(),
+                            },
+                            StoreParameterChoice {
+                                value: "sms".to_string(),
+                                label: "SMS".to_string(),
+                            },
+                        ],
+                    },
+                ),
+                (
+                    "retries".to_string(),
+                    StoreParameter {
+                        label: "Retries".to_string(),
+                        placeholder: String::new(),
+                        parameter_type: StoreParameterType::Number,
+                        required: false,
+                        secret: true,
+                        choices: Vec::new(),
+                    },
+                ),
+            ]),
+            icon_id: Some(Uuid::now_v7()),
+            uses_browser: true,
+            source: None,
+        }
+    }
+
+    /// A store serving `served`, as often as it's asked.
+    fn store_serving(served: Vec<StoreScript>) -> MockStoreClient {
+        let mut store = MockStoreClient::new();
+        let listed = served.clone();
+        store
+            .expect_list_scripts()
+            .returning(move || Ok(listed.clone()));
+        store.expect_fetch_script().returning(move |id| {
+            Ok(served
+                .iter()
+                .find(|script| script.id == id)
+                .cloned()
+                .map(|script| StoreScript {
+                    source: Some(SOURCE.to_string()),
+                    ..script
+                }))
+        });
+        store
+    }
+
+    /// The real service on a throwaway database, reading from `store`.
+    async fn grpc_service(store: MockStoreClient) -> (GrpcService, TestDatabase) {
         let pool = TestDatabase::create().await.unwrap();
         let transactor: Arc<dyn Transactor> = Arc::new(PostgresTransactor::new(pool.clone()));
 
@@ -294,20 +370,10 @@ mod tests {
                     .build(),
             ))
         });
-
-        let icons = DefaultIconsService::new(
-            Arc::new(PostgresIconsStorage::new(pool.clone())),
-            Arc::new(DefaultUuidProvider),
-            Arc::new(DefaultClockProvider),
-            transactor.clone(),
-        );
-
-        let storage = PostgresScriptsStorage::new(pool.clone());
         let service: Arc<dyn ScriptsService> = Arc::new(DefaultScriptsService::new(
-            Arc::new(storage),
+            Arc::new(PostgresScriptsStorage::new(pool.clone())),
+            Arc::new(store),
             Arc::new(users),
-            Arc::new(icons),
-            Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
             transactor,
         ));
@@ -315,116 +381,44 @@ mod tests {
         (GrpcService { service }, pool)
     }
 
-    async fn insert_user(pool: &sqlx::PgPool, id: Uuid) {
-        crate::testing::insert_fixture_user(pool, id).await;
+    /// A session whose user exists in `pool`.
+    async fn session(pool: &sqlx::PgPool) -> Session {
+        let session = FakeSession::new().build();
+        crate::testing::insert_fixture_user(pool, session.user_id()).await;
+        session
     }
 
-    /// Inserts a fixture icon, returning its id.
-    async fn insert_icon(pool: &sqlx::PgPool) -> Uuid {
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO icons (id, content, checksum, created_at) VALUES ($1, $2, $3, 1700000000)",
-        )
-        .bind(id)
-        .bind(vec![1u8, 2, 3])
-        .bind(id.to_string())
-        .execute(pool)
-        .await
-        .unwrap();
-        id
-    }
-
-    /// Creates a script owned by `owner` straight through the domain
-    /// service — this API has no RPC writing scripts (admins write them,
-    /// through `admin.v1.AdminService`) — returning it as `FetchScript`
-    /// would.
-    async fn create_script(
-        grpc: &GrpcService,
-        owner: Uuid,
-        name: &str,
-        is_public: bool,
-        icon_id: Option<Uuid>,
-        parameters: HashMap<String, ScriptParameter>,
-    ) -> proto::Script {
-        grpc.service
-            .create(NewScript {
-                user_id: owner,
-                name: name.to_string(),
-                description: String::new(),
-                short_description: String::new(),
-                is_public,
-                icon_id,
-                script: "echo hello".to_string(),
-                settings: ScriptSettings {
-                    parameters,
-                    allowed_domains: vec!["example.com".to_string()],
-                },
-                r#type: "parser".to_string(),
-                uses_browser: false,
-            })
-            .await
-            .unwrap()
-            .into()
-    }
-
-    fn authorized<T>(message: T, session: &crate::domains::sessions::Session) -> Request<T> {
+    fn authorized<T>(message: T, session: &Session) -> Request<T> {
         let mut request = Request::new(message);
         request.extensions_mut().insert(session.clone());
         request
     }
 
+    async fn enable(grpc: &GrpcService, session: &Session, script_id: Uuid) -> Result<(), Status> {
+        grpc.enable_script(authorized(
+            EnableScriptRequest {
+                script_id: script_id.to_string(),
+            },
+            session,
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    fn names(scripts: &[proto::ScriptMetadata]) -> Vec<&str> {
+        scripts.iter().map(|script| script.name.as_str()).collect()
+    }
+
     #[tokio::test]
-    async fn fetches_a_script_with_its_parameters() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let parameters = HashMap::from([
-            (
-                "username".to_string(),
-                ScriptParameter {
-                    label: "Identifiant".to_string(),
-                    placeholder: "email@example.com".to_string(),
-                    parameter_type: ScriptParameterType::String,
-                    required: true,
-                    secret: false,
-                    choices: vec![
-                        ScriptParameterChoice {
-                            value: "email".to_string(),
-                            label: "E-mail".to_string(),
-                        },
-                        ScriptParameterChoice {
-                            value: "sms".to_string(),
-                            label: "SMS".to_string(),
-                        },
-                    ],
-                },
-            ),
-            (
-                "retries".to_string(),
-                ScriptParameter {
-                    label: "Retries".to_string(),
-                    placeholder: String::new(),
-                    parameter_type: ScriptParameterType::Number,
-                    required: false,
-                    secret: true,
-                    choices: Vec::new(),
-                },
-            ),
-        ]);
-        let created = create_script(
-            &grpc,
-            session.user_id(),
-            "My Script",
-            false,
-            None,
-            parameters,
-        )
-        .await;
+    async fn fetches_a_script_as_the_store_serves_it() {
+        let served = store_script("Ameli", 1_700_000_000);
+        let (grpc, pool) = grpc_service(store_serving(vec![served.clone()])).await;
+        let session = session(&pool).await;
 
         let fetched = grpc
             .fetch_script(authorized(
                 FetchScriptRequest {
-                    id: created.id.clone(),
+                    id: served.id.to_string(),
                 },
                 &session,
             ))
@@ -434,7 +428,16 @@ mod tests {
             .script
             .unwrap();
 
-        assert_eq!(fetched, created);
+        assert_eq!(fetched.id, served.id.to_string());
+        assert_eq!(fetched.name, "Ameli");
+        assert_eq!(fetched.version, 3);
+        assert_eq!(fetched.script, SOURCE);
+        assert_eq!(fetched.last_updated, 1_700_000_000);
+        assert!(fetched.is_public);
+        assert!(fetched.uses_browser);
+        assert_eq!(fetched.r#type, "scraper");
+        assert_eq!(fetched.icon_id, served.icon_id.unwrap().to_string());
+        assert_eq!(fetched.allowed_domains, vec!["example.com".to_string()]);
         assert_eq!(
             fetched.parameters["retries"],
             proto::ScriptParameter {
@@ -459,359 +462,185 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(fetched.allowed_domains, vec!["example.com".to_string()]);
     }
 
     #[tokio::test]
-    async fn fetching_an_unknown_script_returns_not_found() {
-        let (grpc, _pool) = grpc_service().await;
-        let request = authorized(
-            FetchScriptRequest {
-                id: Uuid::now_v7().to_string(),
-            },
-            &FakeSession::new().build(),
-        );
+    async fn fetching_a_script_the_store_doesnt_serve_returns_not_found() {
+        let (grpc, pool) = grpc_service(store_serving(Vec::new())).await;
+        let session = session(&pool).await;
 
-        let err = grpc.fetch_script(request).await.unwrap_err();
+        let status = grpc
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: Uuid::now_v7().to_string(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap_err();
 
-        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
     async fn fetching_with_a_malformed_id_is_rejected() {
-        let (grpc, _pool) = grpc_service().await;
-        let request = authorized(
-            FetchScriptRequest {
-                id: "not-a-uuid".to_string(),
-            },
-            &FakeSession::new().build(),
-        );
+        let (grpc, pool) = grpc_service(MockStoreClient::new()).await;
+        let session = session(&pool).await;
 
-        let err = grpc.fetch_script(request).await.unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn lists_scripts_with_their_icon_id() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let icon_id = insert_icon(&pool).await;
-        create_script(
-            &grpc,
-            session.user_id(),
-            "My Script",
-            true,
-            Some(icon_id),
-            HashMap::new(),
-        )
-        .await;
-
-        let scripts = grpc
-            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-
-        assert_eq!(scripts.len(), 1);
-        assert_eq!(scripts[0].icon_id, icon_id.to_string());
-    }
-
-    #[tokio::test]
-    async fn fetches_and_lists_whether_a_script_uses_the_browser() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let created: proto::Script = grpc
-            .service
-            .create(NewScript {
-                user_id: session.user_id(),
-                name: "Browser Script".to_string(),
-                description: String::new(),
-                short_description: String::new(),
-                is_public: true,
-                icon_id: None,
-                script: "echo hello".to_string(),
-                settings: ScriptSettings::default(),
-                r#type: "scraper".to_string(),
-                uses_browser: true,
-            })
-            .await
-            .unwrap()
-            .into();
-        grpc.enable_script(authorized(
-            EnableScriptRequest {
-                script_id: created.id.clone(),
-            },
-            &session,
-        ))
-        .await
-        .unwrap();
-
-        let fetched = grpc
+        let status = grpc
             .fetch_script(authorized(
                 FetchScriptRequest {
-                    id: created.id.clone(),
+                    id: "nope".to_string(),
                 },
                 &session,
             ))
             .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-        let public = grpc
-            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-        let enabled = grpc
-            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
+            .unwrap_err();
 
-        assert!(created.uses_browser);
-        assert!(fetched.uses_browser);
-        assert_eq!(
-            public.iter().map(|s| s.uses_browser).collect::<Vec<_>>(),
-            vec![true]
-        );
-        assert_eq!(
-            enabled.iter().map(|s| s.uses_browser).collect::<Vec<_>>(),
-            vec![true]
-        );
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
-    async fn enables_and_disables_a_script_for_the_authenticated_user() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let script_id = create_script(
-            &grpc,
-            session.user_id(),
-            "My Script",
-            true,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .id;
+    async fn an_unreachable_store_is_an_internal_error() {
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_script()
+            .returning(|_| Err(StoreError("connection refused".to_string())));
+        let (grpc, pool) = grpc_service(store).await;
+        let session = session(&pool).await;
 
-        grpc.enable_script(authorized(
-            EnableScriptRequest {
-                script_id: script_id.clone(),
+        let status = grpc
+            .fetch_script(authorized(
+                FetchScriptRequest {
+                    id: Uuid::now_v7().to_string(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(!status.message().contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn enables_lists_and_disables_a_script_for_the_authenticated_user() {
+        let ameli = store_script("Ameli", 1_700_000_000);
+        let free = store_script("Free", 1_700_000_100);
+        let (grpc, pool) = grpc_service(store_serving(vec![ameli.clone(), free])).await;
+        let session = session(&pool).await;
+        let other = self::session(&pool).await;
+        let list = |session: &Session| {
+            grpc.list_user_scripts(authorized(ListUserScriptsRequest::default(), session))
+        };
+
+        enable(&grpc, &session, ameli.id).await.unwrap();
+        let listed = list(&session).await.unwrap().into_inner();
+        let others = list(&other).await.unwrap().into_inner();
+        grpc.disable_script(authorized(
+            DisableScriptRequest {
+                script_id: ameli.id.to_string(),
             },
             &session,
         ))
         .await
         .unwrap();
-        grpc.disable_script(authorized(DisableScriptRequest { script_id }, &session))
-            .await
-            .unwrap();
+        let after_disabling = list(&session).await.unwrap().into_inner();
+
+        assert_eq!(names(&listed.scripts), vec!["Ameli"]);
+        assert_eq!(listed.scripts[0].id, ameli.id.to_string());
+        assert_eq!(listed.next_page_token, "");
+        assert!(others.scripts.is_empty());
+        assert!(after_disabling.scripts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabling_a_script_the_store_doesnt_serve_returns_not_found() {
+        let (grpc, pool) = grpc_service(store_serving(Vec::new())).await;
+        let session = session(&pool).await;
+
+        let status = enable(&grpc, &session, Uuid::now_v7()).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
     async fn enabling_more_scripts_than_the_users_limit_allows_is_resource_exhausted() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let mut script_ids = Vec::new();
-        for _ in 0..6 {
-            script_ids.push(
-                create_script(
-                    &grpc,
-                    session.user_id(),
-                    "My Script",
-                    true,
-                    None,
-                    HashMap::new(),
-                )
-                .await
-                .id,
-            );
-        }
-
-        let enable = |script_id: String| authorized(EnableScriptRequest { script_id }, &session);
+        let served: Vec<_> = (0..6)
+            .map(|i| store_script("Script", 1_700_000_000 + i))
+            .collect();
+        let (grpc, pool) = grpc_service(store_serving(served.clone())).await;
+        let session = session(&pool).await;
 
         // The default limits allow 5 enabled scripts.
-        for script_id in &script_ids[..5] {
-            grpc.enable_script(enable(script_id.clone())).await.unwrap();
+        for script in &served[..5] {
+            enable(&grpc, &session, script.id).await.unwrap();
         }
-        let status = grpc
-            .enable_script(enable(script_ids[5].clone()))
-            .await
-            .unwrap_err();
+        let status = enable(&grpc, &session, served[5].id).await.unwrap_err();
+
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-
         // Re-enabling one already enabled is still a no-op, not refused.
-        grpc.enable_script(enable(script_ids[0].clone()))
-            .await
-            .unwrap();
+        enable(&grpc, &session, served[0].id).await.unwrap();
     }
 
     #[tokio::test]
-    async fn lists_the_scripts_enabled_for_the_authenticated_user() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let script_id = create_script(
-            &grpc,
-            session.user_id(),
-            "My Script",
-            true,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .id;
+    async fn pages_through_every_script_the_store_serves() {
+        let served = vec![
+            store_script("Oldest", 1_700_000_000),
+            store_script("Newest", 1_700_000_200),
+            store_script("Middle", 1_700_000_100),
+        ];
+        let (grpc, pool) = grpc_service(store_serving(served)).await;
+        let session = session(&pool).await;
+        let list = |page_token: String| {
+            grpc.list_public_scripts(authorized(
+                ListPublicScriptsRequest {
+                    page_size: 2,
+                    page_token,
+                },
+                &session,
+            ))
+        };
 
-        grpc.enable_script(authorized(
-            EnableScriptRequest {
-                script_id: script_id.clone(),
-            },
-            &session,
-        ))
-        .await
-        .unwrap();
-        let listed = grpc
-            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
+        let page = list(String::new()).await.unwrap().into_inner();
+        let next_page = list(page.next_page_token.clone())
             .await
             .unwrap()
-            .into_inner()
-            .scripts;
+            .into_inner();
 
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, script_id);
+        assert_eq!(names(&page.scripts), vec!["Newest", "Middle"]);
+        assert_eq!(names(&next_page.scripts), vec!["Oldest"]);
+        assert_eq!(next_page.next_page_token, "");
+        assert!(page.scripts.iter().all(|script| script.is_public));
     }
 
     #[tokio::test]
-    async fn listing_scripts_for_a_user_with_none_enabled_returns_empty() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
+    async fn listing_with_a_malformed_page_token_is_rejected() {
+        let (grpc, pool) = grpc_service(store_serving(Vec::new())).await;
+        let session = session(&pool).await;
 
-        let listed = grpc
-            .list_user_scripts(authorized(ListUserScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-
-        assert!(listed.is_empty());
-    }
-
-    #[tokio::test]
-    async fn lists_only_the_public_scripts() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        let public_script = create_script(
-            &grpc,
-            session.user_id(),
-            "Public Script",
-            true,
-            None,
-            HashMap::new(),
-        )
-        .await;
-        create_script(
-            &grpc,
-            session.user_id(),
-            "Private Script",
-            false,
-            None,
-            HashMap::new(),
-        )
-        .await;
-
-        let listed = grpc
-            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, public_script.id);
-    }
-
-    #[tokio::test]
-    async fn pages_through_the_public_scripts() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-        for name in ["First", "Second", "Third"] {
-            create_script(&grpc, session.user_id(), name, true, None, HashMap::new()).await;
-        }
-
-        let mut listed = Vec::new();
-        let mut page_token = String::new();
-        let mut pages = 0;
-        loop {
-            let page = grpc
-                .list_public_scripts(authorized(
-                    ListPublicScriptsRequest {
-                        page_size: 2,
-                        page_token,
-                    },
-                    &session,
-                ))
-                .await
-                .unwrap()
-                .into_inner();
-            pages += 1;
-            listed.extend(page.scripts.into_iter().map(|script| script.name));
-            if page.next_page_token.is_empty() {
-                break;
-            }
-            page_token = page.next_page_token;
-        }
-
-        listed.sort();
-        assert_eq!(listed, vec!["First", "Second", "Third"]);
-        assert_eq!(pages, 2);
-    }
-
-    #[tokio::test]
-    async fn listing_public_scripts_with_a_malformed_page_token_is_rejected() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let err = grpc
+        let public = grpc
             .list_public_scripts(authorized(
                 ListPublicScriptsRequest {
                     page_size: 0,
-                    page_token: "not-a-token".to_string(),
+                    page_token: "nope".to_string(),
+                },
+                &session,
+            ))
+            .await
+            .unwrap_err();
+        let enabled = grpc
+            .list_user_scripts(authorized(
+                ListUserScriptsRequest {
+                    page_size: 0,
+                    page_token: "nope".to_string(),
                 },
                 &session,
             ))
             .await
             .unwrap_err();
 
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn listing_public_scripts_with_none_returns_empty() {
-        let (grpc, pool) = grpc_service().await;
-        let session = FakeSession::new().build();
-        insert_user(&pool, session.user_id()).await;
-
-        let listed = grpc
-            .list_public_scripts(authorized(ListPublicScriptsRequest::default(), &session))
-            .await
-            .unwrap()
-            .into_inner()
-            .scripts;
-
-        assert!(listed.is_empty());
+        assert_eq!(public.code(), tonic::Code::InvalidArgument);
+        assert_eq!(enabled.code(), tonic::Code::InvalidArgument);
     }
 }

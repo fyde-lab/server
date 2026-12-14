@@ -150,6 +150,7 @@ mod tests {
             crate::serve(
                 listener,
                 pool,
+                crate::unreachable_store(),
                 crate::domains::users::AdminBootstrap::Nobody,
             )
             .await

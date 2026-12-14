@@ -607,7 +607,6 @@ impl AdminTools {
             .await
             .map_err(|err| match err {
                 IconsError::NotFound => tool_error("icon not found"),
-                IconsError::InvalidInput(message) => tool_error(message),
                 IconsError::Storage(detail) => internal_error(&detail, "get icon"),
             })?;
 

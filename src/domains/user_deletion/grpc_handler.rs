@@ -96,7 +96,6 @@ mod tests {
         DefaultService as DefaultChangelogService, PostgresChangelogStorage,
     };
     use crate::domains::errors::DefaultErrorsService;
-    use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
     use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
     use crate::domains::sessions::{
         DefaultSessionsService, NewSession, PostgresSessionsStorage, Session, SessionsService,
@@ -108,6 +107,7 @@ mod tests {
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::opaque::{DefaultOpaqueServer, FydeCipherSuite};
     use crate::tools::postgres::TestDatabase;
+    use crate::tools::store::MockStoreClient;
     use crate::tools::token::DefaultTokenProvider;
     use crate::tools::transactor::PostgresTransactor;
     use crate::tools::uuid::{DefaultUuidProvider, UuidProvider};
@@ -159,17 +159,11 @@ mod tests {
             sessions.clone(),
             transactor.clone(),
         ));
-        let icons = Arc::new(DefaultIconsService::new(
-            Arc::new(PostgresIconsStorage::new(pool.clone())),
-            uuid.clone(),
-            clock.clone(),
-            transactor.clone(),
-        ));
         let scripts = Arc::new(DefaultScriptsService::new(
             Arc::new(PostgresScriptsStorage::new(pool.clone())),
+            // Erasing a user only touches what it enabled, never the store.
+            Arc::new(MockStoreClient::new()),
             users.clone(),
-            icons,
-            uuid,
             clock,
             transactor.clone(),
         ));

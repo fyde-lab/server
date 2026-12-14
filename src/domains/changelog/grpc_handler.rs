@@ -645,6 +645,7 @@ mod tests {
                 listener,
                 None,
                 pool,
+                crate::unreachable_store(),
                 // The user is inserted directly: none is made by registering.
                 crate::domains::users::AdminBootstrap::Nobody,
                 limits,

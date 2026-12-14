@@ -4,16 +4,17 @@ package scripts.v1;
 
 // Reads scripts and enables/disables them for the authenticated user.
 // Unlike Documents, script content is not treated as an opaque encrypted
-// blob by the server — scripts can be marked public and shared between
-// users. Only admins write scripts, through `admin.v1.AdminService`'s
-// CreateScript/UpdateScript.
+// blob by the server — scripts are shared between users. They're published
+// and reviewed in the script store (fyde-lab/store): this server serves the
+// approved version of each, and only keeps which ones each user enabled.
 service ScriptsService {
   // Fetches the script matching `id`. Fails with NOT_FOUND if it doesn't
   // exist.
   rpc FetchScript(FetchScriptRequest) returns (FetchScriptResponse);
 
   // Enables `script_id` for the authenticated user. Enabling an
-  // already-enabled script is a no-op.
+  // already-enabled script is a no-op. Fails with NOT_FOUND if the store
+  // serves no such script.
   rpc EnableScript(EnableScriptRequest) returns (EnableScriptResponse);
 
   // Disables `script_id` for the authenticated user. Disabling a script

@@ -20,7 +20,7 @@ use domains::changelog::{
 };
 use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
-use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
+use domains::icons::{self, DefaultIconsService};
 use domains::mcp;
 use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
@@ -35,6 +35,7 @@ use tools::clock::{ClockProvider, DefaultClockProvider};
 use tools::logging;
 use tools::opaque::{DefaultOpaqueServer, OpaqueServer};
 use tools::postgres;
+use tools::store::{HttpStoreClient, StoreClient};
 use tools::token::{DefaultTokenProvider, TokenProvider};
 use tools::transactor::{PostgresTransactor, Transactor};
 use tools::uuid::{DefaultUuidProvider, UuidProvider};
@@ -86,12 +87,14 @@ impl Default for ServerLimits {
 async fn serve(
     listener: TcpListener,
     pool: PgPool,
+    store: Arc<dyn StoreClient>,
     admin_bootstrap: users::AdminBootstrap,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     serve_with_limits(
         listener,
         None,
         pool,
+        store,
         admin_bootstrap,
         ServerLimits::default(),
     )
@@ -100,11 +103,13 @@ async fn serve(
 
 /// [`serve`], with `limits` in place of the default [`ServerLimits`], and
 /// the admin MCP server (see [`domains::mcp`]) on `mcp_listener` alongside
-/// the gRPC API when given one. Resolves as soon as either fails.
+/// the gRPC API when given one. Scripts and icons are read from `store`.
+/// Resolves as soon as either fails.
 pub(crate) async fn serve_with_limits(
     listener: TcpListener,
     mcp_listener: Option<TcpListener>,
     pool: PgPool,
+    store: Arc<dyn StoreClient>,
     admin_bootstrap: users::AdminBootstrap,
     limits: ServerLimits,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -152,13 +157,8 @@ pub(crate) async fn serve_with_limits(
     let clients_service: Arc<dyn clients::ClientsService> =
         Arc::new(DefaultClientsService::new(Arc::new(clients_storage)));
 
-    let icons_storage = PostgresIconsStorage::new(pool.clone());
-    let icons_service: Arc<dyn icons::IconsService> = Arc::new(DefaultIconsService::new(
-        Arc::new(icons_storage),
-        uuid_provider.clone(),
-        clock_provider.clone(),
-        transactor.clone(),
-    ));
+    let icons_service: Arc<dyn icons::IconsService> =
+        Arc::new(DefaultIconsService::new(store.clone()));
 
     let reports_storage = PostgresReportsStorage::new(pool.clone());
     let reports_service: Arc<dyn reports::ReportsService> = Arc::new(DefaultReportsService::new(
@@ -183,9 +183,8 @@ pub(crate) async fn serve_with_limits(
     let scripts_storage = PostgresScriptsStorage::new(pool);
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
+        store,
         users_service.clone(),
-        icons_service.clone(),
-        uuid_provider,
         clock_provider,
         transactor.clone(),
     ));
@@ -213,7 +212,6 @@ pub(crate) async fn serve_with_limits(
         users_service.clone(),
         sessions_service.clone(),
         scripts_service.clone(),
-        icons_service.clone(),
         changelog_service.clone(),
         reports_service.clone(),
         user_deletion_service.clone(),
@@ -320,14 +318,20 @@ impl Drop for AbortOnDrop {
 
 /// Binds `addr` and serves the gRPC API on it, and the admin MCP server on
 /// `mcp_addr` unless it's `None`, connecting to `database_url` for
-/// persistence. Resolves only on an unrecoverable transport error —
+/// persistence and reading scripts and icons from the store at
+/// `store_url` (fyde-lab/store's base URL). Resolves only on an unrecoverable transport error —
 /// `main.rs` is expected to run this for the lifetime of the process.
 pub async fn run(
     addr: SocketAddr,
     mcp_addr: Option<SocketAddr>,
     database_url: &str,
+    store_url: &str,
     admin_username: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let store: Arc<dyn StoreClient> = Arc::new(
+        HttpStoreClient::new(store_url)
+            .map_err(|err| format!("invalid FYDE_STORE_URL {store_url:?}: {err}"))?,
+    );
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("failed to bind {addr}: {err}"))?;
@@ -343,6 +347,7 @@ pub async fn run(
         .await
         .map_err(|err| format!("failed to connect to the database: {err}"))?;
     tracing::info!(%addr, "gRPC listening");
+    tracing::info!(url = %store_url, "reading scripts from the store");
     match mcp_addr {
         Some(mcp_addr) => {
             tracing::info!(addr = %mcp_addr, path = mcp::MCP_PATH, "admin MCP listening")
@@ -366,10 +371,22 @@ pub async fn run(
         listener,
         mcp_listener,
         pool,
+        store,
         admin_bootstrap,
         ServerLimits::default(),
     )
     .await
+}
+
+/// The store [`spawn_test_server`]'s servers read: none of the end-to-end
+/// suites goes through scripts, so it points at a closed port and every
+/// script read fails. Tests reading scripts use a fake store instead.
+#[allow(
+    clippy::expect_used,
+    reason = "test-only helper, and the URL is a constant"
+)]
+fn unreachable_store() -> Arc<dyn StoreClient> {
+    Arc::new(HttpStoreClient::new("http://127.0.0.1:9/").expect("a valid constant URL"))
 }
 
 /// A real server started by [`spawn_test_server`]. Dropping it stops the
@@ -460,6 +477,7 @@ pub fn spawn_test_server() -> TestServer {
                 result = serve(
                     listener,
                     database.pool().clone(),
+                    unreachable_store(),
                     users::AdminBootstrap::FirstUser,
                 ) => {
                     if let Err(err) = result {

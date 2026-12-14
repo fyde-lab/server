@@ -14,7 +14,7 @@ use super::{
 use crate::domains::audit::AuditEvent;
 use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
-    Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
+    Script, ScriptMetadata, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
 use crate::domains::users::{Role, User, UserLimits, UserSort as DomainUserSort};
@@ -774,9 +774,16 @@ impl From<Session> for proto::Session {
 
 impl From<Script> for proto::Script {
     fn from(script: Script) -> Self {
+        script.metadata().clone().into()
+    }
+}
+
+impl From<ScriptMetadata> for proto::Script {
+    fn from(script: ScriptMetadata) -> Self {
         Self {
             id: script.id().to_string(),
-            owner_user_id: script.user_id().to_string(),
+            // Owners live in the store, which doesn't serve them.
+            owner_user_id: String::new(),
             name: script.name().to_string(),
             short_description: script.short_description().to_string(),
             is_public: script.is_public(),
@@ -798,10 +805,16 @@ mod tests {
     use super::proto::admin_service_client::AdminServiceClient;
     use super::*;
     use crate::tools::postgres::TestDatabase;
+    use crate::tools::store::{StoreScript, fake_store, fake_store_script};
     use sqlx::PgPool;
     use tonic::transport::Channel;
 
     async fn start_server() -> (String, TestDatabase) {
+        start_server_with(Vec::new()).await
+    }
+
+    /// [`start_server`], its store serving `scripts`.
+    async fn start_server_with(scripts: Vec<StoreScript>) -> (String, TestDatabase) {
         let database = TestDatabase::create().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -811,6 +824,7 @@ mod tests {
             crate::serve(
                 listener,
                 pool,
+                Arc::new(fake_store(scripts)),
                 crate::domains::users::AdminBootstrap::Nobody,
             )
             .await
@@ -992,20 +1006,12 @@ mod tests {
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
         let (user_id, user_token) = insert_user(&database, "alice", "user").await;
         let (bystander_id, _) = insert_user(&database, "bob", "user").await;
-        let script_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO scripts (id, user_id, version, script, last_updated, is_public) VALUES ($1, $2, 1, 'return {}', 1700000000, TRUE)",
-        )
-        .bind(script_id)
-        .bind(user_id)
-        .execute(&*database)
-        .await
-        .unwrap();
+        // Scripts live in the store: what a user enabled names its ids.
         sqlx::query(
             "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
         )
         .bind(bystander_id)
-        .bind(script_id)
+        .bind(Uuid::now_v7())
         .execute(&*database)
         .await
         .unwrap();
@@ -1257,123 +1263,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_creates_an_icon_and_a_script_then_updates_the_script() {
-        let (url, database) = start_server().await;
-        let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
-        let mut client = client(&url).await;
-
-        let icon_id = client
-            .create_icon(authorized(
-                CreateIconRequest {
-                    content: vec![1, 2, 3],
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon_id;
-        // The same image again is the same icon.
-        let same_icon_id = client
-            .create_icon(authorized(
-                CreateIconRequest {
-                    content: vec![1, 2, 3],
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .icon_id;
-        assert_eq!(same_icon_id, icon_id);
-
-        let created = client
-            .create_script(authorized(
-                CreateScriptRequest {
-                    content: script_content("Ameli", &icon_id),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-        assert_eq!(created.owner_user_id, admin_id.to_string());
-        assert_eq!(created.version, 1);
-        assert!(created.is_public);
-        assert!(created.uses_browser);
-
-        let updated = client
-            .update_script(authorized(
-                UpdateScriptRequest {
-                    script_id: created.id.clone(),
-                    content: script_content("Ameli v2", "").map(|content| proto::ScriptContent {
-                        uses_browser: false,
-                        ..content
-                    }),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-        assert_eq!(updated.id, created.id);
-        assert_eq!(updated.name, "Ameli v2");
-        assert_eq!(updated.version, 2);
-        assert!(!updated.uses_browser);
-
-        let (settings, stored_icon_id, stored_uses_browser): (String, Option<Uuid>, bool) =
-            sqlx::query_as(
-                "SELECT settings::text, icon_id, uses_browser FROM scripts WHERE id = $1",
-            )
-            .bind(Uuid::parse_str(&created.id).unwrap())
-            .fetch_one(&*database)
-            .await
-            .unwrap();
-        assert!(settings.contains("Mot de passe"), "{settings}");
-        assert_eq!(stored_icon_id, None);
-        assert!(!stored_uses_browser);
-    }
-
-    #[tokio::test]
-    async fn an_admin_updates_a_script_another_user_owns() {
+    async fn script_and_icon_writes_are_refused_for_the_store() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (other_admin_id, other_admin_token) = insert_user(&database, "other", "admin").await;
         let mut client = client(&url).await;
+        let script_id = Uuid::now_v7().to_string();
 
-        let created = client
-            .create_script(authorized(
-                CreateScriptRequest {
-                    content: script_content("Ameli", ""),
-                },
-                &other_admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
+        let codes = [
+            client
+                .create_icon(authorized(
+                    CreateIconRequest {
+                        content: vec![1, 2, 3],
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            client
+                .create_script(authorized(
+                    CreateScriptRequest {
+                        content: script_content("Ameli", ""),
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            client
+                .update_script(authorized(
+                    UpdateScriptRequest {
+                        script_id: script_id.clone(),
+                        content: script_content("Ameli", ""),
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            client
+                .set_script_visibility(authorized(
+                    SetScriptVisibilityRequest {
+                        script_id: script_id.clone(),
+                        is_public: false,
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            client
+                .delete_script(authorized(DeleteScriptRequest { script_id }, &admin_token))
+                .await
+                .unwrap_err()
+                .code(),
+        ];
 
-        let updated = client
-            .update_script(authorized(
-                UpdateScriptRequest {
-                    script_id: created.id,
-                    content: script_content("Ameli v2", ""),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
-
-        assert_eq!(updated.owner_user_id, other_admin_id.to_string());
-        assert_eq!(updated.version, 2);
+        assert_eq!(codes, [tonic::Code::FailedPrecondition; 5]);
+        let (scripts, icons): (i64, i64) =
+            sqlx::query_as("SELECT (SELECT COUNT(*) FROM scripts), (SELECT COUNT(*) FROM icons)")
+                .fetch_one(&*database)
+                .await
+                .unwrap();
+        assert_eq!((scripts, icons), (0, 0));
     }
 
     #[tokio::test]
@@ -1425,7 +1377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_invalid_script_and_icon_writes() {
+    async fn rejects_invalid_script_writes_before_refusing_them() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
         let mut client = client(&url).await;
@@ -1434,11 +1386,6 @@ mod tests {
             None,
             script_content("", ""),
             script_content("Ameli", "not-a-uuid"),
-            script_content("Ameli", &Uuid::now_v7().to_string()),
-            script_content("Ameli", "").map(|content| proto::ScriptContent {
-                r#type: "unknown".to_string(),
-                ..content
-            }),
         ] {
             let err = client
                 .create_script(authorized(CreateScriptRequest { content }, &admin_token))
@@ -1446,30 +1393,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
-
-        let err = client
-            .update_script(authorized(
-                UpdateScriptRequest {
-                    script_id: Uuid::now_v7().to_string(),
-                    content: script_content("Ameli", ""),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-
-        // The size bound itself is tested by `icons`' own models.
-        let err = client
-            .create_icon(authorized(
-                CreateIconRequest {
-                    content: Vec::new(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     async fn insert_report(
@@ -1774,28 +1697,17 @@ mod tests {
 
     #[tokio::test]
     async fn get_script_tells_how_many_users_enabled_it() {
-        let (url, database) = start_server().await;
+        let served = fake_store_script("Ameli", 1_700_000_000);
+        let script_id = served.id;
+        let (url, database) = start_server_with(vec![served]).await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
         let (alice_id, _) = insert_user(&database, "alice", "user").await;
         let mut client = client(&url).await;
-
-        let created = client
-            .create_script(authorized(
-                CreateScriptRequest {
-                    content: script_content("Ameli", ""),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .script
-            .unwrap();
         sqlx::query(
             "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
         )
         .bind(alice_id)
-        .bind(Uuid::parse_str(&created.id).unwrap())
+        .bind(script_id)
         .execute(&*database)
         .await
         .unwrap();
@@ -1803,7 +1715,18 @@ mod tests {
         let response = client
             .get_script(authorized(
                 GetScriptRequest {
-                    script_id: created.id.clone(),
+                    script_id: script_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let listed = client
+            .list_scripts(authorized(
+                ListScriptsRequest {
+                    page: page(10),
+                    ..Default::default()
                 },
                 &admin_token,
             ))
@@ -1812,22 +1735,12 @@ mod tests {
             .into_inner();
 
         assert_eq!(response.enabled_by_count, 1);
-        assert_eq!(response.content.unwrap().name, "Ameli");
-
-        // The audit trail names what was created.
-        let events = client
-            .list_audit_events(authorized(
-                ListAuditEventsRequest {
-                    page: page(10),
-                    ..Default::default()
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner()
-            .events;
-        assert_eq!(events[0].method, "/admin.v1.AdminService/CreateScript");
-        assert_eq!(events[0].target_id, created.id);
+        let content = response.content.unwrap();
+        assert_eq!(content.name, "Ameli");
+        assert_eq!(content.script, crate::tools::store::FAKE_SOURCE);
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.scripts[0].id, script_id.to_string());
+        assert_eq!(listed.scripts[0].owner_user_id, "");
+        assert!(listed.scripts[0].is_public);
     }
 }

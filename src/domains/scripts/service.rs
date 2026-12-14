@@ -1,55 +1,20 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domains::icons::{CheckIconExists, IconsService};
 use crate::domains::users::{FetchUserById, UsersService};
-use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
+use crate::tools::store::{StoreClient, StoreParameter, StoreParameterType, StoreScript};
+use crate::tools::{clock::ClockProvider, transactor::Transactor};
 
 use super::{
-    CountScriptEnabledBy, CountUserEnabledScripts, DeleteScript, DeleteUserScripts,
-    ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
-    ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
-    SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
+    CountScriptEnabledBy, CountUserEnabledScripts, DeleteUserScripts, ListPublicScripts,
+    ListScripts, ListUserScripts, Result, Script, ScriptMetadata, ScriptMetadataPage,
+    ScriptParameter, ScriptParameterChoice, ScriptParameterType, ScriptSettings, ScriptsCursor,
+    ScriptsError, ScriptsPage, ScriptsService, ScriptsStats, storage_postgres::ScriptsStorage,
 };
-
-/// Hex-encoded SHA-256 digest of a script's source — see [`Script::checksum`]'s
-/// doc comment for why this is computed here rather than accepted from the
-/// caller.
-fn compute_checksum(script: &str) -> String {
-    Sha256::digest(script.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Every [`Script::type`] value accepted: `"scraper"` (logs into a third-party
-/// site and fetches documents — every script `fyde-scripts` publishes) and
-/// `"parser"` (classifies uploaded documents — what the app's New script
-/// creates). Mirrors `fyde-sdk`'s `ScriptType`.
-const SCRIPT_TYPES: [&str; 2] = ["scraper", "parser"];
-
-/// Validates a script's `type` field: must be non-empty and one of
-/// [`SCRIPT_TYPES`] — see [`Script::type`]'s doc comment for why it's a
-/// `String` rather than an enum.
-fn validate_script_type(script_type: &str) -> Result<()> {
-    if script_type.is_empty() {
-        return Err(ScriptsError::InvalidInput(
-            "type must not be empty".to_string(),
-        ));
-    }
-
-    if !SCRIPT_TYPES.contains(&script_type) {
-        return Err(ScriptsError::InvalidInput(format!(
-            "type must be one of {SCRIPT_TYPES:?}, got '{script_type}'"
-        )));
-    }
-
-    Ok(())
-}
 
 /// How many scripts a listing page holds when the caller doesn't say.
 const DEFAULT_PAGE_SIZE: u32 = 20;
@@ -71,15 +36,17 @@ fn page_limit(page_size: u32) -> u32 {
     }
 }
 
+/// Whole seconds since the Unix epoch, what a page token carries.
+fn unix_secs(time: std::time::SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Encodes `cursor` as the opaque `next_page_token` handed to the client:
 /// `<sorted_at, in Unix seconds>_<id>`.
 fn encode_page_token(cursor: &ScriptsCursor) -> String {
-    let secs = cursor
-        .sorted_at
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!("{secs}_{}", cursor.id)
+    format!("{}_{}", unix_secs(cursor.sorted_at), cursor.id)
 }
 
 /// Decodes a `page_token` [`encode_page_token`] produced, or `None` for an
@@ -102,9 +69,28 @@ fn parse_page_token(page_token: &str) -> Result<Option<ScriptsCursor>> {
     }))
 }
 
-/// Turns the up to `limit + 1` scripts a storage listing returned into a
-/// page of at most `limit`: the extra one, if there, only tells that
-/// another page follows, resuming right after this page's last script.
+/// The cursor resuming right after `metadata` in [`ScriptsService::list_public`]'s
+/// order, at a whole second like the page token carrying it.
+fn public_cursor(metadata: &ScriptMetadata) -> ScriptsCursor {
+    ScriptsCursor {
+        sorted_at: UNIX_EPOCH + Duration::from_secs(unix_secs(metadata.last_updated)),
+        id: metadata.id,
+    }
+}
+
+/// Orders cursors newest first, `id` (descending) breaking ties.
+fn newest_first(a: &ScriptsCursor, b: &ScriptsCursor) -> std::cmp::Ordering {
+    (b.sorted_at, b.id).cmp(&(a.sorted_at, a.id))
+}
+
+/// Whether `cursor` sorts strictly after `after` in [`newest_first`] order.
+fn comes_after(cursor: &ScriptsCursor, after: &ScriptsCursor) -> bool {
+    (cursor.sorted_at, cursor.id) < (after.sorted_at, after.id)
+}
+
+/// Turns the up to `limit + 1` listed scripts into a page of at most
+/// `limit`: the extra one, if there, only tells that another page follows,
+/// resuming right after this page's last script.
 fn into_page(mut listed: Vec<(ScriptMetadata, ScriptsCursor)>, limit: u32) -> ScriptMetadataPage {
     let next_page_token = if listed.len() > limit as usize {
         listed.truncate(limit as usize);
@@ -119,17 +105,64 @@ fn into_page(mut listed: Vec<(ScriptMetadata, ScriptsCursor)>, limit: u32) -> Sc
     }
 }
 
-/// The default [`ScriptsService`] implementation: generates a script's id,
-/// assigns its initial version, and enforces each user's limit on enabled
-/// scripts, delegating persistence to an injected [`ScriptsStorage`]
-/// (through an injected [`Transactor`] where several storage calls must be
-/// atomic), user lookups to the injected [`UsersService`], and checking a
-/// script's icon exists to the injected [`IconsService`].
+fn parameter_from_store(parameter: StoreParameter) -> ScriptParameter {
+    ScriptParameter {
+        label: parameter.label,
+        placeholder: parameter.placeholder,
+        parameter_type: match parameter.parameter_type {
+            StoreParameterType::String => ScriptParameterType::String,
+            StoreParameterType::Number => ScriptParameterType::Number,
+            StoreParameterType::Boolean => ScriptParameterType::Boolean,
+        },
+        required: parameter.required,
+        secret: parameter.secret,
+        choices: parameter
+            .choices
+            .into_iter()
+            .map(|choice| ScriptParameterChoice {
+                value: choice.value,
+                label: choice.label,
+            })
+            .collect(),
+    }
+}
+
+/// Splits a script the store serves into its metadata and its source (only
+/// there when fetched alone).
+fn from_store(script: StoreScript) -> (ScriptMetadata, Option<String>) {
+    let metadata = ScriptMetadata {
+        id: script.id,
+        name: script.name,
+        description: script.description,
+        short_description: script.short_description,
+        // The store only serves approved scripts, for everyone.
+        is_public: true,
+        icon_id: script.icon_id,
+        version: script.version,
+        settings: ScriptSettings {
+            parameters: script
+                .parameters
+                .into_iter()
+                .map(|(key, parameter)| (key, parameter_from_store(parameter)))
+                .collect(),
+            allowed_domains: script.allowed_domains,
+        },
+        last_updated: script.last_updated,
+        r#type: script.script_type,
+        uses_browser: script.uses_browser,
+    };
+    (metadata, script.source)
+}
+
+/// The default [`ScriptsService`] implementation: reads scripts from the
+/// injected [`StoreClient`], keeps which ones each user enabled in an
+/// injected [`ScriptsStorage`] (through an injected [`Transactor`] where
+/// several storage calls must be atomic), and enforces each user's limit on
+/// enabled scripts, looking users up through the injected [`UsersService`].
 pub struct DefaultScriptsService {
     storage: Arc<dyn ScriptsStorage>,
+    store: Arc<dyn StoreClient>,
     users: Arc<dyn UsersService>,
-    icons: Arc<dyn IconsService>,
-    uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
     transactor: Arc<dyn Transactor>,
 }
@@ -137,93 +170,66 @@ pub struct DefaultScriptsService {
 impl DefaultScriptsService {
     pub fn new(
         storage: Arc<dyn ScriptsStorage>,
+        store: Arc<dyn StoreClient>,
         users: Arc<dyn UsersService>,
-        icons: Arc<dyn IconsService>,
-        uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             storage,
+            store,
             users,
-            icons,
-            uuid_provider,
             clock_provider,
             transactor,
         }
     }
 
-    /// Fails with [`ScriptsError::InvalidInput`] if `icon_id` is set but
-    /// names no icon the `icons` domain stores.
-    async fn validate_icon_id(&self, icon_id: Option<Uuid>) -> Result<()> {
-        let Some(icon_id) = icon_id else {
-            return Ok(());
-        };
-
-        let exists = self
-            .icons
-            .exists(CheckIconExists { icon_id })
-            .await
-            .map_err(|err| {
-                ScriptsError::Storage(format!("failed to look up icon {icon_id}: {err}"))
-            })?;
-        if !exists {
-            return Err(ScriptsError::InvalidInput(format!(
-                "icon_id {icon_id} names no existing icon"
-            )));
-        }
-
-        Ok(())
+    /// Every script the store serves, newest first ([`newest_first`] on
+    /// [`public_cursor`]), each with the cursor resuming right after it.
+    async fn live_scripts(&self) -> Result<Vec<(ScriptMetadata, ScriptsCursor)>> {
+        let mut scripts: Vec<_> = self
+            .store
+            .list_scripts()
+            .await?
+            .into_iter()
+            .map(|script| {
+                let (metadata, _) = from_store(script);
+                let cursor = public_cursor(&metadata);
+                (metadata, cursor)
+            })
+            .collect();
+        scripts.sort_by(|(_, a), (_, b)| newest_first(a, b));
+        Ok(scripts)
     }
 }
 
 #[async_trait]
 impl ScriptsService for DefaultScriptsService {
-    async fn create(&self, new_script: NewScript) -> Result<Script> {
-        let NewScript {
-            user_id,
-            name,
-            description,
-            short_description,
-            is_public,
-            icon_id,
-            script,
-            settings,
-            r#type,
-            uses_browser,
-        } = new_script;
-
-        validate_script_type(&r#type)?;
-        self.validate_icon_id(icon_id).await?;
-
-        let checksum = compute_checksum(&script);
-        let script = Script {
-            id: self.uuid_provider.generate(),
-            user_id,
-            name,
-            description,
-            short_description,
-            is_public,
-            icon_id,
-            version: 1,
-            script,
-            settings,
-            checksum,
-            last_updated: self.clock_provider.now(),
-            r#type,
-            uses_browser,
-        };
-
-        self.storage.insert(&script).await?;
-
-        Ok(script)
-    }
-
     async fn fetch_by_id(&self, id: Uuid) -> Result<Option<Script>> {
-        self.storage.fetch_by_id(id).await
+        let Some(script) = self.store.fetch_script(id).await? else {
+            return Ok(None);
+        };
+        let (metadata, source) = from_store(script);
+        let script = source.ok_or_else(|| {
+            ScriptsError::Storage(format!("the store served script {id} without its source"))
+        })?;
+
+        Ok(Some(Script { metadata, script }))
     }
 
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()> {
+        // Asked of the store before the unit of work, which mustn't wait on
+        // the network while it holds the database's lock.
+        let served = self
+            .store
+            .list_scripts()
+            .await?
+            .iter()
+            .any(|script| script.id == script_id);
+        if !served {
+            return Err(ScriptsError::NotFound);
+        }
+
         // Count-check-insert in one transaction, so two concurrent enables
         // can't both pass the check against the same count.
         self.transactor
@@ -267,12 +273,37 @@ impl ScriptsService for DefaultScriptsService {
         let after = parse_page_token(&input.page_token)?;
 
         // One more than the page holds, to tell whether another follows.
-        let listed = self
+        let enabled = self
             .storage
             .list_enabled(input.user_id, after, limit + 1)
             .await?;
+        if enabled.is_empty() {
+            return Ok(into_page(Vec::new(), limit));
+        }
 
-        Ok(into_page(listed, limit))
+        let mut served: HashMap<Uuid, ScriptMetadata> = self
+            .store
+            .list_scripts()
+            .await?
+            .into_iter()
+            .map(|script| (script.id, from_store(script).0))
+            .collect();
+
+        // The page and its token follow what the user enabled: a script the
+        // store no longer serves is left out, without shifting the next
+        // page.
+        let next_page_token = (enabled.len() > limit as usize)
+            .then(|| encode_page_token(&enabled[limit as usize - 1]));
+        let scripts = enabled
+            .iter()
+            .take(limit as usize)
+            .filter_map(|cursor| served.remove(&cursor.id))
+            .collect();
+
+        Ok(ScriptMetadataPage {
+            scripts,
+            next_page_token,
+        })
     }
 
     async fn list_public(&self, input: ListPublicScripts) -> Result<ScriptMetadataPage> {
@@ -280,93 +311,63 @@ impl ScriptsService for DefaultScriptsService {
         let after = parse_page_token(&input.page_token)?;
 
         // One more than the page holds, to tell whether another follows.
-        let listed = self.storage.list_public(after, limit + 1).await?;
+        let listed = self
+            .live_scripts()
+            .await?
+            .into_iter()
+            .filter(|(_, cursor)| after.is_none_or(|after| comes_after(cursor, &after)))
+            .take(limit as usize + 1)
+            .collect();
 
         Ok(into_page(listed, limit))
     }
 
-    async fn update(&self, update: UpdateScript) -> Result<Script> {
-        // Read-modify-write in one transaction, so two concurrent updates
-        // can't both read the same version and assign the same next one.
-        self.transactor
-            .transaction(async {
-                let existing = self
-                    .storage
-                    .fetch_by_id(update.id)
-                    .await?
-                    .ok_or(ScriptsError::NotFound)?;
-
-                validate_script_type(&update.r#type)?;
-                self.validate_icon_id(update.icon_id).await?;
-
-                let checksum = compute_checksum(&update.script);
-                let script = Script {
-                    id: existing.id,
-                    user_id: existing.user_id,
-                    name: update.name,
-                    description: update.description,
-                    short_description: update.short_description,
-                    is_public: update.is_public,
-                    icon_id: update.icon_id,
-                    version: existing.version + 1,
-                    script: update.script,
-                    settings: update.settings,
-                    checksum,
-                    last_updated: self.clock_provider.now(),
-                    r#type: update.r#type,
-                    uses_browser: update.uses_browser,
-                };
-
-                self.storage.update(&script).await?;
-
-                Ok(script)
-            })
-            .await
-    }
-
     async fn list_all(&self, input: ListScripts) -> Result<ScriptsPage> {
-        let (scripts, total) = self.storage.list_all(&input).await?;
+        // Owners live in the store, and every script it serves is public.
+        if input.owner_user_id.is_some() || input.is_public == Some(false) {
+            return Ok(ScriptsPage {
+                scripts: Vec::new(),
+                total: 0,
+            });
+        }
+
+        let name_contains = input.name_contains.map(|name| name.to_lowercase());
+        let matching: Vec<ScriptMetadata> = self
+            .live_scripts()
+            .await?
+            .into_iter()
+            .map(|(metadata, _)| metadata)
+            .filter(|metadata| {
+                input
+                    .script_type
+                    .as_deref()
+                    .is_none_or(|script_type| metadata.r#type == script_type)
+            })
+            .filter(|metadata| {
+                name_contains
+                    .as_deref()
+                    .is_none_or(|name| metadata.name.to_lowercase().contains(name))
+            })
+            .collect();
+
+        let total = matching.len() as u64;
+        let scripts = matching
+            .into_iter()
+            .skip(usize::try_from(input.offset).unwrap_or(usize::MAX))
+            .take(input.limit as usize)
+            .collect();
         Ok(ScriptsPage { scripts, total })
     }
 
-    async fn set_public(&self, input: SetScriptVisibility) -> Result<()> {
-        if self
-            .storage
-            .set_public(input.script_id, input.is_public)
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(ScriptsError::NotFound)
-        }
-    }
-
-    async fn delete(&self, input: DeleteScript) -> Result<()> {
-        // The script's enablements and the script itself go together, so a
-        // failure never leaves a script disabled for everyone but still
-        // there.
-        self.transactor
-            .transaction(async {
-                if self.storage.delete(input.script_id).await? {
-                    Ok(())
-                } else {
-                    Err(ScriptsError::NotFound)
-                }
-            })
-            .await
-    }
-
     async fn delete_all_for_user(&self, input: DeleteUserScripts) -> Result<u64> {
-        self.transactor
-            .transaction(async { self.storage.delete_all_for_user(input.user_id).await })
-            .await
+        self.storage.delete_all_for_user(input.user_id).await
     }
 
     async fn stats(&self) -> Result<ScriptsStats> {
-        let (script_count, public_script_count) = self.storage.stats().await?;
+        let script_count = self.store.list_scripts().await?.len() as u64;
         Ok(ScriptsStats {
             script_count,
-            public_script_count,
+            public_script_count: script_count,
         })
     }
 
@@ -382,275 +383,118 @@ impl ScriptsService for DefaultScriptsService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::icons::{IconsError, MockIconsService};
+    use crate::domains::scripts::FakeScriptMetadata;
     use crate::domains::scripts::storage_postgres::MockScriptsStorage;
-    use crate::domains::scripts::{FakeScript, FakeScriptMetadata, ScriptSettings};
     use crate::domains::users::{FakeUser, MockUsersService, User, UserLimits};
     use crate::tools::clock::MockClockProvider;
+    use crate::tools::store::{MockStoreClient, StoreError, StoreParameterChoice};
     use crate::tools::transactor::FakeTransactor;
-    use crate::tools::uuid::MockUuidProvider;
     use mockall::predicate::*;
 
-    #[tokio::test]
-    async fn creates_a_script_successfully() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let mut uuid_provider = MockUuidProvider::new();
-        let mut clock_provider = MockClockProvider::new();
-        let mut icons = MockIconsService::new();
-
-        // Variables — checksum is overwritten to the value the service
-        // itself will compute from `script.script`, since create() derives
-        // it rather than taking FakeScript's random default.
-        let mut script = FakeScript::new().build();
-        script.checksum = compute_checksum(&script.script);
-
-        // Mocks
-        let icon_id = script.icon_id().unwrap();
-        icons
-            .expect_exists()
-            .withf(move |input| input.icon_id == icon_id)
-            .times(1)
-            .return_once(|_| Ok(true));
-        uuid_provider
-            .expect_generate()
-            .times(1)
-            .return_const(script.id());
-        clock_provider
-            .expect_now()
-            .times(1)
-            .return_const(script.last_updated());
-        storage
-            .expect_insert()
-            .with(eq(script.clone()))
-            .times(1)
-            .return_once(|_| Ok(()));
-
-        // Run
-        let created = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(icons),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(NewScript {
-            user_id: script.user_id(),
-            name: script.name().to_string(),
-            description: script.description().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            icon_id: script.icon_id(),
-            script: script.script().to_string(),
-            settings: script.settings().clone(),
-            r#type: script.r#type().to_string(),
-            uses_browser: script.uses_browser(),
-        })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(created, script);
-        assert_eq!(created.version(), 1);
+    /// What the store serves for `metadata` (with `source`, if fetched
+    /// alone).
+    fn store_script(metadata: &ScriptMetadata, source: Option<&str>) -> StoreScript {
+        StoreScript {
+            id: metadata.id,
+            name: metadata.name.clone(),
+            version: metadata.version,
+            last_updated: metadata.last_updated,
+            description: metadata.description.clone(),
+            short_description: metadata.short_description.clone(),
+            allowed_domains: metadata.settings.allowed_domains.clone(),
+            script_type: metadata.r#type.clone(),
+            parameters: metadata
+                .settings
+                .parameters
+                .iter()
+                .map(|(key, parameter)| {
+                    (
+                        key.clone(),
+                        StoreParameter {
+                            label: parameter.label.clone(),
+                            placeholder: parameter.placeholder.clone(),
+                            parameter_type: match parameter.parameter_type {
+                                ScriptParameterType::String => StoreParameterType::String,
+                                ScriptParameterType::Number => StoreParameterType::Number,
+                                ScriptParameterType::Boolean => StoreParameterType::Boolean,
+                            },
+                            required: parameter.required,
+                            secret: parameter.secret,
+                            choices: parameter
+                                .choices
+                                .iter()
+                                .map(|choice| StoreParameterChoice {
+                                    value: choice.value.clone(),
+                                    label: choice.label.clone(),
+                                })
+                                .collect(),
+                        },
+                    )
+                })
+                .collect(),
+            icon_id: metadata.icon_id,
+            uses_browser: metadata.uses_browser,
+            source: source.map(str::to_string),
+        }
     }
 
-    #[tokio::test]
-    async fn creates_a_scraper_script_successfully() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let mut uuid_provider = MockUuidProvider::new();
-        let mut clock_provider = MockClockProvider::new();
-
-        // Variables
-        let mut script = FakeScript::new()
-            .with_type("scraper")
-            .with_icon_id(None)
-            .build();
-        script.checksum = compute_checksum(&script.script);
-
-        // Mocks
-        uuid_provider
-            .expect_generate()
-            .times(1)
-            .return_const(script.id());
-        clock_provider
-            .expect_now()
-            .times(1)
-            .return_const(script.last_updated());
-        storage
-            .expect_insert()
-            .with(eq(script.clone()))
-            .times(1)
-            .return_once(|_| Ok(()));
-
-        // Run
-        let created = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(NewScript {
-            user_id: script.user_id(),
-            name: script.name().to_string(),
-            description: script.description().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            icon_id: script.icon_id(),
-            script: script.script().to_string(),
-            settings: script.settings().clone(),
-            r#type: "scraper".to_string(),
-            uses_browser: script.uses_browser(),
-        })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(created, script);
+    /// A store listing `scripts`, as often as it's asked.
+    fn store_serving(scripts: &[ScriptMetadata]) -> MockStoreClient {
+        let served: Vec<_> = scripts
+            .iter()
+            .map(|metadata| store_script(metadata, None))
+            .collect();
+        let mut store = MockStoreClient::new();
+        store
+            .expect_list_scripts()
+            .returning(move || Ok(served.clone()));
+        store
     }
 
-    #[tokio::test]
-    async fn creating_a_script_with_an_unknown_icon_fails_with_invalid_input() {
-        // Init
-        let mut icons = MockIconsService::new();
+    /// `n` scripts, updated a second apart, oldest first.
+    fn scripts_updated_a_second_apart(n: u64) -> Vec<ScriptMetadata> {
+        (0..n)
+            .map(|i| {
+                FakeScriptMetadata::new()
+                    .with_last_updated(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i))
+                    .build()
+            })
+            .collect()
+    }
 
-        // Variables
-        let icon_id = Uuid::now_v7();
-
-        // Mocks
-        icons
-            .expect_exists()
-            .withf(move |input| input.icon_id == icon_id)
-            .times(1)
-            .return_once(|_| Ok(false));
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(MockScriptsStorage::new()),
+    fn service(
+        storage: MockScriptsStorage,
+        store: MockStoreClient,
+        transactor: Arc<FakeTransactor>,
+    ) -> DefaultScriptsService {
+        DefaultScriptsService::new(
+            Arc::new(storage),
+            Arc::new(store),
             Arc::new(MockUsersService::new()),
-            Arc::new(icons),
-            Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
-            Arc::new(FakeTransactor::new()),
+            transactor,
         )
-        .create(NewScript {
-            user_id: Uuid::now_v7(),
-            name: "My Script".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            is_public: false,
-            icon_id: Some(icon_id),
-            script: "echo hello".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: "parser".to_string(),
-            uses_browser: false,
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::InvalidInput(_)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn creating_a_script_fails_when_its_icon_cant_be_looked_up() {
-        // Init
-        let mut icons = MockIconsService::new();
-
-        // Mocks
-        icons
-            .expect_exists()
-            .times(1)
-            .return_once(|_| Err(IconsError::Storage("boom".to_string())));
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(MockScriptsStorage::new()),
-            Arc::new(MockUsersService::new()),
-            Arc::new(icons),
-            Arc::new(MockUuidProvider::new()),
-            Arc::new(MockClockProvider::new()),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(NewScript {
-            user_id: Uuid::now_v7(),
-            name: "My Script".to_string(),
-            description: String::new(),
-            short_description: String::new(),
-            is_public: false,
-            icon_id: Some(Uuid::now_v7()),
-            script: "echo hello".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: "parser".to_string(),
-            uses_browser: false,
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::Storage(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn fetches_a_script_by_id() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
+    async fn fetches_a_script_with_its_source_from_the_store() {
         // Variables
-        let script = FakeScript::new().build();
+        let metadata = FakeScriptMetadata::new().build();
+        let id = metadata.id;
 
         // Mocks
-        let returned_script = script.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(script.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_script)));
-
-        // Run
-        let fetched = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .fetch_by_id(script.id())
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(fetched, Some(script));
-    }
-
-    #[tokio::test]
-    async fn fetching_an_unknown_id_returns_none() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-        let id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_fetch_by_id()
+        let mut store = MockStoreClient::new();
+        let served = store_script(&metadata, Some("return 1"));
+        store
+            .expect_fetch_script()
             .with(eq(id))
             .times(1)
-            .return_once(|_| Ok(None));
+            .return_once(move |_| Ok(Some(served)));
 
         // Run
-        let fetched = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
+        let script = service(
+            MockScriptsStorage::new(),
+            store,
             Arc::new(FakeTransactor::new()),
         )
         .fetch_by_id(id)
@@ -658,7 +502,49 @@ mod tests {
         .unwrap();
 
         // Asserts
-        assert_eq!(fetched, None);
+        assert_eq!(
+            script,
+            Some(Script {
+                metadata,
+                script: "return 1".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn fetching_a_script_the_store_doesnt_serve_returns_none() {
+        let mut store = MockStoreClient::new();
+        store.expect_fetch_script().return_once(|_| Ok(None));
+
+        let script = service(
+            MockScriptsStorage::new(),
+            store,
+            Arc::new(FakeTransactor::new()),
+        )
+        .fetch_by_id(Uuid::now_v7())
+        .await
+        .unwrap();
+
+        assert_eq!(script, None);
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_is_a_storage_error() {
+        let mut store = MockStoreClient::new();
+        store
+            .expect_fetch_script()
+            .return_once(|_| Err(StoreError("unreachable".to_string())));
+
+        let err = service(
+            MockScriptsStorage::new(),
+            store,
+            Arc::new(FakeTransactor::new()),
+        )
+        .fetch_by_id(Uuid::now_v7())
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, ScriptsError::Storage(_)), "{err:?}");
     }
 
     /// A user allowed `max_scripts` enabled scripts at once.
@@ -693,7 +579,7 @@ mod tests {
 
         // Variables
         let user = user_allowing(5);
-        let script = FakeScript::new().build();
+        let script = FakeScriptMetadata::new().build();
         let now = crate::testing::random_past_time();
         let users = users_resolving(&user);
 
@@ -718,9 +604,8 @@ mod tests {
         // Run
         DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(store_serving(std::slice::from_ref(&script))),
             Arc::new(users),
-            Arc::new(MockIconsService::new()),
-            Arc::new(MockUuidProvider::new()),
             Arc::new(clock_provider),
             transactor.clone(),
         )
@@ -733,6 +618,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enabling_a_script_the_store_doesnt_serve_fails_with_not_found() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let transactor = Arc::new(FakeTransactor::new());
+        storage.expect_enable().never();
+
+        // Run
+        let err = service(
+            storage,
+            store_serving(&[FakeScriptMetadata::new().build()]),
+            transactor.clone(),
+        )
+        .enable(Uuid::now_v7(), Uuid::now_v7())
+        .await
+        .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, ScriptsError::NotFound), "{err:?}");
+        assert_eq!(transactor.commits() + transactor.rollbacks(), 0);
+    }
+
+    #[tokio::test]
     async fn enabling_a_script_over_the_users_limit_fails_with_quota_exceeded() {
         // Init
         let mut storage = MockScriptsStorage::new();
@@ -740,7 +647,7 @@ mod tests {
 
         // Variables
         let user = user_allowing(5);
-        let script = FakeScript::new().build();
+        let script = FakeScriptMetadata::new().build();
         let users = users_resolving(&user);
 
         // Mocks
@@ -758,9 +665,8 @@ mod tests {
         // Run
         let err = DefaultScriptsService::new(
             Arc::new(storage),
+            Arc::new(store_serving(std::slice::from_ref(&script))),
             Arc::new(users),
-            Arc::new(MockIconsService::new()),
-            Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
             transactor.clone(),
         )
@@ -780,7 +686,7 @@ mod tests {
 
         // Variables
         let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let script = FakeScriptMetadata::new().build();
 
         // Mocks
         // No users/count expectations: an already-enabled script
@@ -792,12 +698,9 @@ mod tests {
             .return_once(|_, _| Ok(true));
 
         // Run
-        DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(MockUuidProvider::new()),
-            Arc::new(MockClockProvider::new()),
+        service(
+            storage,
+            store_serving(std::slice::from_ref(&script)),
             Arc::new(FakeTransactor::new()),
         )
         .enable(user.id(), script.id())
@@ -809,135 +712,146 @@ mod tests {
     async fn disables_a_script_for_a_user() {
         // Init
         let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
-        let user = FakeUser::new().build();
-        let script = FakeScript::new().build();
+        let (user_id, script_id) = (Uuid::now_v7(), Uuid::now_v7());
 
         // Mocks
         storage
             .expect_disable()
-            .with(eq(user.id()), eq(script.id()))
+            .with(eq(user_id), eq(script_id))
             .times(1)
             .return_once(|_, _| Ok(()));
 
         // Run
-        DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
+        service(
+            storage,
+            MockStoreClient::new(),
             Arc::new(FakeTransactor::new()),
         )
-        .disable(user.id(), script.id())
+        .disable(user_id, script_id)
         .await
         .unwrap();
     }
 
-    /// `metadata` as a storage listing returns it, with the cursor
-    /// resuming right after it — at a whole second, as stored.
-    fn listed(metadata: &ScriptMetadata) -> (ScriptMetadata, ScriptsCursor) {
-        let secs = metadata
-            .last_updated()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let cursor = ScriptsCursor {
+    fn enabled_at(script: &ScriptMetadata, secs: u64) -> ScriptsCursor {
+        ScriptsCursor {
             sorted_at: UNIX_EPOCH + Duration::from_secs(secs),
-            id: metadata.id(),
-        };
-        (metadata.clone(), cursor)
+            id: script.id,
+        }
     }
 
     #[tokio::test]
-    async fn lists_the_scripts_enabled_for_a_user() {
+    async fn lists_the_scripts_enabled_for_a_user_as_the_store_serves_them() {
         // Init
         let mut storage = MockScriptsStorage::new();
 
         // Variables
-        let user = FakeUser::new().build();
-        let scripts = vec![
-            FakeScriptMetadata::new().build(),
-            FakeScriptMetadata::new().build(),
+        let user_id = Uuid::now_v7();
+        let scripts = scripts_updated_a_second_apart(3);
+        let enabled = vec![
+            enabled_at(&scripts[0], 1_700_000_100),
+            enabled_at(&scripts[2], 1_700_000_050),
         ];
 
         // Mocks
-        let returned = scripts.iter().map(listed).collect();
         storage
             .expect_list_enabled()
-            .with(eq(user.id()), eq(None), eq(DEFAULT_PAGE_SIZE + 1))
+            .with(eq(user_id), eq(None), eq(DEFAULT_PAGE_SIZE + 1))
             .times(1)
-            .return_once(move |_, _, _| Ok(returned));
+            .return_once(move |_, _, _| Ok(enabled));
 
         // Run
-        let page = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .list_enabled(ListUserScripts {
-                user_id: user.id(),
-                page_size: 0,
-                page_token: String::new(),
-            })
-            .await
-            .unwrap();
+        let page = service(
+            storage,
+            store_serving(&scripts),
+            Arc::new(FakeTransactor::new()),
+        )
+        .list_enabled(ListUserScripts {
+            user_id,
+            page_size: 0,
+            page_token: String::new(),
+        })
+        .await
+        .unwrap();
 
         // Asserts
         assert_eq!(
             page,
             ScriptMetadataPage {
-                scripts,
+                scripts: vec![scripts[0].clone(), scripts[2].clone()],
                 next_page_token: None,
             }
         );
     }
 
     #[tokio::test]
-    async fn a_full_page_of_enabled_scripts_hands_out_a_token_resuming_after_it() {
+    async fn an_enabled_script_the_store_no_longer_serves_is_left_out_without_shifting_pages() {
         // Init
         let mut storage = MockScriptsStorage::new();
 
         // Variables
-        let user = FakeUser::new().build();
-        let scripts: Vec<_> = (0..3).map(|_| FakeScriptMetadata::new().build()).collect();
-        let last_of_page = listed(&scripts[1]).1;
+        let user_id = Uuid::now_v7();
+        let scripts = scripts_updated_a_second_apart(3);
+        let gone = FakeScriptMetadata::new().build();
+        let enabled = vec![
+            enabled_at(&scripts[0], 1_700_000_300),
+            enabled_at(&gone, 1_700_000_200),
+            enabled_at(&scripts[1], 1_700_000_100),
+        ];
+        let last_of_page = enabled[1];
 
         // Mocks
-        let returned = scripts.iter().map(listed).collect();
         storage
             .expect_list_enabled()
-            .with(eq(user.id()), eq(None), eq(3))
+            .with(eq(user_id), eq(None), eq(3))
             .times(1)
-            .return_once(move |_, _, _| Ok(returned));
-        storage
-            .expect_list_enabled()
-            .with(eq(user.id()), eq(Some(last_of_page)), eq(3))
-            .times(1)
-            .return_once(|_, _, _| Ok(Vec::new()));
-        let service = service_with_storage(storage, Arc::new(FakeTransactor::new()));
+            .return_once(move |_, _, _| Ok(enabled));
 
         // Run
-        let page = service
-            .list_enabled(ListUserScripts {
-                user_id: user.id(),
-                page_size: 2,
-                page_token: String::new(),
-            })
-            .await
-            .unwrap();
-        let next_page = service
-            .list_enabled(ListUserScripts {
-                user_id: user.id(),
-                page_size: 2,
-                page_token: page.next_page_token.clone().unwrap(),
-            })
-            .await
-            .unwrap();
+        let page = service(
+            storage,
+            store_serving(&scripts),
+            Arc::new(FakeTransactor::new()),
+        )
+        .list_enabled(ListUserScripts {
+            user_id,
+            page_size: 2,
+            page_token: String::new(),
+        })
+        .await
+        .unwrap();
 
         // Asserts
-        assert_eq!(page.scripts, scripts[..2]);
         assert_eq!(
-            next_page,
+            page,
+            ScriptMetadataPage {
+                scripts: vec![scripts[0].clone()],
+                next_page_token: Some(encode_page_token(&last_of_page)),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_with_nothing_enabled_lists_nothing_without_asking_the_store() {
+        let mut storage = MockScriptsStorage::new();
+        storage
+            .expect_list_enabled()
+            .return_once(|_, _, _| Ok(Vec::new()));
+
+        let page = service(
+            storage,
+            MockStoreClient::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .list_enabled(ListUserScripts {
+            user_id: Uuid::now_v7(),
+            page_size: 0,
+            page_token: String::new(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            page,
             ScriptMetadataPage {
                 scripts: Vec::new(),
                 next_page_token: None,
@@ -947,32 +861,29 @@ mod tests {
 
     #[tokio::test]
     async fn listing_enabled_scripts_caps_the_page_size() {
-        // Init
         let mut storage = MockScriptsStorage::new();
-
-        // Variables
-        let user = FakeUser::new().build();
-
-        // Mocks
         storage
             .expect_list_enabled()
-            .with(eq(user.id()), eq(None), eq(MAX_PAGE_SIZE + 1))
+            .with(always(), eq(None), eq(MAX_PAGE_SIZE + 1))
             .times(1)
             .return_once(|_, _, _| Ok(Vec::new()));
 
-        // Run
-        service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .list_enabled(ListUserScripts {
-                user_id: user.id(),
-                page_size: u32::MAX,
-                page_token: String::new(),
-            })
-            .await
-            .unwrap();
+        service(
+            storage,
+            MockStoreClient::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .list_enabled(ListUserScripts {
+            user_id: Uuid::now_v7(),
+            page_size: u32::MAX,
+            page_token: String::new(),
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn listing_enabled_scripts_with_a_malformed_page_token_fails_with_invalid_input() {
+    async fn listing_with_a_malformed_page_token_fails_with_invalid_input() {
         for page_token in [
             "nope",
             "12_not-a-uuid",
@@ -981,11 +892,23 @@ mod tests {
             // Init
             let mut storage = MockScriptsStorage::new();
             storage.expect_list_enabled().never();
+            let service = service(
+                storage,
+                MockStoreClient::new(),
+                Arc::new(FakeTransactor::new()),
+            );
 
             // Run
-            let err = service_with_storage(storage, Arc::new(FakeTransactor::new()))
+            let enabled = service
                 .list_enabled(ListUserScripts {
                     user_id: Uuid::now_v7(),
+                    page_size: 0,
+                    page_token: page_token.to_string(),
+                })
+                .await
+                .unwrap_err();
+            let public = service
+                .list_public(ListPublicScripts {
                     page_size: 0,
                     page_token: page_token.to_string(),
                 })
@@ -994,37 +917,25 @@ mod tests {
 
             // Asserts
             assert!(
-                matches!(err, ScriptsError::InvalidInput(_)),
-                "{page_token}: {err:?}"
+                matches!(enabled, ScriptsError::InvalidInput(_)),
+                "{page_token}: {enabled:?}"
+            );
+            assert!(
+                matches!(public, ScriptsError::InvalidInput(_)),
+                "{page_token}: {public:?}"
             );
         }
     }
 
     #[tokio::test]
-    async fn lists_the_public_scripts_a_page_at_a_time() {
+    async fn lists_every_served_script_most_recently_updated_first_a_page_at_a_time() {
         // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Variables
-        let scripts: Vec<_> = (0..3)
-            .map(|_| FakeScriptMetadata::new().with_is_public(true).build())
-            .collect();
-        let last_of_page = listed(&scripts[1]).1;
-
-        // Mocks
-        let first_page = scripts.iter().map(listed).collect();
-        storage
-            .expect_list_public()
-            .with(eq(None), eq(3))
-            .times(1)
-            .return_once(move |_, _| Ok(first_page));
-        let second_page = vec![listed(&scripts[2])];
-        storage
-            .expect_list_public()
-            .with(eq(Some(last_of_page)), eq(3))
-            .times(1)
-            .return_once(move |_, _| Ok(second_page));
-        let service = service_with_storage(storage, Arc::new(FakeTransactor::new()));
+        let scripts = scripts_updated_a_second_apart(3);
+        let service = service(
+            MockScriptsStorage::new(),
+            store_serving(&scripts),
+            Arc::new(FakeTransactor::new()),
+        );
 
         // Run
         let page = service
@@ -1043,14 +954,203 @@ mod tests {
             .unwrap();
 
         // Asserts
-        assert_eq!(page.scripts, scripts[..2]);
+        assert_eq!(page.scripts, vec![scripts[2].clone(), scripts[1].clone()]);
         assert_eq!(
             next_page,
             ScriptMetadataPage {
-                scripts: scripts[2..].to_vec(),
+                scripts: vec![scripts[0].clone()],
                 next_page_token: None,
             }
         );
+        assert!(page.scripts.iter().all(ScriptMetadata::is_public));
+    }
+
+    #[tokio::test]
+    async fn scripts_updated_within_the_same_second_page_by_id() {
+        // Init
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let scripts: Vec<_> = (0..3)
+            .map(|_| FakeScriptMetadata::new().with_last_updated(at).build())
+            .collect();
+        let service = service(
+            MockScriptsStorage::new(),
+            store_serving(&scripts),
+            Arc::new(FakeTransactor::new()),
+        );
+
+        // Run
+        let mut listed = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let page = service
+                .list_public(ListPublicScripts {
+                    page_size: 1,
+                    page_token,
+                })
+                .await
+                .unwrap();
+            listed.extend(page.scripts);
+            match page.next_page_token {
+                Some(token) => page_token = token,
+                None => break,
+            }
+        }
+
+        // Asserts: later UUIDv7 ids first.
+        assert_eq!(
+            listed,
+            vec![scripts[2].clone(), scripts[1].clone(), scripts[0].clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_every_served_script_filtered_with_the_total() {
+        // Init
+        let mut scripts = scripts_updated_a_second_apart(4);
+        scripts[0] = FakeScriptMetadata::new().with_name("Ameli").build();
+        scripts[1] = FakeScriptMetadata::new()
+            .with_name("Free Mobile")
+            .with_type("scraper")
+            .build();
+        scripts[2] = FakeScriptMetadata::new()
+            .with_name("AMELI pro")
+            .with_type("scraper")
+            .build();
+        let service = service(
+            MockScriptsStorage::new(),
+            store_serving(&scripts),
+            Arc::new(FakeTransactor::new()),
+        );
+
+        // Run
+        let all = service.list_all(ListScripts::all(1, 2)).await.unwrap();
+        let filtered = service
+            .list_all(ListScripts {
+                script_type: Some("scraper".to_string()),
+                name_contains: Some("ameli".to_string()),
+                is_public: Some(true),
+                ..ListScripts::all(0, 10)
+            })
+            .await
+            .unwrap();
+        let owned = service
+            .list_all(ListScripts {
+                owner_user_id: Some(Uuid::now_v7()),
+                ..ListScripts::all(0, 10)
+            })
+            .await
+            .unwrap();
+        let private = service
+            .list_all(ListScripts {
+                is_public: Some(false),
+                ..ListScripts::all(0, 10)
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(all.total, 4);
+        assert_eq!(all.scripts.len(), 2);
+        assert_eq!(
+            filtered,
+            ScriptsPage {
+                scripts: vec![scripts[2].clone()],
+                total: 1,
+            }
+        );
+        assert_eq!(owned.total, 0);
+        assert_eq!(private.total, 0);
+    }
+
+    #[tokio::test]
+    async fn disables_every_script_of_a_user() {
+        // Init
+        let mut storage = MockScriptsStorage::new();
+        let user_id = Uuid::now_v7();
+
+        // Mocks
+        storage
+            .expect_delete_all_for_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(2));
+
+        // Run
+        let disabled = service(
+            storage,
+            MockStoreClient::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .delete_all_for_user(DeleteUserScripts { user_id })
+        .await
+        .unwrap();
+
+        // Asserts
+        assert_eq!(disabled, 2);
+    }
+
+    #[tokio::test]
+    async fn stats_count_the_served_scripts_all_public() {
+        let stats = service(
+            MockScriptsStorage::new(),
+            store_serving(&scripts_updated_a_second_apart(3)),
+            Arc::new(FakeTransactor::new()),
+        )
+        .stats()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            stats,
+            ScriptsStats {
+                script_count: 3,
+                public_script_count: 3
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_the_scripts_a_user_enabled() {
+        let mut storage = MockScriptsStorage::new();
+        let user_id = Uuid::now_v7();
+        storage
+            .expect_count_enabled_for_user()
+            .with(eq(user_id))
+            .times(1)
+            .return_once(|_| Ok(4));
+
+        let count = service(
+            storage,
+            MockStoreClient::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .count_enabled_for_user(CountUserEnabledScripts { user_id })
+        .await
+        .unwrap();
+
+        assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn counts_the_users_who_enabled_a_script() {
+        let mut storage = MockScriptsStorage::new();
+        let script_id = Uuid::now_v7();
+        storage
+            .expect_count_enabled_by()
+            .with(eq(script_id))
+            .times(1)
+            .return_once(|_| Ok(3));
+
+        let count = service(
+            storage,
+            MockStoreClient::new(),
+            Arc::new(FakeTransactor::new()),
+        )
+        .count_enabled_by(CountScriptEnabledBy { script_id })
+        .await
+        .unwrap();
+
+        assert_eq!(count, 3);
     }
 
     #[test]
@@ -1064,490 +1164,5 @@ mod tests {
             parse_page_token(&encode_page_token(&cursor)).unwrap(),
             Some(cursor)
         );
-    }
-
-    #[tokio::test]
-    async fn updates_a_script_and_increments_its_version() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let mut clock_provider = MockClockProvider::new();
-        let mut icons = MockIconsService::new();
-
-        // Variables
-        let existing = FakeScript::new()
-            .with_version(1)
-            .with_uses_browser(false)
-            .build();
-        let now = crate::testing::random_past_time();
-        let icon_id = Uuid::now_v7();
-
-        // Mocks
-        let returned_existing = existing.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(existing.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_existing)));
-        icons
-            .expect_exists()
-            .withf(move |input| input.icon_id == icon_id)
-            .times(1)
-            .return_once(|_| Ok(true));
-        clock_provider.expect_now().times(1).return_const(now);
-        storage
-            .expect_update()
-            .withf(move |script| script.version() == 2 && script.uses_browser())
-            .times(1)
-            .return_once(|_| Ok(()));
-
-        // Run
-        let transactor = Arc::new(FakeTransactor::new());
-        let updated = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(icons),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            transactor.clone(),
-        )
-        .update(UpdateScript {
-            id: existing.id(),
-            name: "New Name".to_string(),
-            description: "New description".to_string(),
-            short_description: "New short description".to_string(),
-            is_public: true,
-            icon_id: Some(icon_id),
-            script: "echo updated".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: "parser".to_string(),
-            uses_browser: true,
-        })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!((transactor.commits(), transactor.rollbacks()), (1, 0));
-        assert_eq!(updated.version(), 2);
-        assert_eq!(updated.name(), "New Name");
-        assert_eq!(updated.icon_id(), Some(icon_id));
-        assert_eq!(updated.last_updated(), now);
-        assert_eq!(updated.checksum(), compute_checksum("echo updated"));
-        assert!(updated.uses_browser());
-    }
-
-    #[tokio::test]
-    async fn updating_an_unknown_script_fails_with_not_found() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-        let id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_fetch_by_id()
-            .with(eq(id))
-            .times(1)
-            .return_once(|_| Ok(None));
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .update(UpdateScript {
-            id,
-            name: "New Name".to_string(),
-            description: "New description".to_string(),
-            short_description: "New short description".to_string(),
-            is_public: false,
-            icon_id: None,
-            script: "echo updated".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: "parser".to_string(),
-            uses_browser: false,
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::NotFound));
-    }
-
-    #[tokio::test]
-    async fn creating_a_script_with_an_empty_type_fails_with_invalid_input() {
-        // Init
-        let storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-        let script = FakeScript::new().build();
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(NewScript {
-            user_id: script.user_id(),
-            name: script.name().to_string(),
-            description: script.description().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            icon_id: script.icon_id(),
-            script: script.script().to_string(),
-            settings: script.settings().clone(),
-            r#type: String::new(),
-            uses_browser: script.uses_browser(),
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::InvalidInput(_)));
-    }
-
-    #[tokio::test]
-    async fn creating_a_script_with_an_unsupported_type_fails_with_invalid_input() {
-        // Init
-        let storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-        let script = FakeScript::new().build();
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .create(NewScript {
-            user_id: script.user_id(),
-            name: script.name().to_string(),
-            description: script.description().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            icon_id: script.icon_id(),
-            script: script.script().to_string(),
-            settings: script.settings().clone(),
-            r#type: "spreadsheet".to_string(),
-            uses_browser: script.uses_browser(),
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::InvalidInput(_)));
-    }
-
-    #[tokio::test]
-    async fn updating_a_script_with_an_unsupported_type_fails_with_invalid_input() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let clock_provider = MockClockProvider::new();
-        let existing = FakeScript::new().build();
-
-        // Mocks
-        let returned_existing = existing.clone();
-        storage
-            .expect_fetch_by_id()
-            .with(eq(existing.id()))
-            .times(1)
-            .return_once(move |_| Ok(Some(returned_existing)));
-
-        // Run
-        let err = DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(uuid_provider),
-            Arc::new(clock_provider),
-            Arc::new(FakeTransactor::new()),
-        )
-        .update(UpdateScript {
-            id: existing.id(),
-            name: "New Name".to_string(),
-            description: "New description".to_string(),
-            short_description: "New short description".to_string(),
-            is_public: true,
-            icon_id: None,
-            script: "echo updated".to_string(),
-            settings: ScriptSettings::default(),
-            r#type: String::new(),
-            uses_browser: false,
-        })
-        .await
-        .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::InvalidInput(_)));
-    }
-
-    #[test]
-    fn compute_checksum_is_deterministic() {
-        assert_eq!(compute_checksum("return 1"), compute_checksum("return 1"));
-    }
-
-    #[test]
-    fn compute_checksum_differs_for_different_content() {
-        assert_ne!(compute_checksum("return 1"), compute_checksum("return 2"));
-    }
-
-    #[test]
-    fn compute_checksum_is_a_64_char_hex_string() {
-        let checksum = compute_checksum("return 1");
-
-        assert_eq!(checksum.len(), 64);
-        assert!(checksum.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    fn service_with_storage(
-        storage: MockScriptsStorage,
-        transactor: Arc<FakeTransactor>,
-    ) -> DefaultScriptsService {
-        DefaultScriptsService::new(
-            Arc::new(storage),
-            Arc::new(MockUsersService::new()),
-            Arc::new(MockIconsService::new()),
-            Arc::new(MockUuidProvider::new()),
-            Arc::new(MockClockProvider::new()),
-            transactor,
-        )
-    }
-
-    #[tokio::test]
-    async fn lists_a_page_of_every_script() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Variables
-        let scripts = vec![FakeScript::new().build(), FakeScript::new().build()];
-
-        // Mocks
-        let returned = scripts.clone();
-        storage
-            .expect_list_all()
-            .with(eq(ListScripts {
-                is_public: Some(true),
-                ..ListScripts::all(20, 2)
-            }))
-            .times(1)
-            .return_once(move |_| Ok((returned, 30)));
-
-        // Run
-        let page = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .list_all(ListScripts {
-                is_public: Some(true),
-                ..ListScripts::all(20, 2)
-            })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(page, ScriptsPage { scripts, total: 30 });
-    }
-
-    #[tokio::test]
-    async fn sets_whether_a_script_is_public() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_set_public()
-            .with(eq(script_id), eq(false))
-            .times(1)
-            .return_once(|_, _| Ok(true));
-
-        // Run
-        service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .set_public(SetScriptVisibility {
-                script_id,
-                is_public: false,
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn setting_the_visibility_of_an_unknown_script_fails_with_not_found() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Mocks
-        storage
-            .expect_set_public()
-            .times(1)
-            .return_once(|_, _| Ok(false));
-
-        // Run
-        let err = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .set_public(SetScriptVisibility {
-                script_id: Uuid::now_v7(),
-                is_public: true,
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::NotFound));
-    }
-
-    #[tokio::test]
-    async fn deletes_a_script_in_one_unit_of_work() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let transactor = Arc::new(FakeTransactor::new());
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_delete()
-            .with(eq(script_id))
-            .times(1)
-            .return_once(|_| Ok(true));
-
-        // Run
-        service_with_storage(storage, transactor.clone())
-            .delete(DeleteScript { script_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(transactor.commits(), 1);
-    }
-
-    #[tokio::test]
-    async fn deleting_an_unknown_script_fails_with_not_found_and_rolls_back() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let transactor = Arc::new(FakeTransactor::new());
-
-        // Mocks
-        storage.expect_delete().times(1).return_once(|_| Ok(false));
-
-        // Run
-        let err = service_with_storage(storage, transactor.clone())
-            .delete(DeleteScript {
-                script_id: Uuid::now_v7(),
-            })
-            .await
-            .unwrap_err();
-
-        // Asserts
-        assert!(matches!(err, ScriptsError::NotFound));
-        assert_eq!(transactor.rollbacks(), 1);
-    }
-
-    #[tokio::test]
-    async fn deletes_every_script_of_a_user() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-        let transactor = Arc::new(FakeTransactor::new());
-        let user_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_delete_all_for_user()
-            .with(eq(user_id))
-            .times(1)
-            .return_once(|_| Ok(2));
-
-        // Run
-        let deleted = service_with_storage(storage, transactor.clone())
-            .delete_all_for_user(DeleteUserScripts { user_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(deleted, 2);
-        assert_eq!(transactor.commits(), 1);
-    }
-
-    #[tokio::test]
-    async fn stats_count_every_script_and_the_public_ones() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Mocks
-        storage.expect_stats().times(1).return_once(|| Ok((5, 3)));
-
-        // Run
-        let stats = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .stats()
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(
-            stats,
-            ScriptsStats {
-                script_count: 5,
-                public_script_count: 3
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn counts_the_scripts_a_user_enabled() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Variables
-        let user_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_count_enabled_for_user()
-            .with(eq(user_id))
-            .times(1)
-            .return_once(|_| Ok(4));
-
-        // Run
-        let count = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .count_enabled_for_user(CountUserEnabledScripts { user_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(count, 4);
-    }
-
-    #[tokio::test]
-    async fn counts_the_users_who_enabled_a_script() {
-        // Init
-        let mut storage = MockScriptsStorage::new();
-
-        // Variables
-        let script_id = Uuid::now_v7();
-
-        // Mocks
-        storage
-            .expect_count_enabled_by()
-            .with(eq(script_id))
-            .times(1)
-            .return_once(|_| Ok(3));
-
-        // Run
-        let count = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .count_enabled_by(CountScriptEnabledBy { script_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(count, 3);
     }
 }
