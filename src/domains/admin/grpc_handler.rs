@@ -1263,6 +1263,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        deprecated,
+        reason = "drives the retired script and icon writes, to check they're refused"
+    )]
     async fn script_and_icon_writes_are_refused_for_the_store() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
@@ -1329,6 +1333,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        deprecated,
+        reason = "drives the retired script and icon writes, to check they're refused"
+    )]
     async fn a_regular_user_cant_write_scripts_or_icons() {
         let (url, database) = start_server().await;
         let (_, token) = insert_user(&database, "alice", "user").await;
@@ -1377,6 +1385,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        deprecated,
+        reason = "drives the retired script and icon writes, to check they're refused"
+    )]
     async fn rejects_invalid_script_writes_before_refusing_them() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
