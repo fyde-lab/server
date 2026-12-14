@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package user_deletion.v1;
+
+// Lets a signed-in user delete their own user and everything it holds on
+// the server: its sessions (every device is signed out), enabled scripts,
+// changelog entries (the whole encrypted vault), and the user itself (its
+// OPAQUE record, wrapped master key and recovery key);
+// its size no longer counts against its account. Never the account itself:
+// the account (its plan, its other users) is managed outside of this
+// service, by an admin (see `admin.v1.AdminService.DeleteAccount`). Reports
+// uploaded from its runs aren't touched: they were never linked to it.
+//
+// Deleting needs the password proven again, through an OPAQUE login
+// exchange split across two RPCs like `users.v1`'s `StartLogin` and
+// `FinishLogin`, for the user of the calling session (identified by the
+// bearer token carried in the call's `authorization` metadata) rather than
+// a username field. The exchange never opens a session.
+service UserDeletionService {
+  // First step: the client sends an OPAQUE credential request derived from
+  // the password, and the server responds with a credential response plus a
+  // `deletion_id` correlating this call with `FinishDeleteUser`. Fails with
+  // FAILED_PRECONDITION, starting nothing, for an admin: an admin can't
+  // delete itself.
+  rpc StartDeleteUser(StartDeleteUserRequest) returns (StartDeleteUserResponse);
+
+  // Second and final step: the client sends the OPAQUE credential
+  // finalization proving knowledge of the password for the exchange
+  // `deletion_id` names (single-use, consumed whatever the outcome), and the
+  // server marks the user deleted. From then on the user can't sign in or
+  // be recovered, and every session of it, the calling one included, is
+  // refused with UNAUTHENTICATED: each device wipes its local state. The
+  // server then erases everything listed above in the background, shortly
+  // after (each user in one transaction: all of it or nothing, retried
+  // until it's done); the username stays taken until then. Fails with
+  // PERMISSION_DENIED, marking nothing, if the password doesn't check out
+  // or `deletion_id` is unknown, expired or another user's; with
+  // FAILED_PRECONDITION for an admin.
+  rpc FinishDeleteUser(FinishDeleteUserRequest) returns (FinishDeleteUserResponse);
+}
+
+message StartDeleteUserRequest {
+  // Serialized OPAQUE `CredentialRequest` message, derived from the user's
+  // password.
+  bytes opaque_request = 1;
+}
+
+message StartDeleteUserResponse {
+  // Opaque handle correlating this call with the `FinishDeleteUser` call
+  // that completes the exchange.
+  string deletion_id = 1;
+  // Serialized OPAQUE `CredentialResponse` message.
+  bytes opaque_response = 2;
+}
+
+message FinishDeleteUserRequest {
+  // The `deletion_id` returned by the matching `StartDeleteUser` call.
+  string deletion_id = 1;
+  // Serialized OPAQUE `CredentialFinalization` message.
+  bytes opaque_upload = 2;
+}
+
+message FinishDeleteUserResponse {}

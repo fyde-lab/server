@@ -253,15 +253,14 @@ pub trait UsersService: Send + Sync {
     /// Deletes `input.user_id`. Fails with [`UsersError::NotFound`] if the
     /// user doesn't exist. Everything referencing the user (its sessions,
     /// scripts, changelog entries) must be deleted first, by their own
-    /// domains — see `admin::AdminService::delete_user`.
+    /// domains — see `user_deletion::UserDeletionService::delete_user`.
     async fn delete(&self, input: DeleteUser) -> Result<()>;
 
-    /// Marks `input.user_id` as having asked to delete its account: from
-    /// then on it can't sign in or recover its account (its username reads
-    /// as unknown, to `finish_login`'s re-check inside its unit of work
-    /// too), until `account_deletion`'s purge job deletes it. Its sessions
-    /// are not closed here: `account_deletion` revokes them in the same unit
-    /// of work. A user marked already
+    /// Marks `input.user_id` as having asked to delete itself: from then
+    /// on it can't sign in or recover its account (its username reads as
+    /// unknown, to `finish_login`'s re-check inside its unit of work too),
+    /// until `user_deletion`'s purge job deletes it. Its sessions are not
+    /// closed here: `user_deletion` revokes them in the same unit of work. A user marked already
     /// keeps its first mark. Fails with [`UsersError::NotFound`] if the user
     /// doesn't exist.
     async fn mark_deleted(&self, input: MarkUserDeleted) -> Result<()>;

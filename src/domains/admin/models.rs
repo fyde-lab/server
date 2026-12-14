@@ -250,6 +250,16 @@ pub struct DeleteUser {
     pub user_id: Uuid,
 }
 
+/// Input to [`super::AdminService::delete_account`]. Nothing to validate
+/// beyond `account_id` being a UUID, which its type already guarantees.
+#[derive(Debug, Clone, PartialEq, Eq, Validate)]
+pub struct DeleteAccount {
+    /// The admin making the change, from its authenticated session — never
+    /// a request field.
+    pub actor_id: Uuid,
+    pub account_id: Uuid,
+}
+
 /// Input to [`super::AdminService::set_account_plan`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct SetAccountPlan {

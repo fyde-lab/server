@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
-use crate::domains::accounts::{self, AccountsError, AccountsService};
+use crate::domains::accounts::{self, AccountsService};
 use crate::domains::changelog;
 use crate::domains::scripts::{self, ScriptsService};
 use crate::domains::sessions::{self, SessionsService};
@@ -12,26 +12,26 @@ use crate::domains::users::{self, Role, User, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 
 use super::{
-    AccountDeletionError, AccountDeletionService, DeleteUserData, FinishDeleteAccount,
-    PurgeDeletedAccounts, Result, StartDeleteAccount,
+    DeleteUserData, FinishDeleteUser, PurgeDeletedUsers, Result, StartDeleteUser,
+    UserDeletionError, UserDeletionService,
 };
 
-fn invalid_input(errors: ValidationErrors) -> AccountDeletionError {
-    AccountDeletionError::InvalidInput(errors.to_string())
+fn invalid_input(errors: ValidationErrors) -> UserDeletionError {
+    UserDeletionError::InvalidInput(errors.to_string())
 }
 
-/// Wraps another domain's failure as an [`AccountDeletionError::Storage`],
+/// Wraps another domain's failure as a [`UserDeletionError::Storage`],
 /// prefixed with what was being attempted.
 fn storage_err<E: std::fmt::Display>(
     context: impl std::fmt::Display,
-) -> impl FnOnce(E) -> AccountDeletionError {
-    move |err| AccountDeletionError::Storage(format!("{context}: {err}"))
+) -> impl FnOnce(E) -> UserDeletionError {
+    move |err| UserDeletionError::Storage(format!("{context}: {err}"))
 }
 
-/// The default [`AccountDeletionService`]: checks the password through
+/// The default [`UserDeletionService`]: checks the password through
 /// `users`, then deletes through each domain owning a part of the user,
 /// through an injected [`Transactor`] so it's all or nothing.
-pub struct DefaultAccountDeletionService {
+pub struct DefaultUserDeletionService {
     users: Arc<dyn UsersService>,
     accounts: Arc<dyn AccountsService>,
     sessions: Arc<dyn SessionsService>,
@@ -40,7 +40,7 @@ pub struct DefaultAccountDeletionService {
     transactor: Arc<dyn Transactor>,
 }
 
-impl DefaultAccountDeletionService {
+impl DefaultUserDeletionService {
     pub fn new(
         users: Arc<dyn UsersService>,
         accounts: Arc<dyn AccountsService>,
@@ -64,22 +64,23 @@ impl DefaultAccountDeletionService {
             .fetch_by_id(users::FetchUserById { user_id })
             .await
             .map_err(storage_err(format!("failed to fetch user {user_id}")))?
-            .ok_or(AccountDeletionError::NotFound)
+            .ok_or(UserDeletionError::NotFound)
     }
 
     /// Fetches `user_id`, refusing an admin: deleting the last one would
     /// leave the deployment without anyone to administer it, and an admin
-    /// is never deleted by itself (see `admin::AdminService::delete_user`).
+    /// never deletes itself (see `admin::AdminService::delete_user`).
     async fn fetch_deletable_by_itself(&self, user_id: Uuid) -> Result<User> {
         let user = self.fetch_user(user_id).await?;
         if user.role() == Role::Admin {
-            return Err(AccountDeletionError::AdminAccount);
+            return Err(UserDeletionError::AdminUser);
         }
         Ok(user)
     }
 
-    /// Deletes `user` and everything it holds. Runs inside the caller's
-    /// unit of work. Children first: every table below references `users`.
+    /// Deletes `user` and everything it holds, but not its account. Runs
+    /// inside the caller's unit of work. Children first: every table below
+    /// references `users`.
     async fn erase(&self, user: &User) -> Result<()> {
         let user_id = user.id();
         let account_id = user.account_id();
@@ -109,14 +110,16 @@ impl DefaultAccountDeletionService {
             .delete(users::DeleteUser { user_id })
             .await
             .map_err(|err| match err {
-                UsersError::NotFound => AccountDeletionError::NotFound,
+                UsersError::NotFound => UserDeletionError::NotFound,
                 err => {
-                    AccountDeletionError::Storage(format!("failed to delete user {user_id}: {err}"))
+                    UserDeletionError::Storage(format!("failed to delete user {user_id}: {err}"))
                 }
             })?;
 
-        // What the user stored no longer counts against its account, in
-        // case the account outlives it.
+        // What the user stored no longer counts against its account, which
+        // outlives it: only `admin::AdminService::delete_account` deletes an
+        // account (it may keep pointing at the deleted user as its
+        // principal until then).
         self.accounts
             .release_size(accounts::ReleaseSize {
                 account_id,
@@ -125,35 +128,15 @@ impl DefaultAccountDeletionService {
             .await
             .map_err(storage_err(format!(
                 "failed to release user {user_id}'s size from account {account_id}"
-            )))?;
-
-        // Nested, so the failed `DELETE` an account that still has users
-        // makes only rolls back to its own savepoint, rather than aborting
-        // the whole unit of work. Every account has a single user today, so
-        // this always deletes it. If another user ever kept it alive, it
-        // would keep pointing at the deleted user as its principal.
-        let deleted = self
-            .transactor
-            .transaction(async {
-                self.accounts
-                    .delete(accounts::DeleteAccount { account_id })
-                    .await
-            })
-            .await;
-        match deleted {
-            Ok(()) | Err(AccountsError::HasUsers) => Ok(()),
-            Err(err) => Err(AccountDeletionError::Storage(format!(
-                "failed to delete account {account_id}: {err}"
-            ))),
-        }
+            )))
     }
 }
 
 #[async_trait]
-impl AccountDeletionService for DefaultAccountDeletionService {
-    async fn start_delete_account(&self, input: StartDeleteAccount) -> Result<(String, Vec<u8>)> {
+impl UserDeletionService for DefaultUserDeletionService {
+    async fn start_delete_user(&self, input: StartDeleteUser) -> Result<(String, Vec<u8>)> {
         input.validate().map_err(invalid_input)?;
-        let StartDeleteAccount {
+        let StartDeleteUser {
             user_id,
             opaque_request,
         } = input;
@@ -169,19 +152,19 @@ impl AccountDeletionService for DefaultAccountDeletionService {
             })
             .await
             .map_err(|err| match err {
-                UsersError::NotFound => AccountDeletionError::NotFound,
+                UsersError::NotFound => UserDeletionError::NotFound,
                 UsersError::Validation(_) => {
-                    AccountDeletionError::InvalidInput("invalid opaque_request".to_string())
+                    UserDeletionError::InvalidInput("invalid opaque_request".to_string())
                 }
-                err => AccountDeletionError::Storage(format!(
+                err => UserDeletionError::Storage(format!(
                     "failed to start the password check of user {user_id}: {err}"
                 )),
             })
     }
 
-    async fn finish_delete_account(&self, input: FinishDeleteAccount) -> Result<()> {
+    async fn finish_delete_user(&self, input: FinishDeleteUser) -> Result<()> {
         input.validate().map_err(invalid_input)?;
-        let FinishDeleteAccount {
+        let FinishDeleteUser {
             user_id,
             deletion_id,
             opaque_upload,
@@ -195,30 +178,30 @@ impl AccountDeletionService for DefaultAccountDeletionService {
             })
             .await
             .map_err(|err| match err {
-                UsersError::InvalidCredentials => AccountDeletionError::InvalidPassword,
+                UsersError::InvalidCredentials => UserDeletionError::InvalidPassword,
                 UsersError::Validation(_) => {
-                    AccountDeletionError::InvalidInput("invalid opaque_upload".to_string())
+                    UserDeletionError::InvalidInput("invalid opaque_upload".to_string())
                 }
-                err => AccountDeletionError::Storage(format!(
+                err => UserDeletionError::Storage(format!(
                     "failed to check the password of user {user_id}: {err}"
                 )),
             })?;
 
         // Only marked here: the purge job erases it (see
-        // `purge_deleted_accounts`). From now on, the user can no longer sign
+        // `purge_deleted_users`). From now on, the user can no longer sign
         // in, and every session it had is closed, open streams included (at
         // their next session check).
         self.transactor
             .transaction(async {
                 // Re-checked inside the unit of work: the user may have been
-                // promoted since `start_delete_account`.
+                // promoted since `start_delete_user`.
                 self.fetch_deletable_by_itself(user_id).await?;
                 self.users
                     .mark_deleted(users::MarkUserDeleted { user_id })
                     .await
                     .map_err(|err| match err {
-                        UsersError::NotFound => AccountDeletionError::NotFound,
-                        err => AccountDeletionError::Storage(format!(
+                        UsersError::NotFound => UserDeletionError::NotFound,
+                        err => UserDeletionError::Storage(format!(
                             "failed to mark user {user_id} deleted: {err}"
                         )),
                     })?;
@@ -246,9 +229,9 @@ impl AccountDeletionService for DefaultAccountDeletionService {
             .await
     }
 
-    async fn purge_deleted_accounts(&self, input: PurgeDeletedAccounts) -> Result<usize> {
+    async fn purge_deleted_users(&self, input: PurgeDeletedUsers) -> Result<usize> {
         input.validate().map_err(invalid_input)?;
-        let PurgeDeletedAccounts { limit } = input;
+        let PurgeDeletedUsers { limit } = input;
 
         // Every marked user this pass tried without erasing, left out of
         // the next listings so they never hold back the users behind them.
@@ -277,7 +260,7 @@ impl AccountDeletionService for DefaultAccountDeletionService {
                             Ok(user) if user.is_deleted() => self.erase(&user).await.map(|()| true),
                             // Unmarked can't happen; gone already is another
                             // pass (or an admin) having deleted it meanwhile.
-                            Ok(_) | Err(AccountDeletionError::NotFound) => Ok(false),
+                            Ok(_) | Err(UserDeletionError::NotFound) => Ok(false),
                             Err(err) => Err(err),
                         }
                     })
@@ -287,7 +270,7 @@ impl AccountDeletionService for DefaultAccountDeletionService {
                     // Skipped too: were it still listed, the pass would never end.
                     Ok(false) => skipped.push(user_id),
                     Err(err) => {
-                        tracing::error!(error = %err, %user_id, "failed to purge a deleted account");
+                        tracing::error!(error = %err, %user_id, "failed to purge a deleted user");
                         skipped.push(user_id);
                     }
                 }
@@ -308,7 +291,7 @@ mod tests {
     use mockall::predicate::*;
     use std::time::UNIX_EPOCH;
 
-    /// Every dependency of [`DefaultAccountDeletionService`], as bare mocks
+    /// Every dependency of [`DefaultUserDeletionService`], as bare mocks
     /// each test sets its own expectations on.
     struct Mocks {
         users: MockUsersService,
@@ -329,8 +312,8 @@ mod tests {
             }
         }
 
-        fn service(self, transactor: Arc<FakeTransactor>) -> DefaultAccountDeletionService {
-            DefaultAccountDeletionService::new(
+        fn service(self, transactor: Arc<FakeTransactor>) -> DefaultUserDeletionService {
+            DefaultUserDeletionService::new(
                 Arc::new(self.users),
                 Arc::new(self.accounts),
                 Arc::new(self.sessions),
@@ -350,13 +333,9 @@ mod tests {
             .return_once(move |_| Ok(Some(returned)));
     }
 
-    /// Sets up every step of erasing `user`, the account's deletion
-    /// answering `account_deleted`.
-    fn expect_erasure(
-        mocks: &mut Mocks,
-        user: &User,
-        account_deleted: std::result::Result<(), AccountsError>,
-    ) {
+    /// Sets up every step of erasing `user`. Its account is never deleted:
+    /// `MockAccountsService` fails the test if `delete` is called.
+    fn expect_erasure(mocks: &mut Mocks, user: &User) {
         let user_id = user.id();
         mocks
             .scripts
@@ -391,18 +370,10 @@ mod tests {
             }))
             .times(1)
             .return_once(|_| Ok(()));
-        mocks
-            .accounts
-            .expect_delete()
-            .with(eq(accounts::DeleteAccount {
-                account_id: user.account_id(),
-            }))
-            .times(1)
-            .return_once(move |_| account_deleted);
     }
 
-    fn finish_input(user: &User) -> FinishDeleteAccount {
-        FinishDeleteAccount {
+    fn finish_input(user: &User) -> FinishDeleteUser {
+        FinishDeleteUser {
             user_id: user.id(),
             deletion_id: "the-deletion".to_string(),
             opaque_upload: b"the-upload".to_vec(),
@@ -426,7 +397,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_user_everything_it_owns_and_its_account_in_one_unit_of_work() {
+    async fn deletes_a_user_and_everything_it_owns_but_not_its_account_in_one_unit_of_work() {
         // Init
         let mut mocks = Mocks::new();
         let transactor = Arc::new(FakeTransactor::new());
@@ -436,7 +407,7 @@ mod tests {
 
         // Mocks
         expect_user(&mut mocks.users, &user);
-        expect_erasure(&mut mocks, &user, Ok(()));
+        expect_erasure(&mut mocks, &user);
 
         // Run
         mocks
@@ -445,34 +416,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts: the account deletion's savepoint, then the whole unit.
-        assert_eq!(transactor.commits(), 2);
-        assert_eq!(transactor.rollbacks(), 0);
-    }
-
-    #[tokio::test]
-    async fn deleting_a_user_keeps_an_account_another_user_still_belongs_to() {
-        // Init
-        let mut mocks = Mocks::new();
-        let transactor = Arc::new(FakeTransactor::new());
-
-        // Variables
-        let user = FakeUser::new().build();
-
-        // Mocks
-        expect_user(&mut mocks.users, &user);
-        expect_erasure(&mut mocks, &user, Err(AccountsError::HasUsers));
-
-        // Run
-        mocks
-            .service(transactor.clone())
-            .delete_user(DeleteUserData { user_id: user.id() })
-            .await
-            .unwrap();
-
-        // Asserts: only the account deletion's savepoint is rolled back.
-        assert_eq!(transactor.rollbacks(), 1);
+        // Asserts: one unit of work, its size released from its account
+        // (see `expect_erasure`), the account itself left in place.
         assert_eq!(transactor.commits(), 1);
+        assert_eq!(transactor.rollbacks(), 0);
     }
 
     #[tokio::test]
@@ -501,7 +448,7 @@ mod tests {
             .unwrap_err();
 
         // Asserts
-        assert!(matches!(err, AccountDeletionError::Storage(_)));
+        assert!(matches!(err, UserDeletionError::Storage(_)));
         assert_eq!(transactor.rollbacks(), 1);
         assert_eq!(transactor.commits(), 0);
     }
@@ -529,7 +476,7 @@ mod tests {
             .unwrap_err();
 
         // Asserts
-        assert!(matches!(err, AccountDeletionError::NotFound));
+        assert!(matches!(err, UserDeletionError::NotFound));
         assert_eq!(transactor.rollbacks(), 1);
     }
 
@@ -556,7 +503,7 @@ mod tests {
         // Run
         let started = mocks
             .service(Arc::new(FakeTransactor::new()))
-            .start_delete_account(StartDeleteAccount {
+            .start_delete_user(StartDeleteUser {
                 user_id: user.id(),
                 opaque_request: b"the-request".to_vec(),
             })
@@ -571,7 +518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_cant_start_deleting_its_own_account() {
+    async fn an_admin_cant_start_deleting_itself() {
         // Init
         let mut mocks = Mocks::new();
 
@@ -584,7 +531,7 @@ mod tests {
         // Run
         let err = mocks
             .service(Arc::new(FakeTransactor::new()))
-            .start_delete_account(StartDeleteAccount {
+            .start_delete_user(StartDeleteUser {
                 user_id: admin.id(),
                 opaque_request: b"the-request".to_vec(),
             })
@@ -592,7 +539,7 @@ mod tests {
             .unwrap_err();
 
         // Asserts
-        assert!(matches!(err, AccountDeletionError::AdminAccount));
+        assert!(matches!(err, UserDeletionError::AdminUser));
     }
 
     #[tokio::test]
@@ -623,7 +570,7 @@ mod tests {
         // Run
         mocks
             .service(transactor.clone())
-            .finish_delete_account(finish_input(&user))
+            .finish_delete_user(finish_input(&user))
             .await
             .unwrap();
 
@@ -658,12 +605,12 @@ mod tests {
         // Run
         let err = mocks
             .service(transactor.clone())
-            .finish_delete_account(finish_input(&user))
+            .finish_delete_user(finish_input(&user))
             .await
             .unwrap_err();
 
         // Asserts: the mark is rolled back with it.
-        assert!(matches!(err, AccountDeletionError::Storage(_)));
+        assert!(matches!(err, UserDeletionError::Storage(_)));
         assert_eq!(transactor.commits(), 0);
         assert_eq!(transactor.rollbacks(), 1);
     }
@@ -683,12 +630,12 @@ mod tests {
         // Run
         let err = mocks
             .service(transactor.clone())
-            .finish_delete_account(finish_input(&user))
+            .finish_delete_user(finish_input(&user))
             .await
             .unwrap_err();
 
         // Asserts
-        assert!(matches!(err, AccountDeletionError::InvalidPassword));
+        assert!(matches!(err, UserDeletionError::InvalidPassword));
         assert_eq!(transactor.commits() + transactor.rollbacks(), 0);
     }
 
@@ -708,12 +655,12 @@ mod tests {
         // Run
         let err = mocks
             .service(transactor.clone())
-            .finish_delete_account(finish_input(&admin))
+            .finish_delete_user(finish_input(&admin))
             .await
             .unwrap_err();
 
         // Asserts
-        assert!(matches!(err, AccountDeletionError::AdminAccount));
+        assert!(matches!(err, UserDeletionError::AdminUser));
         assert_eq!(transactor.rollbacks(), 1);
     }
 
@@ -724,14 +671,14 @@ mod tests {
 
         let err = Mocks::new()
             .service(Arc::new(FakeTransactor::new()))
-            .finish_delete_account(FinishDeleteAccount {
+            .finish_delete_user(FinishDeleteUser {
                 opaque_upload: vec![0; 4097],
                 ..finish_input(&user)
             })
             .await
             .unwrap_err();
 
-        assert!(matches!(err, AccountDeletionError::InvalidInput(_)));
+        assert!(matches!(err, UserDeletionError::InvalidInput(_)));
     }
 
     /// Expects the pass's listings, in order: each one excluding the users
@@ -787,19 +734,20 @@ mod tests {
         );
         expect_user(&mut mocks.users, &first);
         expect_user(&mut mocks.users, &second);
-        expect_erasure(&mut mocks, &first, Ok(()));
-        expect_erasure(&mut mocks, &second, Ok(()));
+        expect_erasure(&mut mocks, &first);
+        expect_erasure(&mut mocks, &second);
 
         // Run
         let purged = mocks
             .service(transactor.clone())
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
             .await
             .unwrap();
 
-        // Asserts: each user's unit of work and its account's savepoint.
+        // Asserts: each user's own unit of work; their accounts stay (see
+        // `expect_erasure`).
         assert_eq!(purged, 2);
-        assert_eq!(transactor.commits(), 4);
+        assert_eq!(transactor.commits(), 2);
         assert_eq!(transactor.rollbacks(), 0);
     }
 
@@ -830,19 +778,19 @@ mod tests {
             .times(1)
             .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
         expect_user(&mut mocks.users, &erased);
-        expect_erasure(&mut mocks, &erased, Ok(()));
+        expect_erasure(&mut mocks, &erased);
 
         // Run
         let purged = mocks
             .service(transactor.clone())
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
             .await
             .unwrap();
 
         // Asserts: `failing`'s unit rolled back, `erased`'s committed.
         assert_eq!(purged, 1);
         assert_eq!(transactor.rollbacks(), 1);
-        assert_eq!(transactor.commits(), 2);
+        assert_eq!(transactor.commits(), 1);
     }
 
     #[tokio::test]
@@ -876,12 +824,12 @@ mod tests {
             .times(1)
             .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
         expect_user(&mut mocks.users, &erased);
-        expect_erasure(&mut mocks, &erased, Ok(()));
+        expect_erasure(&mut mocks, &erased);
 
         // Run
         let purged = mocks
             .service(transactor.clone())
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 1 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 1 })
             .await
             .unwrap();
 
@@ -910,7 +858,7 @@ mod tests {
         // Run
         let purged = mocks
             .service(transactor.clone())
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
             .await
             .unwrap();
 
@@ -935,7 +883,7 @@ mod tests {
         // Run
         let purged = mocks
             .service(transactor.clone())
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
             .await
             .unwrap();
 
@@ -953,13 +901,13 @@ mod tests {
             // Run
             let err = mocks
                 .service(transactor)
-                .purge_deleted_accounts(PurgeDeletedAccounts { limit })
+                .purge_deleted_users(PurgeDeletedUsers { limit })
                 .await
                 .unwrap_err();
 
             // Asserts
             assert!(
-                matches!(err, AccountDeletionError::InvalidInput(_)),
+                matches!(err, UserDeletionError::InvalidInput(_)),
                 "limit {limit}"
             );
         }

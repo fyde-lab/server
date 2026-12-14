@@ -13,7 +13,6 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tower_http::trace::TraceLayer;
 
-use domains::account_deletion::{self, DefaultAccountDeletionService};
 use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
 use domains::audit::{self, DefaultAuditService, PostgresAuditStorage};
@@ -31,6 +30,7 @@ use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
 use domains::stats::{self, DefaultStatsService, PostgresStatsStorage};
 use domains::status;
 use domains::usage::{self, DefaultUsageService};
+use domains::user_deletion::{self, DefaultUserDeletionService};
 use domains::users::{self, DefaultUsersService, PostgresUsersStorage};
 use tools::auth::AuthLayer;
 use tools::clock::{ClockProvider, DefaultClockProvider};
@@ -67,7 +67,7 @@ pub(crate) struct ServerLimits {
     /// gone out of coverage) don't hold a live tail open forever.
     pub(crate) keepalive_interval: Duration,
     pub(crate) keepalive_timeout: Duration,
-    /// How often `account_deletion`'s purge job erases the users marked
+    /// How often `user_deletion`'s purge job erases the users marked
     /// deleted.
     pub(crate) purge_interval: Duration,
 }
@@ -80,7 +80,7 @@ impl Default for ServerLimits {
             max_concurrent_streams: 128,
             keepalive_interval: Duration::from_secs(30),
             keepalive_timeout: Duration::from_secs(10),
-            purge_interval: account_deletion::PURGE_INTERVAL,
+            purge_interval: user_deletion::PURGE_INTERVAL,
         }
     }
 }
@@ -215,8 +215,8 @@ pub(crate) async fn serve_with_limits(
         scripts_service.clone(),
     ));
 
-    let account_deletion_service: Arc<dyn account_deletion::AccountDeletionService> =
-        Arc::new(DefaultAccountDeletionService::new(
+    let user_deletion_service: Arc<dyn user_deletion::UserDeletionService> =
+        Arc::new(DefaultUserDeletionService::new(
             users_service.clone(),
             accounts_service.clone(),
             sessions_service.clone(),
@@ -227,7 +227,7 @@ pub(crate) async fn serve_with_limits(
 
     // Stopped when `serve` returns.
     let _purge_job =
-        account_deletion::start_purge_job(account_deletion_service.clone(), limits.purge_interval);
+        user_deletion::start_purge_job(user_deletion_service.clone(), limits.purge_interval);
 
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),
@@ -238,7 +238,7 @@ pub(crate) async fn serve_with_limits(
         icons_service.clone(),
         changelog_service.clone(),
         reports_service.clone(),
-        account_deletion_service.clone(),
+        user_deletion_service.clone(),
         audit_service.clone(),
         stats_service,
         transactor,
@@ -286,7 +286,7 @@ pub(crate) async fn serve_with_limits(
             sessions_service,
             errors_service,
         ))
-        .add_service(account_deletion::server(account_deletion_service))
+        .add_service(user_deletion::server(user_deletion_service))
         .add_service(changelog::server(changelog_service))
         .add_service(scripts::server(scripts_service))
         .add_service(icons::server(icons_service))

@@ -112,7 +112,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   token's digest (a CHECK keeps the two together), keeping the row, so a session id is never
   reused and stays a valid reference. Every read sees open sessions only (`revoked_at IS
   NULL`). Rows are hard-deleted only with their user (`delete_all_for_user`, the last child
-  `account_deletion` erases).
+  `user_deletion` erases).
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
   don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
   demotes an admin. No session expires, admin or not: it lasts until logout or revocation.
@@ -120,24 +120,26 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   key (required, non-empty) and closes every other session of the user, in one unit of work;
   the calling session stays open. It only needs a session: the old password is checked
   client-side, not proven to the server.
-- **account_deletion** (`account_deletion.v1.AccountDeletionService`) — no storage: erases a
+- **user_deletion** (`user_deletion.v1.UserDeletionService`) — no storage: erases a
   user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
-  entries, the user row with its OPAQUE record, master and recovery keys, its size released,
-  then its account), in one unit of work per user. A user deleting its own
-  account (`StartDeleteAccount`/`FinishDeleteAccount`) first proves its password again with
+  entries, the user row with its OPAQUE record, master and recovery keys, its size released from
+  its account), in one unit of work per user. **Never its account**: a
+  user may only delete itself, accounts are managed by admins (`admin`'s `DeleteAccount`), so the
+  account outlives it (still naming it as `principal_user_id`). A user deleting itself
+  (`StartDeleteUser`/`FinishDeleteUser`) first proves its password again with
   `users`' password check (an OPAQUE login exchange for the session's user whose `login_id` can
   never finish a login, nor another user's check), and is then **only marked deleted**
   (`users.deleted_at`, `users::mark_deleted`), every session it had revoked in the same unit of
   work, so `tools::auth` refuses them with `UNAUTHENTICATED` like any revoked one (it reads no
   user for that) and an open `ConsumeSince` ends at its next session check. Its username reads
   as unknown to login and recovery, both re-checking it inside the unit of work opening their
-  session, so a login started before the mark opens none. The purge job (`account_deletion::start_purge_job`, started by
+  session, so a login started before the mark opens none. The purge job (`user_deletion::start_purge_job`, started by
   `serve`, a pass at start then every `PURGE_INTERVAL`) erases every marked user, listing them
   `PURGE_BATCH` at a time; one that fails is logged and skipped for the rest of the pass (left
   out of its next listings, so it never holds back the others), and stays marked for the next
-  pass. Until then the username stays taken. `admin`'s `DeleteUser`
-  erases at once. A wrong password is `PERMISSION_DENIED`, never `UNAUTHENTICATED` (clients read
-  that as a dead session); an admin can't delete itself, nor change a marked user's role, so
+  pass. Until then the username stays taken. `admin`'s `DeleteUser` erases at once
+  (`delete_user`, its account kept too). A wrong password is `PERMISSION_DENIED`, never
+  `UNAUTHENTICATED` (clients read that as a dead session); an admin can't delete itself, nor change a marked user's role, so
   the purge never erases an admin (both `FAILED_PRECONDITION`). Reports are kept: never linked
   to a user.
 - **accounts / plans** — every user belongs to an account; registration creates account +
@@ -151,7 +153,12 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   admin-only. Access is enforced once in `tools::auth` for every path under
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
-  itself.
+  itself, nor delete the account it belongs to.
+  `DeleteAccount` (`AdminService::delete_account`) erases an account at once: in one unit of
+  work, it lists the account's users a page at a time (`users::list` filtered on the account,
+  always from offset 0, each page erased before the next) and erases each through
+  `user_deletion::delete_user` (nested, savepoints), then deletes the account row
+  (`accounts::delete`, which refuses an account that still has users).
   Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
   enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
   them through the `scripts`/`icons` services, after validating every field in
@@ -186,7 +193,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `record` from the request's session, never client-supplied, returned by `ConsumeSince`), and
   clients order and dedupe each session's entries by a sequence number inside the encrypted
   content. That's why sessions are soft-deleted: an id is never reused and still names its
-  entries once closed (`account_deletion` erases the entries before the sessions). `record`
+  entries once closed (`user_deletion` erases the entries before the sessions). `record`
   holds the user's `record_locks` lock until its entry is broadcast, so live entries go out in
   id order (a stream drops one at or before the last it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
   given and releases their size (`users::remove_from_total_size`) in one unit of work: only

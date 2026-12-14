@@ -1,4 +1,3 @@
-pub(crate) mod account_deletion;
 pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod audit;
@@ -14,4 +13,5 @@ pub(crate) mod sessions;
 pub(crate) mod stats;
 pub(crate) mod status;
 pub(crate) mod usage;
+pub(crate) mod user_deletion;
 pub(crate) mod users;

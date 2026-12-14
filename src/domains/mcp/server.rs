@@ -419,6 +419,7 @@ mod tests {
             [
                 "create_icon",
                 "create_script",
+                "delete_account",
                 "delete_client",
                 "delete_script",
                 "delete_user",
@@ -617,6 +618,78 @@ mod tests {
             .await,
         );
         assert_eq!(page["total"], 1, "{page}");
+    }
+
+    #[tokio::test]
+    async fn an_admin_deletes_an_account_but_never_its_own() {
+        let (url, database) = start_server().await;
+        let (admin_id, token) = insert_user(&database, "root", "admin").await;
+        let (other_id, _) = insert_user(&database, "other", "user").await;
+        let client = connect(&url, &token).await;
+
+        // `insert_user` gives each user an account sharing its id.
+        let message = error_message(
+            call(
+                &client,
+                "delete_account",
+                json!({ "account_id": admin_id.to_string() }),
+            )
+            .await,
+        );
+        assert!(message.contains("own account"), "{message}");
+
+        let done = output(
+            call(
+                &client,
+                "delete_account",
+                json!({ "account_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(done["done"], "account deleted");
+
+        let message = error_message(
+            call(
+                &client,
+                "get_account",
+                json!({ "account_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(message, "account not found");
+        let message = error_message(
+            call(
+                &client,
+                "get_user",
+                json!({ "user_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(message, "user not found");
+        let accounts = output(call(&client, "list_accounts", json!({})).await);
+        assert_eq!(accounts["total"], 1, "{accounts}");
+
+        let message = error_message(
+            call(
+                &client,
+                "delete_account",
+                json!({ "account_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(message, "account not found");
+
+        // Audited against the account.
+        let page = output(
+            call(
+                &client,
+                "list_audit_events",
+                json!({ "target_id": other_id.to_string() }),
+            )
+            .await,
+        );
+        assert_eq!(page["total"], 2, "{page}");
+        assert_eq!(page["events"][0]["method"], "mcp/delete_account");
     }
 
     #[tokio::test]

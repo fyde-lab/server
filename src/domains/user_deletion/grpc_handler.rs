@@ -2,103 +2,98 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
-use super::{
-    AccountDeletionError, AccountDeletionService, FinishDeleteAccount, StartDeleteAccount,
-};
+use super::{FinishDeleteUser, StartDeleteUser, UserDeletionError, UserDeletionService};
 use crate::tools::auth;
 
 pub mod proto {
-    tonic::include_proto!("account_deletion.v1");
+    tonic::include_proto!("user_deletion.v1");
 }
 
 use proto::{
-    FinishDeleteAccountRequest, FinishDeleteAccountResponse, StartDeleteAccountRequest,
-    StartDeleteAccountResponse,
-    account_deletion_service_server::{
-        AccountDeletionService as AccountDeletionServiceTrait, AccountDeletionServiceServer,
+    FinishDeleteUserRequest, FinishDeleteUserResponse, StartDeleteUserRequest,
+    StartDeleteUserResponse,
+    user_deletion_service_server::{
+        UserDeletionService as UserDeletionServiceTrait, UserDeletionServiceServer,
     },
 };
 
-/// Builds the gRPC server for deleting one's own account. Authentication is
+/// Builds the gRPC server for a user deleting itself. Authentication is
 /// handled once for every RPC by `tools::auth::AuthLayer`, in `lib.rs`.
 pub fn server(
-    service: Arc<dyn AccountDeletionService>,
-) -> AccountDeletionServiceServer<impl AccountDeletionServiceTrait> {
-    AccountDeletionServiceServer::new(GrpcService { service })
+    service: Arc<dyn UserDeletionService>,
+) -> UserDeletionServiceServer<impl UserDeletionServiceTrait> {
+    UserDeletionServiceServer::new(GrpcService { service })
 }
 
 struct GrpcService {
-    service: Arc<dyn AccountDeletionService>,
+    service: Arc<dyn UserDeletionService>,
 }
 
 /// Turns `err` into a status. A wrong password is `PERMISSION_DENIED`, not
 /// `UNAUTHENTICATED`: the session itself is fine, and clients treat
 /// `UNAUTHENTICATED` as a session the server no longer knows.
-fn to_status(err: AccountDeletionError, action: &str) -> Status {
+fn to_status(err: UserDeletionError, action: &str) -> Status {
     match err {
-        AccountDeletionError::InvalidInput(message) => Status::invalid_argument(message),
-        AccountDeletionError::InvalidPassword => Status::permission_denied("invalid password"),
-        AccountDeletionError::AdminAccount => {
-            Status::failed_precondition("an admin account can't delete itself")
-        }
-        AccountDeletionError::NotFound => Status::not_found("user not found"),
-        err @ AccountDeletionError::Storage(_) => {
-            tracing::error!(error = %err, action, "account deletion RPC failed");
+        UserDeletionError::InvalidInput(message) => Status::invalid_argument(message),
+        UserDeletionError::InvalidPassword => Status::permission_denied("invalid password"),
+        UserDeletionError::AdminUser => Status::failed_precondition("an admin can't delete itself"),
+        UserDeletionError::NotFound => Status::not_found("user not found"),
+        err @ UserDeletionError::Storage(_) => {
+            tracing::error!(error = %err, action, "user deletion RPC failed");
             Status::internal(format!("failed to {action}"))
         }
     }
 }
 
 #[tonic::async_trait]
-impl AccountDeletionServiceTrait for GrpcService {
-    async fn start_delete_account(
+impl UserDeletionServiceTrait for GrpcService {
+    async fn start_delete_user(
         &self,
-        request: Request<StartDeleteAccountRequest>,
-    ) -> Result<Response<StartDeleteAccountResponse>, Status> {
+        request: Request<StartDeleteUserRequest>,
+    ) -> Result<Response<StartDeleteUserResponse>, Status> {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
 
         let (deletion_id, opaque_response) = self
             .service
-            .start_delete_account(StartDeleteAccount {
+            .start_delete_user(StartDeleteUser {
                 user_id,
                 opaque_request: request.opaque_request,
             })
             .await
-            .map_err(|err| to_status(err, "start deleting the account"))?;
+            .map_err(|err| to_status(err, "start deleting the user"))?;
 
-        Ok(Response::new(StartDeleteAccountResponse {
+        Ok(Response::new(StartDeleteUserResponse {
             deletion_id,
             opaque_response,
         }))
     }
 
-    async fn finish_delete_account(
+    async fn finish_delete_user(
         &self,
-        request: Request<FinishDeleteAccountRequest>,
-    ) -> Result<Response<FinishDeleteAccountResponse>, Status> {
+        request: Request<FinishDeleteUserRequest>,
+    ) -> Result<Response<FinishDeleteUserResponse>, Status> {
         let user_id = auth::session(&request)?.user_id();
         let request = request.into_inner();
 
         self.service
-            .finish_delete_account(FinishDeleteAccount {
+            .finish_delete_user(FinishDeleteUser {
                 user_id,
                 deletion_id: request.deletion_id,
                 opaque_upload: request.opaque_upload,
             })
             .await
-            .map_err(|err| to_status(err, "delete the account"))?;
+            .map_err(|err| to_status(err, "delete the user"))?;
 
-        Ok(Response::new(FinishDeleteAccountResponse {}))
+        Ok(Response::new(FinishDeleteUserResponse {}))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::account_deletion::{DefaultAccountDeletionService, PurgeDeletedAccounts};
     use crate::domains::accounts::{
-        AccountsService, DefaultAccountsService, PostgresAccountsStorage,
+        AccountsService, DefaultAccountsService, FetchAccountById, PostgresAccountsStorage,
     };
     use crate::domains::changelog::{
         DefaultService as DefaultChangelogService, PostgresChangelogStorage,
@@ -110,6 +105,7 @@ mod tests {
     use crate::domains::sessions::{
         DefaultSessionsService, NewSession, PostgresSessionsStorage, Session, SessionsService,
     };
+    use crate::domains::user_deletion::{DefaultUserDeletionService, PurgeDeletedUsers};
     use crate::domains::users::{
         self, AdminBootstrap, DefaultUsersService, PostgresUsersStorage, Role, UsersService,
     };
@@ -125,14 +121,15 @@ mod tests {
         ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
     };
 
-    /// The handler on real services and a throwaway database, plus `users`
-    /// and `sessions` to set the scene and check the outcome. Keep the
-    /// database alive while they're used.
+    /// The handler on real services and a throwaway database, plus `users`,
+    /// `accounts` and `sessions` to set the scene and check the outcome.
+    /// Keep the database alive while they're used.
     struct Harness {
         grpc: GrpcService,
         users: Arc<dyn UsersService>,
+        accounts: Arc<dyn AccountsService>,
         sessions: Arc<dyn SessionsService>,
-        _db: TestDatabase,
+        db: TestDatabase,
     }
 
     async fn harness() -> Harness {
@@ -193,9 +190,9 @@ mod tests {
             clock,
             transactor.clone(),
         ));
-        let service = Arc::new(DefaultAccountDeletionService::new(
+        let service = Arc::new(DefaultUserDeletionService::new(
             users.clone(),
-            accounts,
+            accounts.clone(),
             sessions.clone(),
             scripts,
             changelog,
@@ -205,8 +202,9 @@ mod tests {
         Harness {
             grpc: GrpcService { service },
             users,
+            accounts,
             sessions,
-            _db: pool,
+            db: pool,
         }
     }
 
@@ -271,7 +269,7 @@ mod tests {
     }
 
     /// Runs both steps as `session`, with `password`.
-    async fn delete_account(
+    async fn delete_user(
         harness: &Harness,
         session: &Session,
         password: &str,
@@ -280,9 +278,9 @@ mod tests {
         let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, password.as_bytes()).unwrap();
         let started = harness
             .grpc
-            .start_delete_account(as_session(
+            .start_delete_user(as_session(
                 session,
-                StartDeleteAccountRequest {
+                StartDeleteUserRequest {
                     opaque_request: start.message.serialize().to_vec(),
                 },
             ))
@@ -303,9 +301,9 @@ mod tests {
 
         harness
             .grpc
-            .finish_delete_account(as_session(
+            .finish_delete_user(as_session(
                 session,
-                FinishDeleteAccountRequest {
+                FinishDeleteUserRequest {
                     deletion_id: started.deletion_id,
                     opaque_upload,
                 },
@@ -336,11 +334,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_ones_account_marks_it_then_the_purge_erases_it() {
+    async fn deleting_oneself_marks_it_then_the_purge_erases_it_but_not_its_account() {
         let harness = harness().await;
         let session = register(&harness, "alice", "correct horse").await;
+        let account_id = user_by_id(&harness, &session).await.unwrap().account_id();
+        // What alice stored, counted against her account.
+        sqlx::query("UPDATE users SET total_size = 5 WHERE id = $1")
+            .bind(session.user_id())
+            .execute(&*harness.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE accounts SET total_size = 5 WHERE id = $1")
+            .bind(account_id)
+            .execute(&*harness.db)
+            .await
+            .unwrap();
 
-        delete_account(&harness, &session, "correct horse")
+        delete_user(&harness, &session, "correct horse")
             .await
             .unwrap();
 
@@ -351,7 +361,7 @@ mod tests {
         let purged = harness
             .grpc
             .service
-            .purge_deleted_accounts(PurgeDeletedAccounts { limit: 10 })
+            .purge_deleted_users(PurgeDeletedUsers { limit: 10 })
             .await
             .unwrap();
 
@@ -365,6 +375,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // Her account stays, without what she stored.
+        let account = harness
+            .accounts
+            .fetch_by_id(FetchAccountById { account_id })
+            .await
+            .unwrap()
+            .expect("the account outlives its user");
+        assert_eq!(account.total_size(), 0);
         // The username is free again.
         register(&harness, "alice", "another password").await;
     }
@@ -374,9 +392,7 @@ mod tests {
         let harness = harness().await;
         let session = register(&harness, "alice", "correct horse").await;
 
-        let status = delete_account(&harness, &session, "wrong")
-            .await
-            .unwrap_err();
+        let status = delete_user(&harness, &session, "wrong").await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         assert!(user_exists(&harness, "alice").await);
@@ -392,9 +408,9 @@ mod tests {
         let start = ClientLogin::<FydeCipherSuite>::start(&mut rng, b"correct horse").unwrap();
         let started = harness
             .grpc
-            .start_delete_account(as_session(
+            .start_delete_user(as_session(
                 &alice,
-                StartDeleteAccountRequest {
+                StartDeleteUserRequest {
                     opaque_request: start.message.serialize().to_vec(),
                 },
             ))
@@ -414,9 +430,9 @@ mod tests {
         // Bob replays Alice's proof under his own session.
         let status = harness
             .grpc
-            .finish_delete_account(as_session(
+            .finish_delete_user(as_session(
                 &bob,
-                FinishDeleteAccountRequest {
+                FinishDeleteUserRequest {
                     deletion_id: started.deletion_id,
                     opaque_upload: finish.message.serialize().to_vec(),
                 },
@@ -430,7 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_cant_delete_its_own_account() {
+    async fn an_admin_cant_delete_itself() {
         let harness = harness().await;
         let session = register(&harness, "root", "correct horse").await;
         let user = harness
@@ -443,7 +459,7 @@ mod tests {
             .unwrap();
         assert_eq!(user.role(), Role::Admin);
 
-        let status = delete_account(&harness, &session, "correct horse")
+        let status = delete_user(&harness, &session, "correct horse")
             .await
             .unwrap_err();
 
@@ -457,7 +473,7 @@ mod tests {
 
         let status = harness
             .grpc
-            .start_delete_account(Request::new(StartDeleteAccountRequest {
+            .start_delete_user(Request::new(StartDeleteUserRequest {
                 opaque_request: vec![1],
             }))
             .await

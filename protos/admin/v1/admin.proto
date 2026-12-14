@@ -36,10 +36,17 @@ service AdminService {
 
   // Deletes a user and everything it owns on the server: its sessions, its
   // changelog entries, its scripts (disabled for every user that had them
-  // enabled), and its account once no other user belongs to it. Fails with
-  // NOT_FOUND if the user doesn't exist, and FAILED_PRECONDITION when
-  // targeting the calling admin itself.
+  // enabled). Never its account, which stays (without that user) until
+  // DeleteAccount deletes it. Fails with NOT_FOUND if the user doesn't
+  // exist, and FAILED_PRECONDITION when targeting the calling admin itself.
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
+
+  // Deletes an account and everything it holds on the server: each of its
+  // users, as DeleteUser deletes one, then the account itself, all in one
+  // transaction (a failure partway through deletes nothing). Fails with
+  // NOT_FOUND if the account doesn't exist, and FAILED_PRECONDITION when
+  // the calling admin belongs to it.
+  rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse);
 
   // Lists every plan an account can be on.
   rpc ListPlans(ListPlansRequest) returns (ListPlansResponse);
@@ -306,6 +313,13 @@ message DeleteUserRequest {
 }
 
 message DeleteUserResponse {}
+
+message DeleteAccountRequest {
+  // Canonical string form of a UUID.
+  string account_id = 1;
+}
+
+message DeleteAccountResponse {}
 
 message ListPlansRequest {}
 

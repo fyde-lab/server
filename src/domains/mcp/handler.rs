@@ -30,10 +30,11 @@ use super::models::{
     UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
-    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
+    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
+    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
+    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
+    UserSummary,
 };
 use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
@@ -50,7 +51,7 @@ encrypted (documents, master keys), so no tool can read or return it. Listings a
 with `offset`/`limit` (at most 100) and return a `total`. To investigate failing scripts, start \
 with `list_reports` (filter on `outcome: \"failed\"`, a `script_id` or a `device_type`), then \
 read the reports themselves with `get_report`. Changes take effect immediately and can't be \
-undone: `delete_user` and `delete_script` are permanent.";
+undone: `delete_user`, `delete_account` and `delete_script` are permanent.";
 
 /// A tool's result: its JSON output, or an error the model is shown
 /// (`isError`), as MCP wants for a call that ran but failed.
@@ -309,8 +310,8 @@ impl AdminTools {
     #[tool(
         description = "Permanently deletes a user and everything it owns on the server: its \
         sessions, changelog entries (its encrypted documents), scripts (disabled for every user \
-        that had them enabled), and its account once no other user belongs to it. Can't be \
-        undone. An admin can't delete itself.",
+        that had them enabled). Never its account, which stays (without that user) until \
+        `delete_account` deletes it. Can't be undone. An admin can't delete itself.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -332,6 +333,37 @@ impl AdminTools {
             .map_err(admin_error("delete user"))?;
 
         Ok(Json(DoneOutput::new("user deleted")))
+    }
+
+    #[tool(
+        description = "Permanently deletes an account and everything it holds on the server: \
+        each of its users, as `delete_user` deletes one, then the account itself, all at once (a \
+        failure partway through deletes nothing). Can't be undone. An admin can't delete the \
+        account it belongs to.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn delete_account(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<AccountIdInput>,
+    ) -> ToolResult<DoneOutput> {
+        let actor_id = caller(&parts)?.user_id();
+        let account_id = parse_uuid("account_id", &input.account_id)?;
+
+        self.admin
+            .delete_account(DeleteAccount {
+                actor_id,
+                account_id,
+            })
+            .await
+            .map_err(admin_error("delete account"))?;
+
+        Ok(Json(DoneOutput::new("account deleted")))
     }
 
     #[tool(
