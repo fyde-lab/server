@@ -4,7 +4,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use validator::{Validate, ValidationErrors};
 
-use crate::domains::account_deletion::{self, AccountDeletionError, AccountDeletionService};
 use crate::domains::accounts::{self, AccountsError, AccountsPage, AccountsService};
 use crate::domains::audit::{self, AuditEventsPage, AuditService};
 use crate::domains::changelog;
@@ -16,15 +15,16 @@ use crate::domains::scripts::{
 };
 use crate::domains::sessions::{self, SessionsError, SessionsPage, SessionsService};
 use crate::domains::stats::{self, StatsSample, StatsService};
+use crate::domains::user_deletion::{self, UserDeletionError, UserDeletionService};
 use crate::domains::users::{self, User, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
 
 use super::{
-    AccountDetails, AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser,
-    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUsers, Result, RevokeSession, RevokeUserSessions,
-    ScriptContent, ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats,
-    UpdateScript, UserDetails, UserSummary, UsersPage,
+    AccountDetails, AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount,
+    DeleteScript, DeleteUser, GetAccount, GetReport, GetScript, GetStatsHistory, GetUser,
+    ListAccounts, ListAuditEvents, ListReports, ListScripts, ListSessions, ListUsers, Result,
+    RevokeSession, RevokeUserSessions, ScriptContent, ScriptDetails, SetAccountPlan, SetPlan,
+    SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserDetails, UserSummary, UsersPage,
 };
 
 /// The most users an account's details list: every account has a single
@@ -45,6 +45,10 @@ fn storage_err<E: std::fmt::Display>(
 
 fn user_not_found() -> AdminError {
     AdminError::NotFound("user not found".to_string())
+}
+
+fn account_not_found() -> AdminError {
+    AdminError::NotFound("account not found".to_string())
 }
 
 fn script_not_found() -> AdminError {
@@ -73,7 +77,7 @@ pub struct DefaultAdminService {
     icons: Arc<dyn IconsService>,
     changelog: Arc<dyn changelog::Service>,
     reports: Arc<dyn ReportsService>,
-    account_deletion: Arc<dyn AccountDeletionService>,
+    user_deletion: Arc<dyn UserDeletionService>,
     audit: Arc<dyn AuditService>,
     stats: Arc<dyn StatsService>,
     transactor: Arc<dyn Transactor>,
@@ -90,7 +94,7 @@ impl DefaultAdminService {
         icons: Arc<dyn IconsService>,
         changelog: Arc<dyn changelog::Service>,
         reports: Arc<dyn ReportsService>,
-        account_deletion: Arc<dyn AccountDeletionService>,
+        user_deletion: Arc<dyn UserDeletionService>,
         audit: Arc<dyn AuditService>,
         stats: Arc<dyn StatsService>,
         transactor: Arc<dyn Transactor>,
@@ -104,7 +108,7 @@ impl DefaultAdminService {
             icons,
             changelog,
             reports,
-            account_deletion,
+            user_deletion,
             audit,
             stats,
             transactor,
@@ -324,15 +328,85 @@ impl AdminService for DefaultAdminService {
         }
 
         // The deletion itself (everything the user holds, in one unit of
-        // work) is `account_deletion`'s, shared with users deleting their
-        // own account.
-        self.account_deletion
-            .delete_user(account_deletion::DeleteUserData { user_id })
+        // work, its account left in place) is `user_deletion`'s, shared with
+        // users deleting themselves.
+        self.user_deletion
+            .delete_user(user_deletion::DeleteUserData { user_id })
             .await
             .map_err(|err| match err {
-                AccountDeletionError::NotFound => user_not_found(),
+                UserDeletionError::NotFound => user_not_found(),
                 err => AdminError::Storage(format!("failed to delete user {user_id}: {err}")),
             })
+    }
+
+    async fn delete_account(&self, input: DeleteAccount) -> Result<()> {
+        input.validate().map_err(invalid_input)?;
+        let DeleteAccount {
+            actor_id,
+            account_id,
+        } = input;
+
+        self.transactor
+            .transaction(async {
+                self.accounts
+                    .fetch_by_id(accounts::FetchAccountById { account_id })
+                    .await
+                    .map_err(storage_err(format!("failed to fetch account {account_id}")))?
+                    .ok_or_else(account_not_found)?;
+
+                // A page at a time, each erased before listing the next: a
+                // deleted user leaves the listing, so it always starts at 0.
+                // Every account has a single user today.
+                loop {
+                    let users = self
+                        .users
+                        .list(users::ListUsers {
+                            offset: 0,
+                            limit: MAX_ACCOUNT_USERS,
+                            username_contains: None,
+                            role: None,
+                            plan_id: None,
+                            account_id: Some(account_id),
+                            sort: users::UserSort::CreatedAsc,
+                        })
+                        .await
+                        .map_err(storage_err(format!(
+                            "failed to list the users of account {account_id}"
+                        )))?
+                        .users;
+                    if users.is_empty() {
+                        break;
+                    }
+                    // Refused even if a page before was erased already: the
+                    // whole unit of work is rolled back.
+                    if users.iter().any(|user| user.id() == actor_id) {
+                        return Err(AdminError::FailedPrecondition(
+                            "an admin can't delete its own account".to_string(),
+                        ));
+                    }
+                    for user in users {
+                        let user_id = user.id();
+                        // Each like `delete_user`, nested in this unit of work.
+                        self.user_deletion
+                            .delete_user(user_deletion::DeleteUserData { user_id })
+                            .await
+                            .map_err(storage_err(format!(
+                                "failed to delete user {user_id} of account {account_id}"
+                            )))?;
+                    }
+                }
+
+                self.accounts
+                    .delete(accounts::DeleteAccount { account_id })
+                    .await
+                    .map_err(|err| match err {
+                        AccountsError::NotFound => account_not_found(),
+                        err => AdminError::Storage(format!(
+                            "failed to delete account {account_id}: {err}"
+                        )),
+                    })
+            })
+            .await
     }
 
     async fn list_plans(&self) -> Result<Vec<Plan>> {
@@ -356,7 +430,7 @@ impl AdminService for DefaultAdminService {
             })
             .await
             .map_err(|err| match err {
-                AccountsError::NotFound => AdminError::NotFound("account not found".to_string()),
+                AccountsError::NotFound => account_not_found(),
                 AccountsError::PlanNotFound => AdminError::NotFound("plan not found".to_string()),
                 err => AdminError::Storage(format!(
                     "failed to move account {account_id} to plan {plan_id}: {err}"
@@ -606,7 +680,7 @@ impl AdminService for DefaultAdminService {
             .fetch_by_id(accounts::FetchAccountById { account_id })
             .await
             .map_err(storage_err(format!("failed to fetch account {account_id}")))?
-            .ok_or_else(|| AdminError::NotFound("account not found".to_string()))?;
+            .ok_or_else(account_not_found)?;
         let plan = self
             .accounts
             .fetch_plan(accounts::FetchAccountPlan { account_id })
@@ -748,7 +822,6 @@ impl AdminService for DefaultAdminService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::account_deletion::MockAccountDeletionService;
     use crate::domains::accounts::{AccountsStats, FakeAccount, MockAccountsService};
     use crate::domains::audit::{FakeAuditEvent, MockAuditService};
     use crate::domains::changelog::MockService as MockChangelogService;
@@ -758,6 +831,7 @@ mod tests {
     use crate::domains::scripts::{FakeScript, MockScriptsService, ScriptsStats};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::stats::MockStatsService;
+    use crate::domains::user_deletion::MockUserDeletionService;
     use crate::domains::users::{FakeUser, MockUsersService, Role, UsersStats};
     use crate::tools::transactor::FakeTransactor;
     use mockall::predicate::*;
@@ -774,7 +848,7 @@ mod tests {
         icons: MockIconsService,
         changelog: MockChangelogService,
         reports: MockReportsService,
-        account_deletion: MockAccountDeletionService,
+        user_deletion: MockUserDeletionService,
         audit: MockAuditService,
         stats: MockStatsService,
     }
@@ -790,7 +864,7 @@ mod tests {
                 icons: MockIconsService::new(),
                 changelog: MockChangelogService::new(),
                 reports: MockReportsService::new(),
-                account_deletion: MockAccountDeletionService::new(),
+                user_deletion: MockUserDeletionService::new(),
                 audit: MockAuditService::new(),
                 stats: MockStatsService::new(),
             }
@@ -806,7 +880,7 @@ mod tests {
                 Arc::new(self.icons),
                 Arc::new(self.changelog),
                 Arc::new(self.reports),
-                Arc::new(self.account_deletion),
+                Arc::new(self.user_deletion),
                 Arc::new(self.audit),
                 Arc::new(self.stats),
                 transactor,
@@ -1261,18 +1335,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_a_user_deletes_it_through_account_deletion() {
+    async fn deleting_a_user_deletes_it_through_user_deletion() {
         // Init
         let mut mocks = Mocks::new();
 
         // Variables
         let user_id = Uuid::now_v7();
 
-        // Mocks
+        // Mocks: nothing about its account, which `user_deletion` keeps.
         mocks
-            .account_deletion
+            .user_deletion
             .expect_delete_user()
-            .with(eq(account_deletion::DeleteUserData { user_id }))
+            .with(eq(user_deletion::DeleteUserData { user_id }))
             .times(1)
             .return_once(|_| Ok(()));
 
@@ -1294,10 +1368,10 @@ mod tests {
 
         // Mocks
         mocks
-            .account_deletion
+            .user_deletion
             .expect_delete_user()
             .times(1)
-            .return_once(|_| Err(AccountDeletionError::NotFound));
+            .return_once(|_| Err(UserDeletionError::NotFound));
 
         // Run
         let err = mocks
@@ -1330,6 +1404,246 @@ mod tests {
 
         assert!(matches!(err, AdminError::FailedPrecondition(_)));
         assert_eq!(transactor.commits() + transactor.rollbacks(), 0);
+    }
+
+    fn expect_account(accounts: &mut MockAccountsService, account: &accounts::Account) {
+        let returned = account.clone();
+        accounts
+            .expect_fetch_by_id()
+            .with(eq(accounts::FetchAccountById {
+                account_id: account.id(),
+            }))
+            .times(1)
+            .return_once(move |_| Ok(Some(returned)));
+    }
+
+    /// Expects `account_id`'s users to be listed once per page in `pages`,
+    /// in order, always from the first (each page is erased before the
+    /// next listing).
+    fn expect_account_users(
+        users: &mut MockUsersService,
+        account_id: uuid::Uuid,
+        pages: Vec<Vec<User>>,
+    ) {
+        let calls = pages.len();
+        let pages = std::sync::Mutex::new(std::collections::VecDeque::from(pages));
+        users.expect_list().times(calls).returning(move |input| {
+            assert_eq!(
+                input,
+                users::ListUsers {
+                    offset: 0,
+                    limit: MAX_ACCOUNT_USERS,
+                    username_contains: None,
+                    role: None,
+                    plan_id: None,
+                    account_id: Some(account_id),
+                    sort: users::UserSort::CreatedAsc,
+                }
+            );
+            let users = pages.lock().unwrap().pop_front().unwrap();
+            Ok(users::UsersPage {
+                total: users.len() as u64,
+                users,
+            })
+        });
+    }
+
+    fn expect_user_deleted(
+        user_deletion: &mut MockUserDeletionService,
+        user: &User,
+        outcome: user_deletion::Result<()>,
+    ) {
+        user_deletion
+            .expect_delete_user()
+            .with(eq(user_deletion::DeleteUserData { user_id: user.id() }))
+            .times(1)
+            .return_once(move |_| outcome);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_deletes_each_of_its_users_then_it_in_one_unit_of_work() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let account = FakeAccount::new().build();
+        let first = FakeUser::new().with_account_id(account.id()).build();
+        let second = FakeUser::new().with_account_id(account.id()).build();
+
+        // Mocks
+        expect_account(&mut mocks.accounts, &account);
+        expect_account_users(
+            &mut mocks.users,
+            account.id(),
+            vec![vec![first.clone(), second.clone()], Vec::new()],
+        );
+        expect_user_deleted(&mut mocks.user_deletion, &first, Ok(()));
+        expect_user_deleted(&mut mocks.user_deletion, &second, Ok(()));
+        mocks
+            .accounts
+            .expect_delete()
+            .with(eq(accounts::DeleteAccount {
+                account_id: account.id(),
+            }))
+            .times(1)
+            .return_once(|_| Ok(()));
+
+        // Run
+        mocks
+            .service(transactor.clone())
+            .delete_account(DeleteAccount {
+                actor_id: Uuid::now_v7(),
+                account_id: account.id(),
+            })
+            .await
+            .unwrap();
+
+        // Asserts
+        assert_eq!(transactor.commits(), 1);
+        assert_eq!(transactor.rollbacks(), 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_account_fails_with_not_found() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Mocks: nothing is listed nor deleted.
+        mocks
+            .accounts
+            .expect_fetch_by_id()
+            .times(1)
+            .return_once(|_| Ok(None));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_account(DeleteAccount {
+                actor_id: Uuid::now_v7(),
+                account_id: Uuid::now_v7(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::NotFound(_)), "{err:?}");
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_admin_cant_delete_its_own_account() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let account = FakeAccount::new().build();
+        let admin = FakeUser::new()
+            .with_account_id(account.id())
+            .with_role(Role::Admin)
+            .build();
+
+        // Mocks: no user nor the account is deleted.
+        expect_account(&mut mocks.accounts, &account);
+        expect_account_users(&mut mocks.users, account.id(), vec![vec![admin.clone()]]);
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_account(DeleteAccount {
+                actor_id: admin.id(),
+                account_id: account.id(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::FailedPrecondition(_)), "{err:?}");
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_rolls_everything_back_if_a_user_fails_to_delete() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let account = FakeAccount::new().build();
+        let deleted = FakeUser::new().with_account_id(account.id()).build();
+        let failing = FakeUser::new().with_account_id(account.id()).build();
+
+        // Mocks: the account itself is never deleted.
+        expect_account(&mut mocks.accounts, &account);
+        expect_account_users(
+            &mut mocks.users,
+            account.id(),
+            vec![vec![deleted.clone(), failing.clone()]],
+        );
+        expect_user_deleted(&mut mocks.user_deletion, &deleted, Ok(()));
+        expect_user_deleted(
+            &mut mocks.user_deletion,
+            &failing,
+            Err(UserDeletionError::Storage("boom".to_string())),
+        );
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_account(DeleteAccount {
+                actor_id: Uuid::now_v7(),
+                account_id: account.id(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts: the first user's deletion goes with the rest.
+        assert!(matches!(err, AdminError::Storage(_)), "{err:?}");
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_rolls_its_users_back_if_the_account_fails_to_delete() {
+        // Init
+        let mut mocks = Mocks::new();
+        let transactor = Arc::new(FakeTransactor::new());
+
+        // Variables
+        let account = FakeAccount::new().build();
+        let user = FakeUser::new().with_account_id(account.id()).build();
+
+        // Mocks
+        expect_account(&mut mocks.accounts, &account);
+        expect_account_users(
+            &mut mocks.users,
+            account.id(),
+            vec![vec![user.clone()], Vec::new()],
+        );
+        expect_user_deleted(&mut mocks.user_deletion, &user, Ok(()));
+        mocks
+            .accounts
+            .expect_delete()
+            .times(1)
+            .return_once(|_| Err(AccountsError::Storage("boom".to_string())));
+
+        // Run
+        let err = mocks
+            .service(transactor.clone())
+            .delete_account(DeleteAccount {
+                actor_id: Uuid::now_v7(),
+                account_id: account.id(),
+            })
+            .await
+            .unwrap_err();
+
+        // Asserts
+        assert!(matches!(err, AdminError::Storage(_)), "{err:?}");
+        assert_eq!(transactor.commits(), 0);
+        assert_eq!(transactor.rollbacks(), 1);
     }
 
     #[tokio::test]

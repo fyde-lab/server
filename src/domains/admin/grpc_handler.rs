@@ -6,10 +6,11 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount,
-    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript, UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
+    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
+    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
+    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript,
+    UserSummary,
 };
 use crate::domains::accounts::Account;
 use crate::domains::audit::AuditEvent;
@@ -28,16 +29,17 @@ pub mod proto {
 
 use proto::{
     CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
-    DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
-    GetAccountRequest, GetAccountResponse, GetReportRequest, GetReportResponse, GetScriptRequest,
-    GetScriptResponse, GetStatsHistoryRequest, GetStatsHistoryResponse, GetStatsRequest,
-    GetStatsResponse, GetUserRequest, GetUserResponse, ListAccountsRequest, ListAccountsResponse,
-    ListAuditEventsRequest, ListAuditEventsResponse, ListPlansRequest, ListPlansResponse,
-    ListReportsRequest, ListReportsResponse, ListScriptsRequest, ListScriptsResponse,
-    ListSessionsRequest, ListSessionsResponse, ListUsersRequest, ListUsersResponse,
-    ReportDeviceType, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
-    RevokeUserSessionsResponse, SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest,
-    SetPlanResponse, SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
+    DeleteAccountRequest, DeleteAccountResponse, DeleteScriptRequest, DeleteScriptResponse,
+    DeleteUserRequest, DeleteUserResponse, GetAccountRequest, GetAccountResponse, GetReportRequest,
+    GetReportResponse, GetScriptRequest, GetScriptResponse, GetStatsHistoryRequest,
+    GetStatsHistoryResponse, GetStatsRequest, GetStatsResponse, GetUserRequest, GetUserResponse,
+    ListAccountsRequest, ListAccountsResponse, ListAuditEventsRequest, ListAuditEventsResponse,
+    ListPlansRequest, ListPlansResponse, ListReportsRequest, ListReportsResponse,
+    ListScriptsRequest, ListScriptsResponse, ListSessionsRequest, ListSessionsResponse,
+    ListUsersRequest, ListUsersResponse, ReportDeviceType, RevokeSessionRequest,
+    RevokeSessionResponse, RevokeUserSessionsRequest, RevokeUserSessionsResponse,
+    SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest, SetPlanResponse,
+    SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
     SetUserRoleResponse, StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole,
     UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
@@ -319,6 +321,25 @@ impl AdminServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "delete user"))?;
 
         Ok(Response::new(DeleteUserResponse {}))
+    }
+
+    async fn delete_account(
+        &self,
+        request: Request<DeleteAccountRequest>,
+    ) -> Result<Response<DeleteAccountResponse>, Status> {
+        let actor_id = auth::session(&request)?.user_id();
+        auth::audit_target(&request, &request.get_ref().account_id);
+        let account_id = parse_uuid("account_id", &request.into_inner().account_id)?;
+
+        self.service
+            .delete_account(DeleteAccount {
+                actor_id,
+                account_id,
+            })
+            .await
+            .map_err(|err| to_status(err, "delete account"))?;
+
+        Ok(Response::new(DeleteAccountResponse {}))
     }
 
     async fn list_plans(
@@ -1150,7 +1171,8 @@ mod tests {
             GetStatsResponse {
                 user_count: 2,
                 admin_count: 1,
-                account_count: 2,
+                // Alice's account stays.
+                account_count: 3,
                 open_session_count: 2,
                 script_count: 0,
                 public_script_count: 0,
@@ -1158,6 +1180,19 @@ mod tests {
                 total_size: 6,
             }
         );
+        // Without alice, nor what she stored.
+        let account = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: user_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(account.users.is_empty());
+        assert_eq!(account.account.unwrap().total_size, 0);
         let err = client
             .get_user(authorized(
                 GetUserRequest {
@@ -1174,6 +1209,191 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_removes_it_and_every_user_it_holds() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let (alice_id, alice_token) = insert_user(&database, "alice", "user").await;
+        let (bob_id, _) = insert_user(&database, "bob", "user").await;
+        // A second user on alice's account.
+        let carol_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
+             VALUES ($1, 'carol', $2, 1700000000, $3, 'user', 0, 'en')",
+        )
+        .bind(carol_id)
+        .bind(vec![1u8, 2, 3])
+        .bind(alice_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, 'x', 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(carol_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        let mut client = client(&url).await;
+
+        client
+            .delete_account(authorized(
+                DeleteAccountRequest {
+                    account_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+
+        let err = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: alice_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        for user_id in [alice_id, carol_id] {
+            let err = client
+                .get_user(authorized(
+                    GetUserRequest {
+                        user_id: user_id.to_string(),
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::NotFound);
+        }
+        // Another account is untouched.
+        client
+            .get_user(authorized(
+                GetUserRequest {
+                    user_id: bob_id.to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+        let stats = client
+            .get_stats(authorized(GetStatsRequest {}, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stats.user_count, 2);
+        assert_eq!(stats.account_count, 2);
+        assert_eq!(stats.changelog_entry_count, 0);
+        // Alice's session went with her.
+        let err = client
+            .get_stats(authorized(GetStatsRequest {}, &alice_token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_account_is_not_found_and_audited() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let account_id = Uuid::now_v7().to_string();
+        let mut client = client(&url).await;
+
+        let err = client
+            .delete_account(authorized(
+                DeleteAccountRequest {
+                    account_id: account_id.clone(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let response = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(10),
+                    target_id: account_id,
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 1);
+        assert_eq!(
+            response.events[0].method,
+            "/admin.v1.AdminService/DeleteAccount"
+        );
+        assert_eq!(response.events[0].status_code, "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn an_admin_cant_delete_its_own_account_and_nothing_is_deleted() {
+        let (url, database) = start_server().await;
+        let (root_id, root_token) = insert_user(&database, "root", "admin").await;
+        // Another user on root's account, which must survive the refusal.
+        let other_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
+             VALUES ($1, 'aaron', $2, 1600000000, $3, 'user', 0, 'en')",
+        )
+        .bind(other_id)
+        .bind(vec![1u8, 2, 3])
+        .bind(root_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        let mut client = client(&url).await;
+
+        let err = client
+            .delete_account(authorized(
+                DeleteAccountRequest {
+                    account_id: root_id.to_string(),
+                },
+                &root_token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        let account = client
+            .get_account(authorized(
+                GetAccountRequest {
+                    account_id: root_id.to_string(),
+                },
+                &root_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(account.users.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_with_an_invalid_id_is_invalid_argument() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+
+        let err = client(&url)
+            .await
+            .delete_account(authorized(
+                DeleteAccountRequest {
+                    account_id: "not-a-uuid".to_string(),
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

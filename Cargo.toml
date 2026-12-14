@@ -48,9 +48,10 @@ anyhow = "1.0.104"
 # real client SDK. Tracked at the sdk repo's remote `master`, pinned to a
 # commit in Cargo.lock (`cargo update -p fyde-sdk` to bump it), and built
 # against this repo's own `protos/` (see `.cargo/config.toml`).
-# Temporarily the sdk's `custom-attributes-changelog` branch (the sdk side of
-# dropping attributes.v1): back to `master` once it lands there.
-fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "custom-attributes-changelog" }
+# Temporarily the sdk's `user-deletion` branch (the sdk side of replacing
+# account_deletion.v1 with user_deletion.v1): back to `master` once it lands
+# there.
+fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "user-deletion" }
 lopdf = "0.39"
 mockall = "0.15.0"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

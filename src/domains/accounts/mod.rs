@@ -75,8 +75,8 @@ pub trait AccountsService: Send + Sync {
     /// Deletes an account. Fails with [`AccountsError::NotFound`] if it
     /// doesn't exist, or [`AccountsError::HasUsers`] if any user still
     /// belongs to it (users must be removed first). Called by
-    /// `admin::AdminService::delete_user` once the account's last user is
-    /// gone.
+    /// `admin::AdminService::delete_account` once it has deleted every
+    /// user of the account: deleting a user never deletes its account.
     async fn delete(&self, input: DeleteAccount) -> Result<()>;
 
     /// Fetches every account in `input.account_ids`, in no particular

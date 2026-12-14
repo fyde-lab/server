@@ -491,9 +491,9 @@ pub struct User {
     /// created alongside it at registration when the user is the account's
     /// principal (see [`super::UsersService::finish_registration`]).
     pub(super) account_id: Uuid,
-    /// When the user asked to delete its account, `None` until it does.
-    /// A marked user can no longer sign in nor use its sessions, until
-    /// `account_deletion`'s purge job deletes it.
+    /// When the user asked to delete itself, `None` until it does. A
+    /// marked user can no longer sign in nor use its sessions, until
+    /// `user_deletion`'s purge job deletes it.
     pub(super) deleted_at: Option<SystemTime>,
 }
 
@@ -538,7 +538,7 @@ impl User {
         self.total_size
     }
 
-    /// Whether the user asked to delete its account (see
+    /// Whether the user asked to delete itself (see
     /// [`super::UsersService::mark_deleted`]).
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()

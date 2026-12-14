@@ -6,11 +6,11 @@ pub use crate::domains::accounts::AccountsPage;
 pub use crate::domains::stats::Stats;
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    AccountDetails, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetAccount, GetReport,
-    GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports, ListScripts,
-    ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, ScriptDetails,
-    SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript, UserDetails,
-    UserSummary, UsersPage,
+    AccountDetails, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser, GetAccount,
+    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
+    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
+    ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
+    UserDetails, UserSummary, UsersPage,
 };
 pub use service::DefaultAdminService;
 
@@ -80,11 +80,20 @@ pub trait AdminService: Send + Sync {
 
     /// Deletes `input.user_id` and everything it owns on the server, in one
     /// unit of work: its sessions, its scripts (disabled for every user that
-    /// had them enabled), its changelog entries, and its account once no
-    /// other user belongs to it. Fails with
+    /// had them enabled), its changelog entries, its attribute definitions.
+    /// Never its account, which stays (its size released of what the user
+    /// stored) until [`AdminService::delete_account`] deletes it. Fails with
     /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
     /// and [`AdminError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUser) -> Result<()>;
+
+    /// Deletes `input.account_id` and everything it holds on the server:
+    /// each of its users, as [`AdminService::delete_user`] deletes one, then
+    /// the account itself, all in one unit of work (a failure partway
+    /// through deletes nothing). Fails with [`AdminError::NotFound`] if the
+    /// account doesn't exist, and [`AdminError::FailedPrecondition`] if
+    /// `input.actor_id` belongs to it.
+    async fn delete_account(&self, input: DeleteAccount) -> Result<()>;
 
     /// Lists every plan an account can be on.
     async fn list_plans(&self) -> Result<Vec<Plan>>;
