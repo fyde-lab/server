@@ -2,8 +2,10 @@ syntax = "proto3";
 
 package admin.v1;
 
-// Server administration: inspecting and managing every account, user,
-// session and script on the server, regardless of who owns it.
+// Server administration: inspecting and managing every user, session and
+// script on the server, regardless of who owns it. The server knows
+// nothing of accounts or plans: those are the admin panel's (which sets
+// each user's quotas with SetUserLimits).
 //
 // Kept apart from the public services (`users.v1`, `scripts.v1`,
 // `changelog.v1`) on purpose: every RPC here requires an active session,
@@ -22,8 +24,8 @@ service AdminService {
   // Lists users, oldest first, optionally filtered by username.
   rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
 
-  // Fetches one user, with its account, plan and open sessions. Fails with
-  // NOT_FOUND if it doesn't exist.
+  // Fetches one user, with its quotas, its usage of each and its open
+  // sessions. Fails with NOT_FOUND if it doesn't exist.
   rpc GetUser(GetUserRequest) returns (GetUserResponse);
 
   // Changes a user's role. Takes effect on the user's very next call, on
@@ -36,26 +38,18 @@ service AdminService {
 
   // Deletes a user and everything it owns on the server: its sessions, its
   // changelog entries, its scripts (disabled for every user that had them
-  // enabled). Never its account, which stays (without that user) until
-  // DeleteAccount deletes it. Fails with NOT_FOUND if the user doesn't
-  // exist, and FAILED_PRECONDITION when targeting the calling admin itself.
+  // enabled), all in one transaction. Fails with NOT_FOUND if the user
+  // doesn't exist, and FAILED_PRECONDITION when targeting the calling admin
+  // itself.
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
 
-  // Deletes an account and everything it holds on the server: each of its
-  // users, as DeleteUser deletes one, then the account itself, all in one
-  // transaction (a failure partway through deletes nothing). Fails with
-  // NOT_FOUND if the account doesn't exist, and FAILED_PRECONDITION when
-  // the calling admin belongs to it.
-  rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse);
-
-  // Lists every plan an account can be on.
-  rpc ListPlans(ListPlansRequest) returns (ListPlansResponse);
-
-  // Moves an account to another plan. Its quotas change immediately; what
-  // it already stores is kept even if it's over the new plan's limits,
-  // which then only block further writes. Fails with NOT_FOUND if the
-  // account or the plan doesn't exist.
-  rpc SetAccountPlan(SetAccountPlanRequest) returns (SetAccountPlanResponse);
+  // Replaces a user's quotas. They apply immediately; what the user already
+  // stores (or has enabled, or open) is kept even if it's over them, which
+  // then only block further writes. A user registers with the server's
+  // default quotas (an admin bootstrapped by `FYDE_ADMIN_USERNAME` with the
+  // admin ones) until this sets others. Fails with NOT_FOUND if the user
+  // doesn't exist, and INVALID_ARGUMENT if `limits` is missing.
+  rpc SetUserLimits(SetUserLimitsRequest) returns (SetUserLimitsResponse);
 
   // Closes one session. Its device finds out on its next call
   // (UNAUTHENTICATED). Fails with NOT_FOUND if it doesn't exist.
@@ -108,23 +102,9 @@ service AdminService {
   // have it enabled. Fails with NOT_FOUND if it doesn't exist.
   rpc GetScript(GetScriptRequest) returns (GetScriptResponse);
 
-  // Lists accounts, oldest first, optionally only those on one plan.
-  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
-
-  // Fetches one account with its plan, its users and its usage of each
-  // quota, as `usage.v1` reports it to the account itself. Fails with
-  // NOT_FOUND if it doesn't exist.
-  rpc GetAccount(GetAccountRequest) returns (GetAccountResponse);
-
   // Lists every open session on the server, newest first, optionally only
   // those whose device name contains a string.
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
-
-  // Creates a plan, or replaces every quota of the existing one with the
-  // same id. Accounts on it get the new quotas immediately; what they
-  // already store is kept even if it's over them, which then only block
-  // further writes. Fails with INVALID_ARGUMENT if a field is malformed.
-  rpc SetPlan(SetPlanRequest) returns (SetPlanResponse);
 
   // Lists the admin actions the server recorded, newest first, optionally
   // filtered. Every call to an admin-only RPC that changes something (every
@@ -163,13 +143,12 @@ message GetStatsRequest {}
 message GetStatsResponse {
   uint64 user_count = 1;
   uint64 admin_count = 2;
-  uint64 account_count = 3;
-  uint64 open_session_count = 4;
-  uint64 script_count = 5;
-  uint64 public_script_count = 6;
-  uint64 changelog_entry_count = 7;
-  // Total size, in bytes, of everything stored by every account.
-  uint64 total_size = 8;
+  uint64 open_session_count = 3;
+  uint64 script_count = 4;
+  uint64 public_script_count = 5;
+  uint64 changelog_entry_count = 6;
+  // Total size, in bytes, of everything stored by every user.
+  uint64 total_size = 7;
 }
 
 // A user, as listed to an admin. Never carries anything secret (OPAQUE
@@ -185,37 +164,22 @@ message User {
   int64 created_at = 5;
   // Total size, in bytes, of every changelog entry the user recorded.
   uint64 total_size = 6;
-  // Canonical string form of the UUID of the account the user belongs to.
-  string account_id = 7;
-  // The id of the plan that account is on, e.g. "free".
-  string plan_id = 8;
+  // The user's quotas (see SetUserLimits).
+  UserLimits limits = 7;
 }
 
-message Account {
-  // Canonical string form of a UUID.
-  string id = 1;
-  string plan_id = 2;
-  // Total size, in bytes, of everything stored by the account's users.
-  uint64 total_size = 3;
-  // Unix timestamp, in seconds, of when the account was created.
-  int64 created_at = 4;
-  // Canonical string form of the UUID of the user owning the account.
-  string principal_user_id = 5;
+// A user's quotas, each bounding what it alone may have at once.
+message UserLimits {
+  // Scripts the user may have enabled at once.
+  uint32 max_scripts = 1;
+  // Sessions (logged-in devices) the user may have open at once, admin
+  // sessions (see `users.v1.FinishLoginRequest.admin_session`) aside.
+  uint32 max_sessions = 2;
+  // Bytes the user may store.
+  uint64 max_size = 3;
 }
 
-message Plan {
-  // A stable, human-readable identifier, e.g. "free", "basic".
-  string id = 1;
-  uint32 max_users = 2;
-  // Scripts an account may have enabled at once, across its users.
-  uint32 max_scripts = 3;
-  // Sessions an account may have open at once, across its users.
-  uint32 max_sessions = 4;
-  // Bytes an account may store, across its users.
-  uint64 max_size = 5;
-}
-
-// An open session (a device logged into an account). Never carries the
+// An open session (a device a user is logged in on). Never carries the
 // session's token.
 message Session {
   // Canonical string form of a UUID.
@@ -228,7 +192,7 @@ message Session {
   int64 created_at = 4;
   // Whether this is an admin session (see
   // `users.v1.FinishLoginRequest.admin_session`): it doesn't count toward
-  // the account's plan session limit.
+  // the user's session limit.
   bool admin = 5;
 }
 
@@ -260,11 +224,9 @@ message ListUsersRequest {
   // Optional. Only lists users with this role. USER_ROLE_UNSPECIFIED (the
   // default) lists every role.
   UserRole role = 3;
-  // Optional. Only lists users whose account is on this plan, e.g. "basic".
-  string plan_id = 4;
   // The order users are listed in. USER_SORT_UNSPECIFIED (the default) is
   // USER_SORT_CREATED_ASC.
-  UserSort sort = 5;
+  UserSort sort = 4;
 }
 
 // The orders ListUsers can list users in.
@@ -292,10 +254,14 @@ message GetUserRequest {
 
 message GetUserResponse {
   User user = 1;
-  Account account = 2;
-  Plan plan = 3;
   // The user's open sessions, oldest first.
-  repeated Session sessions = 4;
+  repeated Session sessions = 2;
+  // How many scripts the user has enabled, which `user.limits.max_scripts`
+  // bounds.
+  uint32 enabled_scripts = 3;
+  // How many sessions the user has open, which `user.limits.max_sessions`
+  // bounds (admin sessions don't count).
+  uint32 open_sessions = 4;
 }
 
 message SetUserRoleRequest {
@@ -314,26 +280,14 @@ message DeleteUserRequest {
 
 message DeleteUserResponse {}
 
-message DeleteAccountRequest {
+message SetUserLimitsRequest {
   // Canonical string form of a UUID.
-  string account_id = 1;
+  string user_id = 1;
+  // Required.
+  UserLimits limits = 2;
 }
 
-message DeleteAccountResponse {}
-
-message ListPlansRequest {}
-
-message ListPlansResponse {
-  repeated Plan plans = 1;
-}
-
-message SetAccountPlanRequest {
-  // Canonical string form of a UUID.
-  string account_id = 1;
-  string plan_id = 2;
-}
-
-message SetAccountPlanResponse {}
+message SetUserLimitsResponse {}
 
 message RevokeSessionRequest {
   // Canonical string form of a UUID.
@@ -563,39 +517,6 @@ message GetScriptResponse {
   ScriptContent content = 3;
 }
 
-message ListAccountsRequest {
-  Page page = 1;
-  // Optional. Only lists accounts on this plan, e.g. "basic".
-  string plan_id = 2;
-}
-
-message ListAccountsResponse {
-  repeated Account accounts = 1;
-  // How many accounts match the request in total, across every page.
-  uint64 total = 2;
-}
-
-message GetAccountRequest {
-  // Canonical string form of a UUID.
-  string account_id = 1;
-}
-
-message GetAccountResponse {
-  Account account = 1;
-  Plan plan = 2;
-  // Every user of the account, oldest first.
-  repeated User users = 3;
-  // How many scripts the account's users have enabled, which the plan's
-  // `max_scripts` bounds.
-  uint32 enabled_scripts = 4;
-  // How many sessions the account's users have open, which the plan's
-  // `max_sessions` bounds (admin sessions don't count).
-  uint32 open_sessions = 5;
-  // Every session the account's users have open, admin ones included,
-  // oldest first.
-  repeated Session sessions = 6;
-}
-
 message ListSessionsRequest {
   Page page = 1;
   // Optional. Only lists sessions whose device name contains this,
@@ -609,15 +530,6 @@ message ListSessionsResponse {
   uint64 total = 2;
 }
 
-message SetPlanRequest {
-  // `id` is lowercase ASCII letters, digits and '-', from 1 to 64
-  // characters. `max_users` must be 1: every account has a single user, and
-  // the server doesn't enforce it yet.
-  Plan plan = 1;
-}
-
-message SetPlanResponse {}
-
 // An admin action the server recorded (see ListAuditEvents).
 message AuditEvent {
   // Canonical string form of a UUID.
@@ -630,8 +542,8 @@ message AuditEvent {
   // The gRPC method called, e.g. "/admin.v1.AdminService/DeleteUser", or
   // "mcp/<tool>" for a call to the admin MCP server's tool.
   string method = 4;
-  // The id of what the action targeted (a user, account, session, script,
-  // plan or client), empty when there's none (e.g. CreateScript, before it
+  // The id of what the action targeted (a user, session, script or
+  // client), empty when there's none (e.g. CreateScript, before it
   // exists) or the call was refused before its target was read.
   string target_id = 5;
   // "OK", or the name of the gRPC status code the call failed with, e.g.

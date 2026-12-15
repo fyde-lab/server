@@ -68,7 +68,6 @@ mod tests {
         Stats {
             user_count: 3,
             admin_count: 1,
-            account_count: 3,
             open_session_count: 4,
             script_count: 2,
             public_script_count: 1,

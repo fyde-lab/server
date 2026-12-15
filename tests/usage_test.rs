@@ -1,5 +1,5 @@
-//! End-to-end coverage of the account usage report: a freshly registered
-//! account sees its plan's limits and its own usage, which grows as it
+//! End-to-end coverage of the usage report: a freshly registered user
+//! sees its own limits and usage, which grows as it
 //! stores documents, driven through
 //! `fyde-sdk`'s public API against a real server (see `tests/common/mod.rs`).
 
@@ -40,18 +40,18 @@ async fn client(server: &TestServer) -> Client {
 // Testing.
 #[tokio::test]
 #[serial(e2e)]
-async fn an_account_reports_its_plan_and_usage() {
+async fn a_user_reports_its_own_limits_and_usage() {
     let server = TestServer::start();
     let device = client(&server).await;
 
     async {
-        // The first account ever registered is the admin's: register a
-        // second one, on the free plan.
+        // The first user ever registered is the admin, with the admin
+        // limits: register a second one, with the default limits.
         device
             .users()
             .create(&random_username(), TEST_PASSWORD, "admin-device", false)
             .await
-            .context("failed to create the admin account")?;
+            .context("failed to create the admin")?;
         device
             .users()
             .logout()
@@ -61,19 +61,14 @@ async fn an_account_reports_its_plan_and_usage() {
             .users()
             .create(&random_username(), TEST_PASSWORD, "laptop", false)
             .await
-            .context("failed to create the account")?;
+            .context("failed to create the user")?;
 
         let usage = device
             .usage()
             .get_usage()
             .await
-            .context("failed to get the account's usage")?;
+            .context("failed to get the user's usage")?;
 
-        ensure!(
-            usage.plan_id() == "free",
-            "unexpected plan {}",
-            usage.plan_id()
-        );
         ensure!(usage.max_sessions() == 1, "unexpected max_sessions");
         ensure!(usage.max_scripts() == 5, "unexpected max_scripts");
         ensure!(usage.max_size() == 5 * 1024 * 1024, "unexpected max_size");
@@ -81,7 +76,7 @@ async fn an_account_reports_its_plan_and_usage() {
         ensure!(usage.enabled_scripts() == 0, "unexpected enabled_scripts");
         ensure!(usage.total_size() == 0, "unexpected total_size");
 
-        let file = write_temp_pdf("counted against the plan");
+        let file = write_temp_pdf("counted against the user's quota");
         device
             .documents()
             .upload(UploadRequest::from_path(file.path()))
@@ -91,7 +86,7 @@ async fn an_account_reports_its_plan_and_usage() {
             .usage()
             .get_usage()
             .await
-            .context("failed to get the account's usage after an upload")?;
+            .context("failed to get the user's usage after an upload")?;
         ensure!(usage.total_size() > 0, "the upload wasn't counted");
 
         anyhow::Ok(())

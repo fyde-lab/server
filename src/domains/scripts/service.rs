@@ -5,13 +5,12 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domains::accounts::{AccountsService, FetchAccountPlan};
 use crate::domains::icons::{CheckIconExists, IconsService};
 use crate::domains::users::{FetchUserById, UsersService};
 use crate::tools::{clock::ClockProvider, transactor::Transactor, uuid::UuidProvider};
 
 use super::{
-    CountAccountEnabledScripts, CountScriptEnabledBy, DeleteScript, DeleteUserScripts,
+    CountScriptEnabledBy, CountUserEnabledScripts, DeleteScript, DeleteUserScripts,
     ListPublicScripts, ListScripts, ListUserScripts, NewScript, Result, Script, ScriptMetadata,
     ScriptMetadataPage, ScriptsCursor, ScriptsError, ScriptsPage, ScriptsService, ScriptsStats,
     SetScriptVisibility, UpdateScript, storage_postgres::ScriptsStorage,
@@ -121,16 +120,14 @@ fn into_page(mut listed: Vec<(ScriptMetadata, ScriptsCursor)>, limit: u32) -> Sc
 }
 
 /// The default [`ScriptsService`] implementation: generates a script's id,
-/// assigns its initial version, and enforces each account's plan limit on
-/// enabled scripts, delegating persistence to an injected
-/// [`ScriptsStorage`] (through an injected [`Transactor`] where several
-/// storage calls must be atomic), user/account lookups to the injected
-/// [`UsersService`]/[`AccountsService`], and checking a script's icon
-/// exists to the injected [`IconsService`].
+/// assigns its initial version, and enforces each user's limit on enabled
+/// scripts, delegating persistence to an injected [`ScriptsStorage`]
+/// (through an injected [`Transactor`] where several storage calls must be
+/// atomic), user lookups to the injected [`UsersService`], and checking a
+/// script's icon exists to the injected [`IconsService`].
 pub struct DefaultScriptsService {
     storage: Arc<dyn ScriptsStorage>,
     users: Arc<dyn UsersService>,
-    accounts: Arc<dyn AccountsService>,
     icons: Arc<dyn IconsService>,
     uuid_provider: Arc<dyn UuidProvider>,
     clock_provider: Arc<dyn ClockProvider>,
@@ -141,7 +138,6 @@ impl DefaultScriptsService {
     pub fn new(
         storage: Arc<dyn ScriptsStorage>,
         users: Arc<dyn UsersService>,
-        accounts: Arc<dyn AccountsService>,
         icons: Arc<dyn IconsService>,
         uuid_provider: Arc<dyn UuidProvider>,
         clock_provider: Arc<dyn ClockProvider>,
@@ -150,7 +146,6 @@ impl DefaultScriptsService {
         Self {
             storage,
             users,
-            accounts,
             icons,
             uuid_provider,
             clock_provider,
@@ -234,7 +229,7 @@ impl ScriptsService for DefaultScriptsService {
         self.transactor
             .transaction(async {
                 // Already enabled: a no-op, which mustn't be refused even
-                // for an account sitting exactly at its limit.
+                // for a user sitting exactly at its limit.
                 if self.storage.is_enabled(user_id, script_id).await? {
                     return Ok(());
                 }
@@ -247,23 +242,12 @@ impl ScriptsService for DefaultScriptsService {
                         ScriptsError::Storage(format!("failed to fetch user {user_id}: {err}"))
                     })?
                     .ok_or_else(|| ScriptsError::Storage(format!("user {user_id} not found")))?;
-                let account_id = user.account_id();
+                let max_scripts = user.limits().max_scripts;
 
-                let plan = self
-                    .accounts
-                    .fetch_plan(FetchAccountPlan { account_id })
-                    .await
-                    .map_err(|err| {
-                        ScriptsError::Storage(format!(
-                            "failed to fetch the plan of account {account_id}: {err}"
-                        ))
-                    })?;
-
-                let enabled = self.storage.count_enabled_for_account(account_id).await?;
-                if enabled >= u64::from(plan.max_scripts()) {
+                let enabled = self.storage.count_enabled_for_user(user_id).await?;
+                if enabled >= u64::from(max_scripts) {
                     return Err(ScriptsError::QuotaExceeded(format!(
-                        "account {account_id} already has {enabled} scripts enabled, the most its {} plan allows",
-                        plan.id()
+                        "user {user_id} already has {enabled} scripts enabled, the most its {max_scripts}-script limit allows"
                     )));
                 }
 
@@ -386,10 +370,8 @@ impl ScriptsService for DefaultScriptsService {
         })
     }
 
-    async fn count_enabled_for_account(&self, input: CountAccountEnabledScripts) -> Result<u64> {
-        self.storage
-            .count_enabled_for_account(input.account_id)
-            .await
+    async fn count_enabled_for_user(&self, input: CountUserEnabledScripts) -> Result<u64> {
+        self.storage.count_enabled_for_user(input.user_id).await
     }
 
     async fn count_enabled_by(&self, input: CountScriptEnabledBy) -> Result<u64> {
@@ -400,12 +382,10 @@ impl ScriptsService for DefaultScriptsService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::MockAccountsService;
     use crate::domains::icons::{IconsError, MockIconsService};
-    use crate::domains::plans::FakePlan;
     use crate::domains::scripts::storage_postgres::MockScriptsStorage;
     use crate::domains::scripts::{FakeScript, FakeScriptMetadata, ScriptSettings};
-    use crate::domains::users::{FakeUser, MockUsersService, User};
+    use crate::domains::users::{FakeUser, MockUsersService, User, UserLimits};
     use crate::tools::clock::MockClockProvider;
     use crate::tools::transactor::FakeTransactor;
     use crate::tools::uuid::MockUuidProvider;
@@ -450,7 +430,6 @@ mod tests {
         let created = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(icons),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -509,7 +488,6 @@ mod tests {
         let created = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -553,7 +531,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(MockScriptsStorage::new()),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(icons),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
@@ -593,7 +570,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(MockScriptsStorage::new()),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(icons),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
@@ -640,7 +616,6 @@ mod tests {
         let fetched = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -673,7 +648,6 @@ mod tests {
         let fetched = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -687,28 +661,27 @@ mod tests {
         assert_eq!(fetched, None);
     }
 
-    /// Mocks resolving `user` to its account and the account to a plan
-    /// allowing `max_scripts` enabled scripts.
-    fn user_on_plan(user: &User, max_scripts: u32) -> (MockUsersService, MockAccountsService) {
-        let mut users = MockUsersService::new();
-        let mut accounts = MockAccountsService::new();
+    /// A user allowed `max_scripts` enabled scripts at once.
+    fn user_allowing(max_scripts: u32) -> User {
+        let limits = FakeUser::new().build().limits();
+        FakeUser::new()
+            .with_limits(UserLimits {
+                max_scripts,
+                ..limits
+            })
+            .build()
+    }
 
+    /// Mocks resolving `user`, with its limits.
+    fn users_resolving(user: &User) -> MockUsersService {
+        let mut users = MockUsersService::new();
         let returned = user.clone();
         users
             .expect_fetch_by_id()
             .with(eq(FetchUserById { user_id: user.id() }))
             .times(1)
             .return_once(move |_| Ok(Some(returned)));
-        let plan = FakePlan::new().with_max_scripts(max_scripts).build();
-        accounts
-            .expect_fetch_plan()
-            .with(eq(FetchAccountPlan {
-                account_id: user.account_id(),
-            }))
-            .times(1)
-            .return_once(move |_| Ok(plan));
-
-        (users, accounts)
+        users
     }
 
     #[tokio::test]
@@ -719,10 +692,10 @@ mod tests {
         let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let user = FakeUser::new().build();
+        let user = user_allowing(5);
         let script = FakeScript::new().build();
         let now = crate::testing::random_past_time();
-        let (users, accounts) = user_on_plan(&user, 5);
+        let users = users_resolving(&user);
 
         // Mocks
         storage
@@ -731,8 +704,8 @@ mod tests {
             .times(1)
             .return_once(|_, _| Ok(false));
         storage
-            .expect_count_enabled_for_account()
-            .with(eq(user.account_id()))
+            .expect_count_enabled_for_user()
+            .with(eq(user.id()))
             .times(1)
             .return_once(|_| Ok(4));
         clock_provider.expect_now().times(1).return_const(now);
@@ -746,7 +719,6 @@ mod tests {
         DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(users),
-            Arc::new(accounts),
             Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(clock_provider),
@@ -761,15 +733,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enabling_a_script_over_the_plans_limit_fails_with_quota_exceeded() {
+    async fn enabling_a_script_over_the_users_limit_fails_with_quota_exceeded() {
         // Init
         let mut storage = MockScriptsStorage::new();
         let transactor = Arc::new(FakeTransactor::new());
 
         // Variables
-        let user = FakeUser::new().build();
+        let user = user_allowing(5);
         let script = FakeScript::new().build();
-        let (users, accounts) = user_on_plan(&user, 5);
+        let users = users_resolving(&user);
 
         // Mocks
         storage
@@ -777,7 +749,8 @@ mod tests {
             .times(1)
             .return_once(|_, _| Ok(false));
         storage
-            .expect_count_enabled_for_account()
+            .expect_count_enabled_for_user()
+            .with(eq(user.id()))
             .times(1)
             .return_once(|_| Ok(5));
         // No `expect_enable()`: nothing must be enabled.
@@ -786,7 +759,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(users),
-            Arc::new(accounts),
             Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
@@ -802,7 +774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn re_enabling_an_enabled_script_is_a_no_op_even_at_the_plans_limit() {
+    async fn re_enabling_an_enabled_script_is_a_no_op_even_at_the_users_limit() {
         // Init
         let mut storage = MockScriptsStorage::new();
 
@@ -811,7 +783,7 @@ mod tests {
         let script = FakeScript::new().build();
 
         // Mocks
-        // No users/accounts/count expectations: an already-enabled script
+        // No users/count expectations: an already-enabled script
         // short-circuits before the quota is even looked at.
         storage
             .expect_is_enabled()
@@ -823,7 +795,6 @@ mod tests {
         DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
@@ -856,7 +827,6 @@ mod tests {
         DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1136,7 +1106,6 @@ mod tests {
         let updated = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(icons),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1186,7 +1155,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1223,7 +1191,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1260,7 +1227,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1305,7 +1271,6 @@ mod tests {
         let err = DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(uuid_provider),
             Arc::new(clock_provider),
@@ -1355,7 +1320,6 @@ mod tests {
         DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(MockUsersService::new()),
-            Arc::new(MockAccountsService::new()),
             Arc::new(MockIconsService::new()),
             Arc::new(MockUuidProvider::new()),
             Arc::new(MockClockProvider::new()),
@@ -1538,23 +1502,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counts_the_scripts_enabled_across_an_account() {
+    async fn counts_the_scripts_a_user_enabled() {
         // Init
         let mut storage = MockScriptsStorage::new();
 
         // Variables
-        let account_id = Uuid::now_v7();
+        let user_id = Uuid::now_v7();
 
         // Mocks
         storage
-            .expect_count_enabled_for_account()
-            .with(eq(account_id))
+            .expect_count_enabled_for_user()
+            .with(eq(user_id))
             .times(1)
             .return_once(|_| Ok(4));
 
         // Run
         let count = service_with_storage(storage, Arc::new(FakeTransactor::new()))
-            .count_enabled_for_account(CountAccountEnabledScripts { account_id })
+            .count_enabled_for_user(CountUserEnabledScripts { user_id })
             .await
             .unwrap();
 

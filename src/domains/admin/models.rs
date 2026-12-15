@@ -4,8 +4,6 @@ use std::time::SystemTime;
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
 
-use crate::domains::accounts::Account;
-use crate::domains::plans::Plan;
 use crate::domains::reports::DeviceType;
 use crate::domains::scripts::{Script, ScriptParameter, ScriptParameterType};
 use crate::domains::sessions::Session;
@@ -22,15 +20,13 @@ const MAX_OFFSET: u64 = i64::MAX as u64;
 /// `users`' own 32-character limit, so a longer filter can't match anything.
 const MAX_USERNAME_FILTER_LEN: u64 = 32;
 
-const MAX_PLAN_ID_LEN: u64 = 64;
-
 /// Bounds on a device name filter: `users` caps device names at 128
 /// characters itself, so a longer filter can't match anything.
 const MAX_DEVICE_NAME_FILTER_LEN: u64 = 128;
 
-/// The largest `max_size` a plan can have: storage keeps it as a Postgres
+/// The largest `max_size` a user can have: storage keeps it as a Postgres
 /// `BIGINT`.
-const MAX_PLAN_SIZE: u64 = i64::MAX as u64;
+const MAX_USER_SIZE: u64 = i64::MAX as u64;
 
 /// Bounds on a target id filter: the audit trail keeps at most 128
 /// characters of one.
@@ -58,32 +54,6 @@ const MAX_PARAMETER_CHOICE_LEN: usize = 128;
 
 fn invalid(code: &'static str, message: String) -> ValidationError {
     ValidationError::new(code).with_message(message.into())
-}
-
-/// A plan id: lowercase ASCII letters, digits and `-`, like a client id.
-fn plan_id_charset(id: &str) -> Result<(), ValidationError> {
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(invalid(
-            "invalid_character",
-            "must only contain lowercase ASCII letters, digits or '-'".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Every account has a single user, and nothing enforces `max_users` yet:
-/// any other value would promise what the server doesn't do.
-fn single_user(max_users: u32) -> Result<(), ValidationError> {
-    if max_users != 1 {
-        return Err(invalid(
-            "range",
-            "must be 1: every account has a single user".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn script_source_size(script: &str) -> Result<(), ValidationError> {
@@ -203,9 +173,6 @@ pub struct ListUsers {
     pub username_contains: Option<String>,
     /// Only lists users with this role.
     pub role: Option<Role>,
-    /// Only lists users whose account is on this plan.
-    #[validate(length(min = 1, max = MAX_PLAN_ID_LEN))]
-    pub plan_id: Option<String>,
     pub sort: UserSort,
 }
 
@@ -218,7 +185,6 @@ impl ListUsers {
             limit,
             username_contains: None,
             role: None,
-            plan_id: None,
             sort: UserSort::CreatedAsc,
         }
     }
@@ -250,22 +216,19 @@ pub struct DeleteUser {
     pub user_id: Uuid,
 }
 
-/// Input to [`super::AdminService::delete_account`]. Nothing to validate
-/// beyond `account_id` being a UUID, which its type already guarantees.
+/// Input to [`super::AdminService::set_user_limits`]: the quotas
+/// `user_id` gets, each replacing the current one. A limit below what the
+/// user already uses is accepted: it only refuses further writes.
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct DeleteAccount {
-    /// The admin making the change, from its authenticated session — never
-    /// a request field.
-    pub actor_id: Uuid,
-    pub account_id: Uuid,
-}
-
-/// Input to [`super::AdminService::set_account_plan`].
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct SetAccountPlan {
-    pub account_id: Uuid,
-    #[validate(length(min = 1, max = MAX_PLAN_ID_LEN))]
-    pub plan_id: String,
+pub struct SetUserLimits {
+    pub user_id: Uuid,
+    /// Scripts the user may have enabled at once.
+    pub max_scripts: u32,
+    /// Sessions the user may have open at once, admin sessions aside.
+    pub max_sessions: u32,
+    /// Bytes the user may store.
+    #[validate(range(max = MAX_USER_SIZE))]
+    pub max_size: u64,
 }
 
 /// Input to [`super::AdminService::revoke_session`].
@@ -314,24 +277,6 @@ impl ListScripts {
     }
 }
 
-/// Input to [`super::AdminService::list_accounts`].
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct ListAccounts {
-    #[validate(range(max = MAX_OFFSET))]
-    pub offset: u64,
-    #[validate(range(min = 1, max = MAX_PAGE_SIZE))]
-    pub limit: u32,
-    /// Only lists accounts on this plan.
-    #[validate(length(min = 1, max = MAX_PLAN_ID_LEN))]
-    pub plan_id: Option<String>,
-}
-
-/// Input to [`super::AdminService::get_account`].
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct GetAccount {
-    pub account_id: Uuid,
-}
-
 /// Input to [`super::AdminService::list_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Validate)]
 pub struct ListSessions {
@@ -342,22 +287,6 @@ pub struct ListSessions {
     /// Only lists sessions whose device name contains this, ignoring case.
     #[validate(length(min = 1, max = MAX_DEVICE_NAME_FILTER_LEN))]
     pub device_name_contains: Option<String>,
-}
-
-/// Input to [`super::AdminService::set_plan`].
-#[derive(Debug, Clone, PartialEq, Eq, Validate)]
-pub struct SetPlan {
-    #[validate(
-        length(min = 1, max = MAX_PLAN_ID_LEN),
-        custom(function = "plan_id_charset")
-    )]
-    pub id: String,
-    #[validate(custom(function = "single_user"))]
-    pub max_users: u32,
-    pub max_scripts: u32,
-    pub max_sessions: u32,
-    #[validate(range(max = MAX_PLAN_SIZE))]
-    pub max_size: u64,
 }
 
 /// Input to [`super::AdminService::list_audit_events`].
@@ -505,30 +434,20 @@ pub struct CreateIcon {
     pub content: Vec<u8>,
 }
 
-/// A user as listed by [`super::AdminService::list_users`], alongside the
-/// plan its account is on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserSummary {
-    pub user: User,
-    pub plan_id: String,
-}
-
-/// A page of users returned by [`super::AdminService::list_users`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsersPage {
-    pub users: Vec<UserSummary>,
-    /// How many users match the listing in total, across every page.
-    pub total: u64,
-}
-
-/// Everything [`super::AdminService::get_user`] returns about one user.
+/// Everything [`super::AdminService::get_user`] returns about one user:
+/// its limits come with it ([`User::limits`]), and these say how much of
+/// each it uses (its size is [`User::total_size`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserDetails {
     pub user: User,
-    pub account: Account,
-    pub plan: Plan,
-    /// The user's open sessions, oldest first.
+    /// The user's open sessions, admin ones included, oldest first.
     pub sessions: Vec<Session>,
+    /// How many scripts the user has enabled (bounded by its
+    /// `max_scripts`).
+    pub enabled_scripts: u64,
+    /// How many of its sessions count toward its `max_sessions` (admin
+    /// sessions don't).
+    pub open_sessions: u64,
 }
 
 /// Everything [`super::AdminService::get_script`] returns about one script.
@@ -537,21 +456,4 @@ pub struct ScriptDetails {
     pub script: Script,
     /// How many users have it enabled.
     pub enabled_by_count: u64,
-}
-
-/// Everything [`super::AdminService::get_account`] returns about one
-/// account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountDetails {
-    pub account: Account,
-    pub plan: Plan,
-    /// Every user of the account, oldest first.
-    pub users: Vec<User>,
-    /// How many scripts its users have enabled (the plan's `max_scripts`).
-    pub enabled_scripts: u64,
-    /// How many sessions its users have open that count toward the plan's
-    /// `max_sessions` (admin sessions don't).
-    pub open_sessions: u64,
-    /// Every session its users have open, admin ones included, oldest first.
-    pub sessions: Vec<Session>,
 }

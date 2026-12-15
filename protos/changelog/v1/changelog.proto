@@ -7,7 +7,7 @@ package changelog.v1;
 service ChangelogService {
   // Submits a new, already-encrypted event. Returns its assigned id. Fails
   // with INVALID_ARGUMENT if `encrypted_content` is empty or over 4 MiB, and
-  // RESOURCE_EXHAUSTED if it would take the account past its plan's size.
+  // RESOURCE_EXHAUSTED if it would take the user past its size quota.
   rpc RecordEvent(RecordEventRequest) returns (RecordEventResponse);
 
   // Streams every entry the signed-in user recorded after `id` (excluding
@@ -29,10 +29,10 @@ service ChangelogService {
 
   // Hard-deletes the signed-in user's entries named by `ids` (ids that
   // aren't theirs, or no longer exist, are ignored), releasing the size
-  // they took on the account. Clients prune entries they've found dead
-  // (superseded or about a deleted subject): only they can read events.
-  // Fails with INVALID_ARGUMENT if `ids` is empty, holds more than 1000 ids
-  // or a malformed one.
+  // they took of the user's size quota. Clients prune entries they've found
+  // dead (superseded or about a deleted subject): only they can read
+  // events. Fails with INVALID_ARGUMENT if `ids` is empty, holds more than
+  // 1000 ids or a malformed one.
   rpc PruneEntries(PruneEntriesRequest) returns (PruneEntriesResponse);
 }
 
@@ -88,6 +88,6 @@ message PruneEntriesRequest {
 message PruneEntriesResponse {
   // How many entries were deleted.
   uint64 pruned = 1;
-  // How many bytes of the account's size they released.
+  // How many bytes of the user's size they released.
   uint64 released_bytes = 2;
 }

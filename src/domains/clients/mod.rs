@@ -29,7 +29,7 @@ pub type Result<T> = std::result::Result<T, ClientsError>;
 
 /// The registry of client applications known to talk to this server (the
 /// Android, iOS and desktop apps, the CLI, ...). The ones that exist today
-/// are seeded by `migrations/0011_create_clients.sql`; admins manage the
+/// are seeded by `migrations/0001_init.sql`; admins manage the
 /// rest at runtime.
 ///
 /// Only admins may reach it: `tools::auth::AuthLayer` refuses every call to

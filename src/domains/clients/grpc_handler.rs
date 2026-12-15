@@ -164,14 +164,13 @@ mod tests {
             .unwrap()
     }
 
-    /// Inserts a user with `role` (and its own account), plus a session for
+    /// Inserts a user with `role`, plus a session for
     /// it, returning the session's token.
     async fn insert_user(pool: &PgPool, username: &str, role: &str) -> String {
         let user_id = Uuid::now_v7();
-        crate::testing::insert_fixture_account(pool, user_id).await;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, language) \
-             VALUES ($1, $2, $3, 1700000000, $1, $4, 'en')",
+            "INSERT INTO users (id, username, opaque_record, created_at, role, language) \
+             VALUES ($1, $2, $3, 1700000000, $4, 'en')",
         )
         .bind(user_id)
         .bind(username)

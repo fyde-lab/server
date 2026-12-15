@@ -71,7 +71,7 @@ pub struct RecordEntry {
     pub user_id: Uuid,
     pub session_id: Uuid,
     /// Every entry costs a row whatever its size, and only its content
-    /// counts against the plan's size quota: an empty one would let a user
+    /// counts against the user's size quota: an empty one would let a user
     /// store unbounded rows for free.
     #[validate(length(min = 1, max = MAX_ENCRYPTED_CONTENT_SIZE))]
     pub encrypted_content: Vec<u8>,
@@ -137,7 +137,7 @@ pub struct PruneEntries {
 pub struct PrunedEntries {
     /// How many entries were deleted.
     pub count: u64,
-    /// The size they took, released from the user's and its account's.
+    /// The size they took, released from the user's total.
     pub released_bytes: u64,
 }
 

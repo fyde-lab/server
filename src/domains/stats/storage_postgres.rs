@@ -76,7 +76,6 @@ fn row_to_sample(row: PgRow) -> Result<StatsSample> {
         stats: Stats {
             user_count: count("user_count")?,
             admin_count: count("admin_count")?,
-            account_count: count("account_count")?,
             open_session_count: count("open_session_count")?,
             script_count: count("script_count")?,
             public_script_count: count("public_script_count")?,
@@ -92,15 +91,14 @@ impl StatsStorage for PostgresStatsStorage {
         let mut conn = self.connection().await?;
         let stats = &sample.stats;
         let result = sqlx::query(
-            "INSERT INTO stats_samples (day, taken_at, user_count, admin_count, account_count, \
+            "INSERT INTO stats_samples (day, taken_at, user_count, admin_count, \
              open_session_count, script_count, public_script_count, changelog_entry_count, total_size) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (day) DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (day) DO NOTHING",
         )
         .bind(to_bigint(day))
         .bind(to_unix_secs(sample.at))
         .bind(to_bigint(stats.user_count))
         .bind(to_bigint(stats.admin_count))
-        .bind(to_bigint(stats.account_count))
         .bind(to_bigint(stats.open_session_count))
         .bind(to_bigint(stats.script_count))
         .bind(to_bigint(stats.public_script_count))
@@ -123,7 +121,7 @@ impl StatsStorage for PostgresStatsStorage {
         // The most recent `limit`, then put back in time order.
         let rows = sqlx::query(
             "SELECT * FROM ( \
-                 SELECT taken_at, user_count, admin_count, account_count, open_session_count, \
+                 SELECT taken_at, user_count, admin_count, open_session_count, \
                  script_count, public_script_count, changelog_entry_count, total_size \
                  FROM stats_samples \
                  WHERE ($1::BIGINT IS NULL OR taken_at >= $1) AND ($2::BIGINT IS NULL OR taken_at < $2) \
@@ -157,7 +155,6 @@ mod tests {
             stats: Stats {
                 user_count,
                 admin_count: 1,
-                account_count: 2,
                 open_session_count: 3,
                 script_count: 4,
                 public_script_count: 5,

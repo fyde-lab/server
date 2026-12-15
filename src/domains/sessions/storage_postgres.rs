@@ -51,10 +51,6 @@ pub trait SessionsStorage: Send + Sync {
     /// returning whether one was.
     async fn revoke_by_token_digest(&self, digest: &str, at: SystemTime) -> Result<bool>;
 
-    /// Lists every open session of every user of the account `user_id`
-    /// belongs to, oldest first.
-    async fn list_by_user_account(&self, user_id: Uuid) -> Result<Vec<Session>>;
-
     /// Revokes, as of `at`, the open session matching `id`, returning
     /// whether one was.
     async fn revoke_by_id(&self, id: Uuid, at: SystemTime) -> Result<bool>;
@@ -77,9 +73,6 @@ pub trait SessionsStorage: Send + Sync {
 
     /// Counts every open session.
     async fn count(&self) -> Result<u64>;
-
-    /// Lists every session of every user of `account_id`, oldest first.
-    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>>;
 
     /// Lists up to `input.limit` of the sessions whose name contains
     /// `input.device_name_contains` (every session if `None`), ignoring
@@ -165,29 +158,6 @@ impl SessionsStorage for PostgresSessionsStorage {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn list_by_user_account(&self, user_id: Uuid) -> Result<Vec<Session>> {
-        let mut conn = self.connection().await?;
-        // `id` breaks ties between sessions opened within the same second:
-        // ids are UUIDv7, so they sort by creation time too.
-        let rows = sqlx::query(
-            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at, s.admin FROM sessions s \
-             JOIN users u ON u.id = s.user_id \
-             WHERE u.account_id = (SELECT account_id FROM users WHERE id = $1) \
-             AND s.revoked_at IS NULL \
-             ORDER BY s.created_at, s.id",
-        )
-        .bind(user_id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| {
-            SessionsError::Storage(format!(
-                "failed to list sessions of user {user_id}'s account: {err}"
-            ))
-        })?;
-
-        rows.into_iter().map(row_to_session).collect()
-    }
-
     async fn revoke_by_id(&self, id: Uuid, at: SystemTime) -> Result<bool> {
         let mut conn = self.connection().await?;
         let result = sqlx::query(
@@ -205,7 +175,8 @@ impl SessionsStorage for PostgresSessionsStorage {
 
     async fn list_by_user(&self, user_id: Uuid) -> Result<Vec<Session>> {
         let mut conn = self.connection().await?;
-        // `id` breaks ties, as in `list_by_user_account`.
+        // `id` breaks ties between sessions opened within the same second:
+        // ids are UUIDv7, so they sort by creation time too.
         let rows = sqlx::query(
             "SELECT id, user_id, name, token_digest, created_at, admin FROM sessions \
              WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at, id",
@@ -282,27 +253,6 @@ impl SessionsStorage for PostgresSessionsStorage {
 
         let count: i64 = row.try_get("count").map_err(storage_err)?;
         Ok(count as u64)
-    }
-
-    async fn list_by_account(&self, account_id: Uuid) -> Result<Vec<Session>> {
-        let mut conn = self.connection().await?;
-        // `id` breaks ties, as in `list_by_user_account`.
-        let rows = sqlx::query(
-            "SELECT s.id, s.user_id, s.name, s.token_digest, s.created_at, s.admin FROM sessions s \
-             JOIN users u ON u.id = s.user_id \
-             WHERE u.account_id = $1 AND s.revoked_at IS NULL \
-             ORDER BY s.created_at, s.id",
-        )
-        .bind(account_id)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| {
-            SessionsError::Storage(format!(
-                "failed to list sessions of account {account_id}: {err}"
-            ))
-        })?;
-
-        rows.into_iter().map(row_to_session).collect()
     }
 
     async fn list(&self, input: &ListAllSessions) -> Result<(Vec<Session>, u64)> {
@@ -444,13 +394,6 @@ mod tests {
             (Some(REVOKED_AT), None)
         );
         assert!(storage.list_by_user(user_id).await.unwrap().is_empty());
-        assert!(
-            storage
-                .list_by_user_account(user_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(storage.count().await.unwrap(), 0);
         // Revoked once: a second revocation finds nothing open.
         assert!(
@@ -475,45 +418,6 @@ mod tests {
             .unwrap();
 
         assert!(!revoked);
-    }
-
-    #[tokio::test]
-    async fn lists_a_users_account_sessions_oldest_first() {
-        let (storage, pool) = storage().await;
-        let user_id = Uuid::now_v7();
-        let teammate_id = Uuid::now_v7();
-        let other_user_id = Uuid::now_v7();
-        insert_user(&pool, user_id).await;
-        insert_user(&pool, other_user_id).await;
-        // `insert_fixture_user` gives each user an account sharing its id:
-        // the teammate joins `user_id`'s account instead.
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(teammate_id)
-        .bind(format!("user-{teammate_id}"))
-        .bind(vec![1u8, 2, 3])
-        .bind(1_700_000_000_i64)
-        .bind(user_id)
-        .execute(&*pool)
-        .await
-        .unwrap();
-        let mut newer = session("newer", user_id);
-        newer.created_at = from_unix_secs(1_700_000_200);
-        let mut teammates = session("teammates", teammate_id);
-        teammates.created_at = from_unix_secs(1_700_000_100);
-        let older = session("older", user_id);
-        storage.insert(&newer).await.unwrap();
-        storage.insert(&teammates).await.unwrap();
-        storage.insert(&older).await.unwrap();
-        storage
-            .insert(&session("someone-elses", other_user_id))
-            .await
-            .unwrap();
-
-        let listed = storage.list_by_user_account(user_id).await.unwrap();
-
-        assert_eq!(listed, vec![older, teammates, newer]);
     }
 
     #[tokio::test]
@@ -626,8 +530,6 @@ mod tests {
 
         let fetched = storage.fetch_by_token_digest("admin").await.unwrap();
         assert_eq!(fetched, Some(admin.clone()));
-        let listed = storage.list_by_user_account(user_id).await.unwrap();
-        assert_eq!(listed.iter().filter(|s| s.admin).count(), 1);
         let listed = storage.list_by_user(user_id).await.unwrap();
         assert_eq!(listed.iter().filter(|s| s.admin).count(), 1);
     }
@@ -694,31 +596,6 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         assert_eq!(storage.count().await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn lists_an_accounts_sessions_oldest_first() {
-        let (storage, pool) = storage().await;
-        let user_id = Uuid::now_v7();
-        let other_id = Uuid::now_v7();
-        insert_user(&pool, user_id).await;
-        insert_user(&pool, other_id).await;
-        let first = session("first", user_id);
-        let second = admin_session("second", user_id);
-        let revoked = session("revoked", user_id);
-        for session in [&first, &second, &revoked, &session("other", other_id)] {
-            storage.insert(session).await.unwrap();
-        }
-        storage
-            .revoke_by_id(revoked.id, from_unix_secs(REVOKED_AT))
-            .await
-            .unwrap();
-
-        // `insert_fixture_user` gives the user an account sharing its id.
-        let listed = storage.list_by_account(user_id).await.unwrap();
-
-        let ids: Vec<_> = listed.iter().map(|session| session.id).collect();
-        assert_eq!(ids, vec![first.id, second.id]);
     }
 
     #[tokio::test]

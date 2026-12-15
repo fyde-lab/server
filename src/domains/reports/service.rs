@@ -21,7 +21,7 @@ fn invalid_input(errors: ValidationErrors) -> ReportsError {
 
 /// How many reports one session may upload per [`UPLOAD_WINDOW`]. Reports
 /// are up to 1 MiB each and count against no quota (they're linked to no
-/// user or account), so without a bound a single session could fill the
+/// user), so without a bound a single session could fill the
 /// database. A client uploads one per script run: far below this.
 const MAX_UPLOADS_PER_WINDOW: u32 = 60;
 

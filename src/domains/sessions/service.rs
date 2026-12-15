@@ -6,9 +6,8 @@ use sha2::{Digest, Sha256};
 use crate::tools::{clock::ClockProvider, token::TokenProvider, uuid::UuidProvider};
 
 use super::{
-    DeleteUserSessions, ListAccountSessions, ListAllSessions, ListMyAccountSessions,
-    ListUserSessions, NewSession, Result, RevokeAdminSessions, RevokeSessionById,
-    RevokeUserSessions, Session, SessionsError, SessionsPage, SessionsService,
+    DeleteUserSessions, ListAllSessions, ListUserSessions, NewSession, Result, RevokeAdminSessions,
+    RevokeSessionById, RevokeUserSessions, Session, SessionsError, SessionsPage, SessionsService,
     storage_postgres::SessionsStorage,
 };
 
@@ -102,10 +101,6 @@ impl SessionsService for DefaultSessionsService {
         }
     }
 
-    async fn list_my_account(&self, input: ListMyAccountSessions) -> Result<Vec<Session>> {
-        self.storage.list_by_user_account(input.user_id).await
-    }
-
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()> {
         if self
             .storage
@@ -140,10 +135,6 @@ impl SessionsService for DefaultSessionsService {
 
     async fn count(&self) -> Result<u64> {
         self.storage.count().await
-    }
-
-    async fn list_by_account(&self, input: ListAccountSessions) -> Result<Vec<Session>> {
-        self.storage.list_by_account(input.account_id).await
     }
 
     async fn list(&self, input: ListAllSessions) -> Result<SessionsPage> {
@@ -364,41 +355,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_an_accounts_sessions() {
-        // Init
-        let mut storage = MockSessionsStorage::new();
-        let uuid_provider = MockUuidProvider::new();
-        let token_provider = MockTokenProvider::new();
-        let clock_provider = MockClockProvider::new();
-
-        // Variables
-        let user_id = Uuid::now_v7();
-        let sessions = vec![FakeSession::new().build(), FakeSession::new().build()];
-
-        // Mocks
-        let returned = sessions.clone();
-        storage
-            .expect_list_by_user_account()
-            .with(eq(user_id))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let listed = DefaultSessionsService::new(
-            Arc::new(storage),
-            Arc::new(uuid_provider),
-            Arc::new(token_provider),
-            Arc::new(clock_provider),
-        )
-        .list_my_account(ListMyAccountSessions { user_id })
-        .await
-        .unwrap();
-
-        // Asserts
-        assert_eq!(listed, sessions);
-    }
-
-    #[tokio::test]
     async fn revokes_a_session_by_id() {
         // Init
         let mut storage = MockSessionsStorage::new();
@@ -601,33 +557,6 @@ mod tests {
 
         // Asserts
         assert_eq!(deleted, 5);
-    }
-
-    #[tokio::test]
-    async fn lists_sessions_by_account_id() {
-        // Init
-        let mut storage = MockSessionsStorage::new();
-
-        // Variables
-        let account_id = Uuid::now_v7();
-        let sessions = vec![FakeSession::new().build()];
-
-        // Mocks
-        let returned = sessions.clone();
-        storage
-            .expect_list_by_account()
-            .with(eq(account_id))
-            .times(1)
-            .return_once(move |_| Ok(returned));
-
-        // Run
-        let listed = service(storage)
-            .list_by_account(ListAccountSessions { account_id })
-            .await
-            .unwrap();
-
-        // Asserts
-        assert_eq!(listed, sessions);
     }
 
     #[tokio::test]

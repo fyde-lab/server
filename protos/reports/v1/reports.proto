@@ -9,8 +9,7 @@ package reports.v1;
 // Every RPC requires an active session, identified by the bearer token
 // carried in the call's `authorization` metadata (UNAUTHENTICATED
 // otherwise), but a report is never linked to the user who uploaded it: the
-// server stores nothing about the session, the user or their account with
-// it.
+// server stores nothing about the session or the user with it.
 service ReportsService {
   // Stores a report, once per run: uploading a report of a `run_id` already
   // stored stores nothing and answers with the stored report's id. Fails

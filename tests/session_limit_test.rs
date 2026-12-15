@@ -1,4 +1,4 @@
-//! End-to-end coverage of the per-plan session limit: a login on an account
+//! End-to-end coverage of the per-user session limit: a login on a user
 //! already at its limit opens no session and lists the open ones instead,
 //! and logging in again replacing one of them closes it — the device that
 //! held it is logged out (by its next call, or its changelog stream's
@@ -49,14 +49,14 @@ async fn logging_in_past_the_session_limit_replaces_a_chosen_session() {
     let username = random_username();
 
     async {
-        // The first account ever registered is the admin, on a plan
-        // allowing 3 sessions; every later one is on the free plan, allowing
-        // a single one — which registering already opens.
+        // The first user ever registered is the admin, allowed 3 sessions;
+        // every later one gets the default limits, allowing a single one —
+        // which registering already opens.
         laptop
             .users()
             .create(&random_username(), TEST_PASSWORD, "admin-device", false)
             .await
-            .context("failed to create the admin account")?;
+            .context("failed to create the admin")?;
         laptop
             .users()
             .logout()
@@ -66,7 +66,7 @@ async fn logging_in_past_the_session_limit_replaces_a_chosen_session() {
             .users()
             .create(&username, TEST_PASSWORD, "laptop", false)
             .await
-            .context("failed to create the account")?;
+            .context("failed to create the user")?;
 
         let outcome = phone
             .users()

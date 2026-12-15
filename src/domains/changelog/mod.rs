@@ -56,8 +56,8 @@ pub trait Service: Send + Sync {
     /// id of the authenticated user
     /// making the request, not supplied by the client. Fails with
     /// [`ChangelogError::QuotaExceeded`], recording nothing, if storing
-    /// `encrypted_content` would take the user's account over its plan's
-    /// size limit.
+    /// `encrypted_content` would take the user over its size limit
+    /// (`users::UserLimits::max_size`).
     async fn record(&self, input: RecordEntry) -> Result<ChangelogEntry>;
 
     /// Streams every entry `input.user_id` recorded with an id strictly
@@ -88,8 +88,7 @@ pub trait Service: Send + Sync {
 
     /// Hard-deletes `input.user_id`'s entries among `input.ids` (ignoring
     /// ids that aren't that user's, or are already gone) and releases the
-    /// size they took from the user's and its account's total, in one unit
-    /// of work. `user_id` is the authenticated user making the request. The
+    /// size they took from the user's total, in one unit of work. `user_id` is the authenticated user making the request. The
     /// server can't tell a dead entry from a live one: clients prune the
     /// ones they've found superseded or about a deleted subject. Fails with
     /// [`ChangelogError::InvalidInput`] unless `ids` holds 1 to
@@ -97,9 +96,9 @@ pub trait Service: Send + Sync {
     async fn prune(&self, input: PruneEntries) -> Result<PrunedEntries>;
 
     /// Deletes every entry recorded by `input.user_id`, returning how many
-    /// were deleted. Doesn't release the size they took on the user's
-    /// account: only called by `admin::AdminService::delete_user`, which
-    /// deletes the user (and so its share of the account's size) too.
+    /// were deleted. Doesn't release the size they took from the user's
+    /// total: only called by `user_deletion`, which deletes the user (and
+    /// so its total) too.
     async fn delete_all_for_user(&self, input: DeleteUserEntries) -> Result<u64>;
 
     /// Counts every entry, across every user.

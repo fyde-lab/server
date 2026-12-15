@@ -5,7 +5,7 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    CountAccountEnabledScripts, CountScriptEnabledBy, DeleteScript, DeleteUserScripts,
+    CountScriptEnabledBy, CountUserEnabledScripts, DeleteScript, DeleteUserScripts,
     ListPublicScripts, ListScripts, ListUserScripts, NewScript, Script, ScriptMetadata,
     ScriptMetadataPage, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
     ScriptSettings, ScriptsCursor, ScriptsPage, ScriptsStats, SetScriptVisibility, UpdateScript,
@@ -57,8 +57,9 @@ pub trait ScriptsService: Send + Sync {
 
     /// Enables `script_id` for `user_id`. Enabling an already-enabled
     /// script is a no-op. Otherwise, fails with
-    /// [`ScriptsError::QuotaExceeded`] if `user_id`'s account already has
-    /// as many scripts enabled as its plan allows.
+    /// [`ScriptsError::QuotaExceeded`] if `user_id` already has as many
+    /// scripts enabled as its quotas allow
+    /// (`users::UserLimits::max_scripts`).
     async fn enable(&self, user_id: Uuid, script_id: Uuid) -> Result<()>;
 
     /// Disables `script_id` for `user_id`. Disabling a script that isn't
@@ -105,9 +106,9 @@ pub trait ScriptsService: Send + Sync {
     /// Counts every script, and how many of them are public.
     async fn stats(&self) -> Result<ScriptsStats>;
 
-    /// Counts the scripts enabled across every user of `input.account_id`,
-    /// the figure its plan's `max_scripts` bounds.
-    async fn count_enabled_for_account(&self, input: CountAccountEnabledScripts) -> Result<u64>;
+    /// Counts the scripts `input.user_id` has enabled, the figure its
+    /// `users::UserLimits::max_scripts` bounds.
+    async fn count_enabled_for_user(&self, input: CountUserEnabledScripts) -> Result<u64>;
 
     /// Counts the users who have `input.script_id` enabled.
     async fn count_enabled_by(&self, input: CountScriptEnabledBy) -> Result<u64>;

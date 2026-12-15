@@ -5,13 +5,13 @@ mod storage_postgres;
 
 pub use grpc_handler::server;
 pub use models::{
-    AddToTotalSize, AdminBootstrap, DeleteRecoveryKey, DeleteUser, FetchByUsername,
-    FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword, FinishLogin, FinishPasswordCheck,
-    FinishRecovery, ListDeletedUsers, ListSessions, ListUsers, LoggedInUser, LoginOutcome,
-    MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey, RecoveryStarted,
-    RemoveFromTotalSize, RevokeSession, Role, SessionLimitReached, SetRecoveryKey, SetRole,
-    StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery, StartRegistration, User,
-    UserSort, UsersPage, UsersStats,
+    ADMIN_USER_LIMITS, AddToTotalSize, AdminBootstrap, DEFAULT_USER_LIMITS, DeleteRecoveryKey,
+    DeleteUser, FetchByUsername, FetchRecoveryKeyStatus, FetchUserById, FinishChangePassword,
+    FinishLogin, FinishPasswordCheck, FinishRecovery, ListDeletedUsers, ListSessions, ListUsers,
+    LoggedInUser, LoginOutcome, MAX_LIST_DELETED_LIMIT, MarkUserDeleted, NewUser, RecoveryKey,
+    RecoveryStarted, RemoveFromTotalSize, RevokeSession, Role, SessionLimitReached, SetLimits,
+    SetRecoveryKey, SetRole, StartChangePassword, StartLogin, StartPasswordCheck, StartRecovery,
+    StartRegistration, User, UserLimits, UserSort, UsersPage, UsersStats,
 };
 pub use service::DefaultUsersService;
 pub use storage_postgres::PostgresUsersStorage;
@@ -88,7 +88,7 @@ impl From<UsersError> for errors::Error {
     }
 }
 
-/// Manages storage and authentication of user accounts through the OPAQUE
+/// Manages storage and authentication of users through the OPAQUE
 /// asymmetric password-authenticated key exchange protocol (see
 /// [`crate::tools::opaque`]). Registration and login are each a two-step
 /// exchange split across two trait methods — `start_*`/`finish_*` — because
@@ -107,7 +107,9 @@ pub trait UsersService: Send + Sync {
 
     /// Turns `user.opaque_upload` into the OPAQUE registration record
     /// persisted in place of a password hash, and opens a new session for
-    /// the device named `user.device_name`. Fails with
+    /// the device named `user.device_name`. The user starts with
+    /// [`DEFAULT_USER_LIMITS`], or [`ADMIN_USER_LIMITS`] if
+    /// [`AdminBootstrap`] makes it an admin. Fails with
     /// [`UsersError::UsernameTaken`] if the username is already in use.
     async fn finish_registration(&self, user: NewUser) -> Result<LoggedInUser>;
 
@@ -132,17 +134,18 @@ pub trait UsersService: Send + Sync {
     /// `login_id` is unknown/already used, or the credentials don't check
     /// out.
     ///
-    /// The account's plan bounds how many sessions it may have open at once
-    /// (`max_sessions`): if opening one more would exceed it, nothing is
-    /// written and [`LoginOutcome::SessionLimitReached`] lists the account's
-    /// open sessions instead. `input.replace_session_id` names one of them to
-    /// close in favor of the new session, atomically; it fails with
-    /// [`UsersError::NotFound`] if it isn't one of the account's sessions.
+    /// The user's [`UserLimits::max_sessions`] bounds how many sessions it
+    /// may have open at once, admin sessions aside: if opening one more
+    /// would exceed it, nothing is written and
+    /// [`LoginOutcome::SessionLimitReached`] lists the user's open sessions
+    /// instead. `input.replace_session_id` names one of them to close in
+    /// favor of the new session, atomically; it fails with
+    /// [`UsersError::NotFound`] if it isn't one of the user's sessions.
     async fn finish_login(&self, input: FinishLogin) -> Result<LoginOutcome>;
 
     /// First step of checking the password of `input.user_id`, already
     /// signed in, before an action that needs it proven again (deleting the
-    /// account): an OPAQUE login exchange like `start_login`'s, for the
+    /// user): an OPAQUE login exchange like `start_login`'s, for the
     /// session's own user rather than a username field. Returns the
     /// `login_id` correlating it with `finish_password_check`, and the
     /// server's credential response. Its `login_id` can't finish a login,
@@ -159,29 +162,27 @@ pub trait UsersService: Send + Sync {
     async fn finish_password_check(&self, input: FinishPasswordCheck) -> Result<()>;
 
     /// Atomically adds `input.delta_bytes` to `input.user_id`'s
-    /// [`User::total_size`] and to its account's, after checking the
-    /// account's plan allows it (see
-    /// `accounts::AccountsService::reserve_size`): fails with
-    /// [`UsersError::QuotaExceeded`], adding nothing, if it doesn't, or
-    /// [`UsersError::NotFound`] if the user doesn't exist. Called by
+    /// [`User::total_size`], after checking the result stays within its
+    /// [`UserLimits::max_size`]: fails with [`UsersError::QuotaExceeded`],
+    /// adding nothing, if it doesn't, or [`UsersError::NotFound`] if the
+    /// user doesn't exist. Called by
     /// `changelog::DefaultService::record` before each new entry is
     /// recorded, never computed by summing changelog entries on read.
     async fn add_to_total_size(&self, input: AddToTotalSize) -> Result<()>;
 
     /// Atomically subtracts `input.delta_bytes` from `input.user_id`'s
-    /// [`User::total_size`] and from its account's (see
-    /// `accounts::AccountsService::release_size`), neither going below `0`:
-    /// the reverse of [`Self::add_to_total_size`], called by
+    /// [`User::total_size`], never going below `0`: the reverse of
+    /// [`Self::add_to_total_size`], called by
     /// `changelog::DefaultService::prune` once it has deleted entries. Fails
     /// with [`UsersError::NotFound`] if the user doesn't exist.
     async fn remove_from_total_size(&self, input: RemoveFromTotalSize) -> Result<()>;
 
-    /// Computes the server's registration response for `input.user_id`'s
-    /// account from the client's serialized OPAQUE `RegistrationRequest`
-    /// derived from the new password. Like `start_registration`, but for an
-    /// account that already exists — the caller is authenticated via an
-    /// active session (see `tools::auth`), not a username field. Fails if
-    /// `user_id` doesn't match a known account.
+    /// Computes the server's registration response for `input.user_id` from
+    /// the client's serialized OPAQUE `RegistrationRequest` derived from the
+    /// new password. Like `start_registration`, but for a user that already
+    /// exists — the caller is authenticated via an active session (see
+    /// `tools::auth`), not a username field. Fails if `user_id` doesn't
+    /// match a known user.
     async fn start_change_password(&self, input: StartChangePassword) -> Result<Vec<u8>>;
 
     /// Turns `input.opaque_upload` into the OPAQUE registration record that
@@ -189,17 +190,17 @@ pub trait UsersService: Send + Sync {
     /// `input.encrypted_master_key` (the master key, re-encrypted
     /// client-side under a key derived from the new password's export key)
     /// in place of the old value. Fails if `user_id` doesn't match a known
-    /// account.
+    /// user.
     async fn finish_change_password(&self, input: FinishChangePassword) -> Result<()>;
 
     /// Sets up `input.user_id`'s recovery key. A user has at most one, so
     /// this replaces (regenerates) the previous one, if any: persists the SHA-256 digest of
     /// `input.recovery_auth_key` (never the key itself) and
     /// `input.recovery_encrypted_master_key` as-is. Fails with
-    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known user.
     async fn set_recovery_key(&self, input: SetRecoveryKey) -> Result<()>;
 
-    /// Deletes `input.user_id`'s recovery key, if any: the account can no
+    /// Deletes `input.user_id`'s recovery key, if any: the user can no
     /// longer be recovered with it.
     async fn delete_recovery_key(&self, input: DeleteRecoveryKey) -> Result<()>;
 
@@ -210,7 +211,7 @@ pub trait UsersService: Send + Sync {
         input: FetchRecoveryKeyStatus,
     ) -> Result<Option<std::time::SystemTime>>;
 
-    /// First step of recovering `input.username`'s account with its
+    /// First step of recovering `input.username` with its
     /// recovery key: checks `input.recovery_auth_key` against it, then
     /// computes the server's OPAQUE registration response for the new
     /// password from `input.opaque_request`, like `start_registration`.
@@ -220,35 +221,40 @@ pub trait UsersService: Send + Sync {
     /// key doesn't match.
     async fn start_recovery(&self, input: StartRecovery) -> Result<RecoveryStarted>;
 
-    /// Second and final step of recovering an account: checks
+    /// Second and final step of recovering a user: checks
     /// `input.recovery_auth_key` again like `start_recovery`, then, in one
-    /// unit of work, replaces the account's OPAQUE record and master key
+    /// unit of work, replaces the user's OPAQUE record and master key
     /// with the ones derived from the new password, closes every session the
     /// user had open, and opens a new one for `input.device_name`. The
     /// recovery key itself is kept.
     async fn finish_recovery(&self, input: FinishRecovery) -> Result<LoggedInUser>;
 
-    /// Lists every session open on the account `input.user_id` belongs to,
-    /// across all of its users, oldest first — the sessions its plan's
-    /// `max_sessions` counts.
+    /// Lists every session `input.user_id` has open, oldest first — the
+    /// sessions its [`UserLimits::max_sessions`] counts (admin ones aside).
     async fn list_sessions(&self, input: ListSessions) -> Result<Vec<Session>>;
 
     /// Closes `input.session_id`, which must be one of the sessions
     /// [`UsersService::list_sessions`] lists for `input.user_id`: fails with
     /// [`UsersError::NotFound`] otherwise, so a caller can't close another
-    /// account's session.
+    /// user's session.
     async fn revoke_session(&self, input: RevokeSession) -> Result<()>;
 
     /// Lists users a page at a time, filtered and ordered as
     /// [`ListUsers`] says.
     async fn list(&self, input: ListUsers) -> Result<UsersPage>;
 
-    /// Counts every user, and how many of them are admins.
+    /// Counts every user and how many of them are admins, and sums what
+    /// they store.
     async fn stats(&self) -> Result<UsersStats>;
 
     /// Changes `input.user_id`'s role. Fails with [`UsersError::NotFound`]
     /// if the user doesn't exist.
     async fn set_role(&self, input: SetRole) -> Result<()>;
+
+    /// Replaces `input.user_id`'s quotas. They apply from the next write on:
+    /// whatever the user already has is kept even if it's over them. Fails
+    /// with [`UsersError::NotFound`] if the user doesn't exist.
+    async fn set_limits(&self, input: SetLimits) -> Result<()>;
 
     /// Deletes `input.user_id`. Fails with [`UsersError::NotFound`] if the
     /// user doesn't exist. Everything referencing the user (its sessions,
@@ -257,7 +263,7 @@ pub trait UsersService: Send + Sync {
     async fn delete(&self, input: DeleteUser) -> Result<()>;
 
     /// Marks `input.user_id` as having asked to delete itself: from then
-    /// on it can't sign in or recover its account (its username reads as
+    /// on it can't sign in or recover itself (its username reads as
     /// unknown, to `finish_login`'s re-check inside its unit of work too),
     /// until `user_deletion`'s purge job deletes it. Its sessions are not
     /// closed here: `user_deletion` revokes them in the same unit of work. A user marked already

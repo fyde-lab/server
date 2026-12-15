@@ -252,14 +252,13 @@ mod tests {
         (url, database)
     }
 
-    /// Inserts a user with `role` (and its own account), plus a session for
-    /// it, returning the user's id and the session's token.
+    /// Inserts a user with `role` (and the default limits), plus a session
+    /// for it, returning the user's id and the session's token.
     async fn insert_user(pool: &PgPool, username: &str, role: &str) -> (Uuid, String) {
         let user_id = Uuid::now_v7();
-        crate::testing::insert_fixture_account(pool, user_id).await;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, $2, $3, 1700000000, $1, $4, 0, 'en')",
+            "INSERT INTO users (id, username, opaque_record, created_at, role, total_size, language) \
+             VALUES ($1, $2, $3, 1700000000, $4, 0, 'en')",
         )
         .bind(user_id)
         .bind(username)
@@ -419,11 +418,9 @@ mod tests {
             [
                 "create_icon",
                 "create_script",
-                "delete_account",
                 "delete_client",
                 "delete_script",
                 "delete_user",
-                "get_account",
                 "get_client",
                 "get_icon",
                 "get_report",
@@ -431,20 +428,17 @@ mod tests {
                 "get_stats",
                 "get_stats_history",
                 "get_user",
-                "list_accounts",
                 "list_audit_events",
                 "list_clients",
-                "list_plans",
                 "list_reports",
                 "list_scripts",
                 "list_sessions",
                 "list_users",
                 "revoke_session",
                 "revoke_user_sessions",
-                "set_account_plan",
                 "set_client",
-                "set_plan",
                 "set_script_visibility",
+                "set_user_limits",
                 "set_user_role",
                 "update_script",
             ]
@@ -621,79 +615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_deletes_an_account_but_never_its_own() {
-        let (url, database) = start_server().await;
-        let (admin_id, token) = insert_user(&database, "root", "admin").await;
-        let (other_id, _) = insert_user(&database, "other", "user").await;
-        let client = connect(&url, &token).await;
-
-        // `insert_user` gives each user an account sharing its id.
-        let message = error_message(
-            call(
-                &client,
-                "delete_account",
-                json!({ "account_id": admin_id.to_string() }),
-            )
-            .await,
-        );
-        assert!(message.contains("own account"), "{message}");
-
-        let done = output(
-            call(
-                &client,
-                "delete_account",
-                json!({ "account_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(done["done"], "account deleted");
-
-        let message = error_message(
-            call(
-                &client,
-                "get_account",
-                json!({ "account_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(message, "account not found");
-        let message = error_message(
-            call(
-                &client,
-                "get_user",
-                json!({ "user_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(message, "user not found");
-        let accounts = output(call(&client, "list_accounts", json!({})).await);
-        assert_eq!(accounts["total"], 1, "{accounts}");
-
-        let message = error_message(
-            call(
-                &client,
-                "delete_account",
-                json!({ "account_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(message, "account not found");
-
-        // Audited against the account.
-        let page = output(
-            call(
-                &client,
-                "list_audit_events",
-                json!({ "target_id": other_id.to_string() }),
-            )
-            .await,
-        );
-        assert_eq!(page["total"], 2, "{page}");
-        assert_eq!(page["events"][0]["method"], "mcp/delete_account");
-    }
-
-    #[tokio::test]
-    async fn an_admin_reads_accounts_sessions_and_sets_plans() {
+    async fn an_admin_sets_a_users_limits_and_reads_them_back() {
         let (url, database) = start_server().await;
         let (_, token) = insert_user(&database, "root", "admin").await;
         let (other_id, _) = insert_user(&database, "other", "user").await;
@@ -707,49 +629,73 @@ mod tests {
             )
             .await,
         );
-        let account_id = user["user"]["account_id"].as_str().unwrap().to_string();
+        // A user starts with the default quotas.
+        assert_eq!(
+            user["user"]["limits"],
+            json!({ "max_scripts": 5, "max_sessions": 1, "max_size": 5 * 1024 * 1024 }),
+            "{user}"
+        );
+        assert_eq!(user["open_sessions"], 1, "{user}");
+        assert_eq!(user["enabled_scripts"], 0, "{user}");
 
-        let account = output(
+        let limits = json!({ "max_scripts": 50, "max_sessions": 10, "max_size": 1_000_000_000u64 });
+        let done = output(
             call(
                 &client,
-                "get_account",
-                json!({ "account_id": account_id.clone() }),
+                "set_user_limits",
+                json!({ "user_id": other_id.to_string(), "limits": limits.clone() }),
             )
             .await,
         );
-        assert_eq!(account["users"][0]["username"], "other", "{account}");
-        assert_eq!(account["open_sessions"], 1, "{account}");
+        assert_eq!(done["done"], "limits changed");
+        let users =
+            output(call(&client, "list_users", json!({ "username_contains": "oth" })).await);
+        assert_eq!(users["users"][0]["limits"], limits, "{users}");
 
-        let accounts = output(call(&client, "list_accounts", json!({})).await);
-        assert_eq!(accounts["total"], 2, "{accounts}");
-
-        let sessions = output(call(&client, "list_sessions", json!({})).await);
-        assert_eq!(sessions["total"], 2, "{sessions}");
-
-        let plan = output(
+        let message = error_message(
             call(
                 &client,
-                "set_plan",
+                "set_user_limits",
+                json!({ "user_id": Uuid::now_v7().to_string(), "limits": limits.clone() }),
+            )
+            .await,
+        );
+        assert_eq!(message, "user not found");
+        let message = error_message(
+            call(
+                &client,
+                "set_user_limits",
                 json!({
-                    "id": "pro",
-                    "max_users": 1,
-                    "max_scripts": 50,
-                    "max_sessions": 10,
-                    "max_size": 1_000_000_000u64,
+                    "user_id": other_id.to_string(),
+                    "limits": { "max_scripts": 1, "max_sessions": 1, "max_size": u64::MAX },
                 }),
             )
             .await,
         );
-        assert_eq!(plan["id"], "pro", "{plan}");
-        let plans = output(call(&client, "list_plans", json!({})).await);
-        assert!(
-            plans["plans"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|plan| plan["id"] == "pro"),
-            "{plans}"
+        assert!(message.contains("max_size"), "{message}");
+
+        // Audited against the user.
+        let page = output(
+            call(
+                &client,
+                "list_audit_events",
+                json!({ "target_id": other_id.to_string() }),
+            )
+            .await,
         );
+        assert_eq!(page["total"], 2, "{page}");
+        assert_eq!(page["events"][0]["method"], "mcp/set_user_limits");
+    }
+
+    #[tokio::test]
+    async fn an_admin_reads_every_session_and_the_stats_history() {
+        let (url, database) = start_server().await;
+        let (_, token) = insert_user(&database, "root", "admin").await;
+        insert_user(&database, "other", "user").await;
+        let client = connect(&url, &token).await;
+
+        let sessions = output(call(&client, "list_sessions", json!({})).await);
+        assert_eq!(sessions["total"], 2, "{sessions}");
 
         // The server's background job samples the stats as it starts, at
         // most once a day.

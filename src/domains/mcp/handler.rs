@@ -19,22 +19,20 @@ use rmcp::{ErrorData, Json, RoleServer, ServerHandler, tool, tool_router};
 use uuid::Uuid;
 
 use super::models::{
-    AccountDetailsOutput, AccountIdInput, AccountsPageOutput, AuditEventsPageOutput, ClientIdInput,
-    ClientOutput, ClientsOutput, CreateIconInput, CreateScriptInput, DoneOutput,
-    GetStatsHistoryInput, IconCreatedOutput, IconIdInput, ListAccountsInput, ListAuditEventsInput,
-    ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput, PlanOutput, PlansOutput,
+    AuditEventsPageOutput, ClientIdInput, ClientOutput, ClientsOutput, CreateIconInput,
+    CreateScriptInput, DoneOutput, GetStatsHistoryInput, IconCreatedOutput, IconIdInput,
+    ListAuditEventsInput, ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput,
     ReportIdInput, ReportOutput, ReportsPageOutput, RevokedOutput, ScriptContentInput,
     ScriptIdInput, ScriptOutput, ScriptsPageOutput, SessionIdInput, SessionsPageOutput,
-    SetAccountPlanInput, SetClientInput, SetPlanInput, SetScriptVisibilityInput, SetUserRoleInput,
-    StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput, UserOutput,
+    SetClientInput, SetScriptVisibilityInput, SetUserLimitsInput, SetUserRoleInput,
+    StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput,
     UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
-    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
-    UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
+    GetScript, GetStatsHistory, GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions,
+    ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetScriptVisibility,
+    SetUserLimits, SetUserRole, UpdateScript,
 };
 use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
@@ -43,15 +41,15 @@ use crate::domains::sessions::Session;
 
 /// Told to every client at initialization, so a model knows what it's
 /// connected to before it lists the tools.
-const INSTRUCTIONS: &str = "Administration of a fyde server: users, accounts and their plans, \
-sessions, scripts and their icons, client applications, and the reports \
+const INSTRUCTIONS: &str = "Administration of a fyde server: users and their quotas (scripts \
+enabled, sessions open, bytes stored, which `set_user_limits` changes), sessions, scripts and their icons, client applications, and the reports \
 clients upload after running a script. `list_audit_events` tells who changed what, \
 `get_stats_history` how the server grew. Every call acts as the signed-in admin. The server never sees anything users \
 encrypted (documents, master keys), so no tool can read or return it. Listings are paginated \
 with `offset`/`limit` (at most 100) and return a `total`. To investigate failing scripts, start \
 with `list_reports` (filter on `outcome: \"failed\"`, a `script_id` or a `device_type`), then \
 read the reports themselves with `get_report`. Changes take effect immediately and can't be \
-undone: `delete_user`, `delete_account` and `delete_script` are permanent.";
+undone: `delete_user` and `delete_script` are permanent.";
 
 /// A tool's result: its JSON output, or an error the model is shown
 /// (`isError`), as MCP wants for a call that ran but failed.
@@ -107,14 +105,7 @@ fn parse_optional_timestamp(
 
 /// The arguments a tool call may name its target with, in the order
 /// they're looked for: what the audit trail records the call targeted.
-const TARGET_ARGUMENTS: [&str; 6] = [
-    "user_id",
-    "account_id",
-    "session_id",
-    "script_id",
-    "id",
-    "name",
-];
+const TARGET_ARGUMENTS: [&str; 5] = ["user_id", "session_id", "script_id", "id", "name"];
 
 /// What a tool call targets, from its arguments (see [`TARGET_ARGUMENTS`]).
 fn call_target(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
@@ -207,7 +198,7 @@ impl AdminTools {
     // ----- Dashboard -----
 
     #[tool(
-        description = "Server-wide counters: users, admins, accounts, open sessions, scripts \
+        description = "Server-wide counters: users, admins, open sessions, scripts \
         (and how many are public), changelog entries, and the total bytes stored.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -216,13 +207,13 @@ impl AdminTools {
         Ok(Json(stats.into()))
     }
 
-    // ----- Users, accounts, plans, sessions -----
+    // ----- Users and sessions -----
 
     #[tool(
-        description = "Lists users, each with its role, account and plan, oldest first unless \
-        `sort` says otherwise (\"created_desc\", \"total_size_desc\" for the largest accounts, \
+        description = "Lists users, each with its role and quotas, oldest first unless `sort` \
+        says otherwise (\"created_desc\", \"total_size_desc\" for the largest storage, \
         \"username_asc\"), optionally only those whose username contains `username_contains` \
-        (ignoring case), with a `role` (\"user\" or \"admin\") or on a `plan_id`.",
+        (ignoring case) or with a `role` (\"user\" or \"admin\").",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_users(
@@ -236,7 +227,6 @@ impl AdminTools {
                 limit: input.page.limit,
                 username_contains: non_empty(input.username_contains),
                 role: input.role.map(Into::into),
-                plan_id: non_empty(input.plan_id),
                 sort: input.sort.into(),
             })
             .await
@@ -249,8 +239,8 @@ impl AdminTools {
     }
 
     #[tool(
-        description = "Fetches one user with its account, the account's plan (and its quotas), \
-        and its open sessions (devices).",
+        description = "Fetches one user with its quotas, its open sessions (devices), and how \
+        much of each quota it uses (`enabled_scripts`, `open_sessions`, its `total_size`).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_user(
@@ -265,15 +255,11 @@ impl AdminTools {
             .await
             .map_err(admin_error("get user"))?;
 
-        let plan_id = details.plan.id().to_string();
         Ok(Json(UserDetailsOutput {
-            user: UserOutput::from(UserSummary {
-                user: details.user,
-                plan_id,
-            }),
-            account: details.account.into(),
-            plan: details.plan.into(),
+            user: details.user.into(),
             sessions: details.sessions.into_iter().map(Into::into).collect(),
+            enabled_scripts: details.enabled_scripts,
+            open_sessions: details.open_sessions,
         }))
     }
 
@@ -310,8 +296,7 @@ impl AdminTools {
     #[tool(
         description = "Permanently deletes a user and everything it owns on the server: its \
         sessions, changelog entries (its encrypted documents), scripts (disabled for every user \
-        that had them enabled). Never its account, which stays (without that user) until \
-        `delete_account` deletes it. Can't be undone. An admin can't delete itself.",
+        that had them enabled). Can't be undone. An admin can't delete itself.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -336,55 +321,10 @@ impl AdminTools {
     }
 
     #[tool(
-        description = "Permanently deletes an account and everything it holds on the server: \
-        each of its users, as `delete_user` deletes one, then the account itself, all at once (a \
-        failure partway through deletes nothing). Can't be undone. An admin can't delete the \
-        account it belongs to.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn delete_account(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(input): Parameters<AccountIdInput>,
-    ) -> ToolResult<DoneOutput> {
-        let actor_id = caller(&parts)?.user_id();
-        let account_id = parse_uuid("account_id", &input.account_id)?;
-
-        self.admin
-            .delete_account(DeleteAccount {
-                actor_id,
-                account_id,
-            })
-            .await
-            .map_err(admin_error("delete account"))?;
-
-        Ok(Json(DoneOutput::new("account deleted")))
-    }
-
-    #[tool(
-        description = "Lists every plan an account can be on, with its quotas.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_plans(&self) -> ToolResult<PlansOutput> {
-        let plans = self
-            .admin
-            .list_plans()
-            .await
-            .map_err(admin_error("list plans"))?;
-
-        Ok(Json(PlansOutput {
-            plans: plans.into_iter().map(Into::into).collect(),
-        }))
-    }
-
-    #[tool(
-        description = "Moves an account onto another plan. Its quotas change immediately; what it \
-        already stores is kept even over the new limits, which then only block further writes.",
+        description = "Replaces every quota of a user: `max_scripts` it may have enabled, \
+        `max_sessions` it may have open (admin sessions aside), `max_size` bytes it may store. \
+        Effective immediately; what it already has is kept even over the new limits, which then \
+        only block further writes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -392,21 +332,23 @@ impl AdminTools {
             open_world_hint = false
         )
     )]
-    async fn set_account_plan(
+    async fn set_user_limits(
         &self,
-        Parameters(input): Parameters<SetAccountPlanInput>,
+        Parameters(input): Parameters<SetUserLimitsInput>,
     ) -> ToolResult<DoneOutput> {
-        let account_id = parse_uuid("account_id", &input.account_id)?;
+        let user_id = parse_uuid("user_id", &input.user_id)?;
 
         self.admin
-            .set_account_plan(SetAccountPlan {
-                account_id,
-                plan_id: input.plan_id,
+            .set_user_limits(SetUserLimits {
+                user_id,
+                max_scripts: input.limits.max_scripts,
+                max_sessions: input.limits.max_sessions,
+                max_size: input.limits.max_size,
             })
             .await
-            .map_err(admin_error("set account plan"))?;
+            .map_err(admin_error("set user limits"))?;
 
-        Ok(Json(DoneOutput::new("plan changed")))
+        Ok(Json(DoneOutput::new("limits changed")))
     }
 
     #[tool(
@@ -832,69 +774,7 @@ impl AdminTools {
         Ok(Json(DoneOutput::new("client deleted")))
     }
 
-    // ----- Accounts, sessions and plans, server-wide -----
-
-    #[tool(
-        description = "Lists accounts, oldest first, optionally only those on a `plan_id`.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_accounts(
-        &self,
-        Parameters(input): Parameters<ListAccountsInput>,
-    ) -> ToolResult<AccountsPageOutput> {
-        let page = self
-            .admin
-            .list_accounts(ListAccounts {
-                offset: input.page.offset,
-                limit: input.page.limit,
-                plan_id: non_empty(input.plan_id),
-            })
-            .await
-            .map_err(admin_error("list accounts"))?;
-
-        Ok(Json(AccountsPageOutput {
-            accounts: page.accounts.into_iter().map(Into::into).collect(),
-            total: page.total,
-        }))
-    }
-
-    #[tool(
-        description = "Fetches one account with its plan (and quotas), its users, its open \
-        sessions, and its usage of each quota (enabled scripts, open sessions; storage is the \
-        account's `total_size`).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_account(
-        &self,
-        Parameters(input): Parameters<AccountIdInput>,
-    ) -> ToolResult<AccountDetailsOutput> {
-        let account_id = parse_uuid("account_id", &input.account_id)?;
-
-        let details = self
-            .admin
-            .get_account(GetAccount { account_id })
-            .await
-            .map_err(admin_error("get account"))?;
-
-        let plan_id = details.plan.id().to_string();
-        Ok(Json(AccountDetailsOutput {
-            account: details.account.into(),
-            plan: details.plan.into(),
-            users: details
-                .users
-                .into_iter()
-                .map(|user| {
-                    UserOutput::from(UserSummary {
-                        user,
-                        plan_id: plan_id.clone(),
-                    })
-                })
-                .collect(),
-            enabled_scripts: details.enabled_scripts,
-            open_sessions: details.open_sessions,
-            sessions: details.sessions.into_iter().map(Into::into).collect(),
-        }))
-    }
+    // ----- Sessions, server-wide -----
 
     #[tool(
         description = "Lists every open session (logged-in device) on the server, newest first, \
@@ -919,36 +799,6 @@ impl AdminTools {
             sessions: page.sessions.into_iter().map(Into::into).collect(),
             total: page.total,
         }))
-    }
-
-    #[tool(
-        description = "Creates a plan, or replaces every quota of the existing one with the same \
-        id. Accounts on it get the new quotas immediately; what they already store is kept even \
-        over them, which then only block further writes.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn set_plan(
-        &self,
-        Parameters(input): Parameters<SetPlanInput>,
-    ) -> ToolResult<PlanOutput> {
-        let plan = self
-            .admin
-            .set_plan(SetPlan {
-                id: input.id,
-                max_users: input.max_users,
-                max_scripts: input.max_scripts,
-                max_sessions: input.max_sessions,
-                max_size: input.max_size,
-            })
-            .await
-            .map_err(admin_error("set plan"))?;
-
-        Ok(Json(plan.into()))
     }
 
     // ----- History -----

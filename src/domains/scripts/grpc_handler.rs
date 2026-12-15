@@ -58,8 +58,7 @@ impl ScriptsServiceTrait for GrpcService {
 
     /// Enables `script_id` for the authenticated user. Enabling an
     /// already-enabled script is a no-op. Fails with RESOURCE_EXHAUSTED if
-    /// the user's account already has as many scripts enabled as its plan
-    /// allows.
+    /// the user already has as many scripts enabled as its quotas allow.
     async fn enable_script(
         &self,
         request: Request<EnableScriptRequest>,
@@ -267,15 +266,13 @@ fn parameters_into_proto(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::{DefaultAccountsService, PostgresAccountsStorage};
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
-    use crate::domains::plans::{DefaultPlansService, PostgresPlansStorage};
     use crate::domains::scripts::ScriptParameterChoice;
     use crate::domains::scripts::{
         DefaultScriptsService, NewScript, PostgresScriptsStorage, ScriptSettings,
     };
     use crate::domains::sessions::FakeSession;
-    use crate::domains::users::{FakeUser, MockUsersService};
+    use crate::domains::users::{DEFAULT_USER_LIMITS, FakeUser, MockUsersService};
     use crate::tools::clock::DefaultClockProvider;
     use crate::tools::postgres::TestDatabase;
     use crate::tools::transactor::{PostgresTransactor, Transactor};
@@ -285,28 +282,18 @@ mod tests {
         let pool = TestDatabase::create().await.unwrap();
         let transactor: Arc<dyn Transactor> = Arc::new(PostgresTransactor::new(pool.clone()));
 
-        // Real accounts and plans, so quotas come from the seeded plans. A
-        // mocked `UsersService` stands in for the real one (which would
-        // drag in OPAQUE setup), resolving every user to the fixture
-        // account `insert_user` gives it, sharing its id.
+        // A mocked `UsersService` stands in for the real one (which would
+        // drag in OPAQUE setup), resolving every user with the default
+        // limits a newly registered one has.
         let mut users = MockUsersService::new();
         users.expect_fetch_by_id().returning(|input| {
             Ok(Some(
                 FakeUser::new()
                     .with_id(input.user_id)
-                    .with_account_id(input.user_id)
+                    .with_limits(DEFAULT_USER_LIMITS)
                     .build(),
             ))
         });
-        let accounts = DefaultAccountsService::new(
-            Arc::new(PostgresAccountsStorage::new(pool.clone())),
-            Arc::new(DefaultPlansService::new(Arc::new(
-                PostgresPlansStorage::new(pool.clone()),
-            ))),
-            Arc::new(DefaultUuidProvider),
-            Arc::new(DefaultClockProvider),
-            transactor.clone(),
-        );
 
         let icons = DefaultIconsService::new(
             Arc::new(PostgresIconsStorage::new(pool.clone())),
@@ -319,7 +306,6 @@ mod tests {
         let service: Arc<dyn ScriptsService> = Arc::new(DefaultScriptsService::new(
             Arc::new(storage),
             Arc::new(users),
-            Arc::new(accounts),
             Arc::new(icons),
             Arc::new(DefaultUuidProvider),
             Arc::new(DefaultClockProvider),
@@ -631,7 +617,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enabling_more_scripts_than_the_free_plan_allows_is_resource_exhausted() {
+    async fn enabling_more_scripts_than_the_users_limit_allows_is_resource_exhausted() {
         let (grpc, pool) = grpc_service().await;
         let session = FakeSession::new().build();
         insert_user(&pool, session.user_id()).await;
@@ -654,7 +640,7 @@ mod tests {
 
         let enable = |script_id: String| authorized(EnableScriptRequest { script_id }, &session);
 
-        // The free plan allows 5 enabled scripts.
+        // The default limits allow 5 enabled scripts.
         for script_id in &script_ids[..5] {
             grpc.enable_script(enable(script_id.clone())).await.unwrap();
         }
