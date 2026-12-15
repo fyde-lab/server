@@ -175,11 +175,7 @@ impl From<ChangelogEntry> for ConsumeSinceResponse {
         Self {
             id: entry.id().to_string(),
             encrypted_content: entry.encrypted_content().to_vec(),
-            // Empty only for entries recorded before sessions were kept.
-            session_id: entry
-                .session_id()
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
+            session_id: entry.session_id().to_string(),
         }
     }
 }

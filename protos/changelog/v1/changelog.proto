@@ -65,8 +65,7 @@ message ConsumeSinceResponse {
   // the `RecordEvent` call's session (never client-supplied). Clients order
   // and dedupe entries per session, by a sequence number inside the
   // encrypted content. Sessions are never reused, and still name their
-  // entries once closed. Empty only for entries recorded before the server
-  // kept it.
+  // entries once closed. Always set.
   string session_id = 3;
 }
 

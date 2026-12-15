@@ -202,17 +202,26 @@ mod tests {
         (PostgresChangelogStorage::new(pool.clone()), pool)
     }
 
-    /// Inserts a fixture user row so entries referencing `id` satisfy the
-    /// `changelog.user_id` foreign key.
-    async fn insert_user(pool: &PgPool, id: Uuid) {
+    /// Inserts a fixture user row and a session of theirs, so entries
+    /// referencing them satisfy the `changelog.user_id` and
+    /// `changelog.session_id` foreign keys. Returns the session's id.
+    async fn insert_user(pool: &PgPool, id: Uuid) -> Uuid {
         crate::testing::insert_fixture_user(pool, id).await;
+        let session_id = Uuid::now_v7();
+        crate::testing::insert_fixture_session(pool, session_id, id).await;
+        session_id
     }
 
-    fn entry(id: Uuid, user_id: Uuid, encrypted_content: &[u8]) -> ChangelogEntry {
+    fn entry(
+        id: Uuid,
+        user_id: Uuid,
+        session_id: Uuid,
+        encrypted_content: &[u8],
+    ) -> ChangelogEntry {
         ChangelogEntry {
             id,
             user_id,
-            session_id: None,
+            session_id,
             size_byte: encrypted_content.len() as u64,
             encrypted_content: encrypted_content.to_vec(),
         }
@@ -222,13 +231,8 @@ mod tests {
     async fn keeps_the_session_that_recorded_an_entry_once_it_is_revoked() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
-        let session_id = Uuid::now_v7();
-        insert_user(&pool, user_id).await;
-        crate::testing::insert_fixture_session(&pool, session_id, user_id).await;
-        let inserted = ChangelogEntry {
-            session_id: Some(session_id),
-            ..entry(Uuid::now_v7(), user_id, b"hello")
-        };
+        let session_id = insert_user(&pool, user_id).await;
+        let inserted = entry(Uuid::now_v7(), user_id, session_id, b"hello");
         storage.insert(&inserted).await.unwrap();
 
         sqlx::query(
@@ -250,10 +254,7 @@ mod tests {
         insert_user(&pool, user_id).await;
 
         let result = storage
-            .insert(&ChangelogEntry {
-                session_id: Some(Uuid::now_v7()),
-                ..entry(Uuid::now_v7(), user_id, b"hello")
-            })
+            .insert(&entry(Uuid::now_v7(), user_id, Uuid::now_v7(), b"hello"))
             .await;
 
         assert!(matches!(result, Err(ChangelogError::Storage(_))));
@@ -263,8 +264,8 @@ mod tests {
     async fn inserts_and_lists_entries() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
-        insert_user(&pool, user_id).await;
-        let inserted = entry(Uuid::now_v7(), user_id, b"hello");
+        let session_id = insert_user(&pool, user_id).await;
+        let inserted = entry(Uuid::now_v7(), user_id, session_id, b"hello");
 
         storage.insert(&inserted).await.unwrap();
 
@@ -277,10 +278,15 @@ mod tests {
     async fn list_since_excludes_the_requested_id_and_earlier_entries() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
-        insert_user(&pool, user_id).await;
-        let first = entry(Uuid::now_v7(), user_id, b"one");
+        let session_id = insert_user(&pool, user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, session_id, b"one");
         storage.insert(&first).await.unwrap();
-        let second = entry(Uuid::from_u128(first.id.as_u128() + 1), user_id, b"two");
+        let second = entry(
+            Uuid::from_u128(first.id.as_u128() + 1),
+            user_id,
+            session_id,
+            b"two",
+        );
         storage.insert(&second).await.unwrap();
 
         let page = storage
@@ -295,13 +301,14 @@ mod tests {
     async fn list_since_honors_the_limit() {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
-        insert_user(&pool, user_id).await;
+        let session_id = insert_user(&pool, user_id).await;
         let base = Uuid::now_v7().as_u128();
         for (offset, content) in [(0, "one"), (1, "two"), (2, "three")] {
             storage
                 .insert(&entry(
                     Uuid::from_u128(base + offset),
                     user_id,
+                    session_id,
                     content.as_bytes(),
                 ))
                 .await
@@ -318,11 +325,11 @@ mod tests {
         let (storage, pool) = storage().await;
         let user_id = Uuid::now_v7();
         let other_user_id = Uuid::now_v7();
-        insert_user(&pool, user_id).await;
-        insert_user(&pool, other_user_id).await;
-        let first = entry(Uuid::now_v7(), user_id, b"one");
-        let second = entry(Uuid::now_v7(), user_id, b"two");
-        let others = entry(Uuid::now_v7(), other_user_id, b"three");
+        let session_id = insert_user(&pool, user_id).await;
+        let other_session_id = insert_user(&pool, other_user_id).await;
+        let first = entry(Uuid::now_v7(), user_id, session_id, b"one");
+        let second = entry(Uuid::now_v7(), user_id, session_id, b"two");
+        let others = entry(Uuid::now_v7(), other_user_id, other_session_id, b"three");
         for entry in [&first, &second, &others] {
             storage.insert(entry).await.unwrap();
         }
@@ -362,8 +369,8 @@ mod tests {
         let user_id = Uuid::new_v4();
         let other_user_id = Uuid::new_v4();
         insert_user(&pool, user_id).await;
-        insert_user(&pool, other_user_id).await;
-        let theirs = entry(Uuid::now_v7(), other_user_id, b"theirs");
+        let other_session_id = insert_user(&pool, other_user_id).await;
+        let theirs = entry(Uuid::now_v7(), other_user_id, other_session_id, b"theirs");
         storage.insert(&theirs).await.unwrap();
 
         let deleted = storage.delete_entries(user_id, &[theirs.id]).await.unwrap();
@@ -391,11 +398,16 @@ mod tests {
         let (storage, pool) = storage().await;
         let user_id = Uuid::new_v4();
         let other_user_id = Uuid::new_v4();
-        insert_user(&pool, user_id).await;
-        insert_user(&pool, other_user_id).await;
-        let others = entry(Uuid::now_v7(), other_user_id, b"one");
+        let session_id = insert_user(&pool, user_id).await;
+        let other_session_id = insert_user(&pool, other_user_id).await;
+        let others = entry(Uuid::now_v7(), other_user_id, other_session_id, b"one");
         storage.insert(&others).await.unwrap();
-        let own = entry(Uuid::from_u128(others.id.as_u128() + 1), user_id, b"two");
+        let own = entry(
+            Uuid::from_u128(others.id.as_u128() + 1),
+            user_id,
+            session_id,
+            b"two",
+        );
         storage.insert(&own).await.unwrap();
 
         let page = storage.list_since(user_id, None, 10).await.unwrap();
@@ -411,17 +423,23 @@ mod tests {
         user_id: Uuid,
     ) -> Vec<ChangelogEntry> {
         let other_user_id = Uuid::new_v4();
-        insert_user(pool, user_id).await;
-        insert_user(pool, other_user_id).await;
+        let session_id = insert_user(pool, user_id).await;
+        let other_session_id = insert_user(pool, other_user_id).await;
         let base = Uuid::now_v7().as_u128();
         let mut own = Vec::new();
         for offset in 0..3 {
-            let mine = entry(Uuid::from_u128(base + 2 * offset), user_id, b"mine");
+            let mine = entry(
+                Uuid::from_u128(base + 2 * offset),
+                user_id,
+                session_id,
+                b"mine",
+            );
             storage.insert(&mine).await.unwrap();
             own.push(mine);
             let theirs = entry(
                 Uuid::from_u128(base + 2 * offset + 1),
                 other_user_id,
+                other_session_id,
                 b"theirs",
             );
             storage.insert(&theirs).await.unwrap();
