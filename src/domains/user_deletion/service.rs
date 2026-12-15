@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
-use crate::domains::accounts::{self, AccountsService};
 use crate::domains::changelog;
 use crate::domains::scripts::{self, ScriptsService};
 use crate::domains::sessions::{self, SessionsService};
@@ -33,7 +32,6 @@ fn storage_err<E: std::fmt::Display>(
 /// through an injected [`Transactor`] so it's all or nothing.
 pub struct DefaultUserDeletionService {
     users: Arc<dyn UsersService>,
-    accounts: Arc<dyn AccountsService>,
     sessions: Arc<dyn SessionsService>,
     scripts: Arc<dyn ScriptsService>,
     changelog: Arc<dyn changelog::Service>,
@@ -43,7 +41,6 @@ pub struct DefaultUserDeletionService {
 impl DefaultUserDeletionService {
     pub fn new(
         users: Arc<dyn UsersService>,
-        accounts: Arc<dyn AccountsService>,
         sessions: Arc<dyn SessionsService>,
         scripts: Arc<dyn ScriptsService>,
         changelog: Arc<dyn changelog::Service>,
@@ -51,7 +48,6 @@ impl DefaultUserDeletionService {
     ) -> Self {
         Self {
             users,
-            accounts,
             sessions,
             scripts,
             changelog,
@@ -78,12 +74,10 @@ impl DefaultUserDeletionService {
         Ok(user)
     }
 
-    /// Deletes `user` and everything it holds, but not its account. Runs
-    /// inside the caller's unit of work. Children first: every table below
-    /// references `users`.
+    /// Deletes `user` and everything it holds. Runs inside the caller's
+    /// unit of work. Children first: every table below references `users`.
     async fn erase(&self, user: &User) -> Result<()> {
         let user_id = user.id();
-        let account_id = user.account_id();
 
         self.scripts
             .delete_all_for_user(scripts::DeleteUserScripts { user_id })
@@ -114,21 +108,7 @@ impl DefaultUserDeletionService {
                 err => {
                     UserDeletionError::Storage(format!("failed to delete user {user_id}: {err}"))
                 }
-            })?;
-
-        // What the user stored no longer counts against its account, which
-        // outlives it: only `admin::AdminService::delete_account` deletes an
-        // account (it may keep pointing at the deleted user as its
-        // principal until then).
-        self.accounts
-            .release_size(accounts::ReleaseSize {
-                account_id,
-                delta_bytes: user.total_size(),
             })
-            .await
-            .map_err(storage_err(format!(
-                "failed to release user {user_id}'s size from account {account_id}"
-            )))
     }
 }
 
@@ -282,7 +262,6 @@ impl UserDeletionService for DefaultUserDeletionService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::MockAccountsService;
     use crate::domains::changelog::MockService as MockChangelogService;
     use crate::domains::scripts::{MockScriptsService, ScriptsError};
     use crate::domains::sessions::{MockSessionsService, SessionsError};
@@ -295,7 +274,6 @@ mod tests {
     /// each test sets its own expectations on.
     struct Mocks {
         users: MockUsersService,
-        accounts: MockAccountsService,
         sessions: MockSessionsService,
         scripts: MockScriptsService,
         changelog: MockChangelogService,
@@ -305,7 +283,6 @@ mod tests {
         fn new() -> Self {
             Self {
                 users: MockUsersService::new(),
-                accounts: MockAccountsService::new(),
                 sessions: MockSessionsService::new(),
                 scripts: MockScriptsService::new(),
                 changelog: MockChangelogService::new(),
@@ -315,7 +292,6 @@ mod tests {
         fn service(self, transactor: Arc<FakeTransactor>) -> DefaultUserDeletionService {
             DefaultUserDeletionService::new(
                 Arc::new(self.users),
-                Arc::new(self.accounts),
                 Arc::new(self.sessions),
                 Arc::new(self.scripts),
                 Arc::new(self.changelog),
@@ -333,8 +309,7 @@ mod tests {
             .return_once(move |_| Ok(Some(returned)));
     }
 
-    /// Sets up every step of erasing `user`. Its account is never deleted:
-    /// `MockAccountsService` fails the test if `delete` is called.
+    /// Sets up every step of erasing `user`.
     fn expect_erasure(mocks: &mut Mocks, user: &User) {
         let user_id = user.id();
         mocks
@@ -359,15 +334,6 @@ mod tests {
             .users
             .expect_delete()
             .with(eq(users::DeleteUser { user_id }))
-            .times(1)
-            .return_once(|_| Ok(()));
-        mocks
-            .accounts
-            .expect_release_size()
-            .with(eq(accounts::ReleaseSize {
-                account_id: user.account_id(),
-                delta_bytes: user.total_size(),
-            }))
             .times(1)
             .return_once(|_| Ok(()));
     }
@@ -397,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletes_a_user_and_everything_it_owns_but_not_its_account_in_one_unit_of_work() {
+    async fn deletes_a_user_and_everything_it_owns_in_one_unit_of_work() {
         // Init
         let mut mocks = Mocks::new();
         let transactor = Arc::new(FakeTransactor::new());
@@ -416,8 +382,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts: one unit of work, its size released from its account
-        // (see `expect_erasure`), the account itself left in place.
+        // Asserts: one unit of work (see `expect_erasure` for its steps).
         assert_eq!(transactor.commits(), 1);
         assert_eq!(transactor.rollbacks(), 0);
     }
@@ -744,8 +709,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Asserts: each user's own unit of work; their accounts stay (see
-        // `expect_erasure`).
+        // Asserts: each user's own unit of work (see `expect_erasure`).
         assert_eq!(purged, 2);
         assert_eq!(transactor.commits(), 2);
         assert_eq!(transactor.rollbacks(), 0);

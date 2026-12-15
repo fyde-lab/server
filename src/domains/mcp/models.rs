@@ -10,18 +10,16 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::domains::accounts::Account;
-use crate::domains::admin::{ScriptDetails, Stats, UserSummary};
+use crate::domains::admin::{ScriptDetails, Stats};
 use crate::domains::audit::AuditEvent;
 use crate::domains::clients::Client;
-use crate::domains::plans::Plan;
 use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
     Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
 use crate::domains::stats::StatsSample;
-use crate::domains::users::{Role, UserSort};
+use crate::domains::users::{Role, User, UserLimits, UserSort};
 
 /// How many items a listing returns when the call doesn't say.
 pub(super) const DEFAULT_PAGE_LIMIT: u32 = 20;
@@ -84,9 +82,6 @@ pub struct ListUsersInput {
     /// Only lists users with this role.
     #[serde(default)]
     pub role: Option<RoleValue>,
-    /// Only lists users whose account is on this plan, e.g. "basic".
-    #[serde(default)]
-    pub plan_id: Option<String>,
     /// The order to list them in. Defaults to "created_asc" (oldest first).
     #[serde(default)]
     pub sort: UserSortValue,
@@ -155,12 +150,33 @@ pub struct SetUserRoleInput {
     pub role: RoleValue,
 }
 
+/// A user's quotas, each bounding what it alone may have at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LimitsValue {
+    /// Scripts the user may have enabled at once.
+    pub max_scripts: u32,
+    /// Sessions the user may have open at once (admin sessions aside).
+    pub max_sessions: u32,
+    /// Bytes the user may store.
+    pub max_size: u64,
+}
+
+impl From<UserLimits> for LimitsValue {
+    fn from(limits: UserLimits) -> Self {
+        Self {
+            max_scripts: limits.max_scripts,
+            max_sessions: limits.max_sessions,
+            max_size: limits.max_size,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct SetAccountPlanInput {
-    /// The account's id, a UUID (a user's `account_id`).
-    pub account_id: String,
-    /// The plan's id, as `list_plans` returns it, e.g. "basic".
-    pub plan_id: String,
+pub struct SetUserLimitsInput {
+    /// The user's id, a UUID.
+    pub user_id: String,
+    /// Every quota, each replacing the current one.
+    pub limits: LimitsValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -188,21 +204,6 @@ pub struct ListScriptsInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct ListAccountsInput {
-    #[serde(flatten)]
-    pub page: PageInput,
-    /// Only lists accounts on this plan, e.g. "basic".
-    #[serde(default)]
-    pub plan_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct AccountIdInput {
-    /// The account's id, a UUID (a user's `account_id`).
-    pub account_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct ListSessionsInput {
     #[serde(flatten)]
     pub page: PageInput,
@@ -212,29 +213,13 @@ pub struct ListSessionsInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct SetPlanInput {
-    /// The plan's id: lowercase ASCII letters, digits and '-', from 1 to 64
-    /// characters, e.g. "basic". An existing plan is replaced.
-    pub id: String,
-    /// Must be 1: every account has a single user.
-    pub max_users: u32,
-    /// Scripts an account may have enabled at once, across its users.
-    pub max_scripts: u32,
-    /// Sessions an account may have open at once (admin sessions aside).
-    pub max_sessions: u32,
-    /// Bytes an account may store, across its users.
-    pub max_size: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct ListAuditEventsInput {
     #[serde(flatten)]
     pub page: PageInput,
     /// Only actions of this admin, a UUID.
     #[serde(default)]
     pub actor_user_id: Option<String>,
-    /// Only actions on this target (a user, account, session, script, plan
-    /// or client id).
+    /// Only actions on this target (a user, session, script or client id).
     #[serde(default)]
     pub target_id: Option<String>,
     /// Only actions at or after this time, RFC 3339.
@@ -509,12 +494,11 @@ pub struct SetClientInput {
 pub struct StatsOutput {
     pub user_count: u64,
     pub admin_count: u64,
-    pub account_count: u64,
     pub open_session_count: u64,
     pub script_count: u64,
     pub public_script_count: u64,
     pub changelog_entry_count: u64,
-    /// Total size, in bytes, of everything stored by every account.
+    /// Total size, in bytes, of everything stored by every user.
     pub total_size: u64,
 }
 
@@ -523,7 +507,6 @@ impl From<Stats> for StatsOutput {
         Self {
             user_count: stats.user_count,
             admin_count: stats.admin_count,
-            account_count: stats.account_count,
             open_session_count: stats.open_session_count,
             script_count: stats.script_count,
             public_script_count: stats.public_script_count,
@@ -543,16 +526,14 @@ pub struct UserOutput {
     pub language: String,
     /// When the user registered, RFC 3339.
     pub created_at: String,
-    /// Total size, in bytes, of everything the user stored.
+    /// Total size, in bytes, of everything the user stored, which
+    /// `limits.max_size` bounds.
     pub total_size: u64,
-    pub account_id: String,
-    /// The plan the user's account is on, e.g. "free".
-    pub plan_id: String,
+    pub limits: LimitsValue,
 }
 
-impl From<UserSummary> for UserOutput {
-    fn from(summary: UserSummary) -> Self {
-        let UserSummary { user, plan_id } = summary;
+impl From<User> for UserOutput {
+    fn from(user: User) -> Self {
         Self {
             id: user.id().to_string(),
             username: user.username().to_string(),
@@ -560,8 +541,7 @@ impl From<UserSummary> for UserOutput {
             language: user.language().to_string(),
             created_at: timestamp(user.created_at()),
             total_size: user.total_size(),
-            account_id: user.account_id().to_string(),
-            plan_id,
+            limits: user.limits().into(),
         }
     }
 }
@@ -573,58 +553,6 @@ pub struct UsersPageOutput {
     pub total: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct AccountOutput {
-    pub id: String,
-    pub plan_id: String,
-    /// Total size, in bytes, of everything the account's users stored.
-    pub total_size: u64,
-    /// RFC 3339.
-    pub created_at: String,
-    pub principal_user_id: String,
-}
-
-impl From<Account> for AccountOutput {
-    fn from(account: Account) -> Self {
-        Self {
-            id: account.id().to_string(),
-            plan_id: account.plan_id().to_string(),
-            total_size: account.total_size(),
-            created_at: timestamp(account.created_at()),
-            principal_user_id: account.principal_user_id().to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct PlanOutput {
-    pub id: String,
-    pub max_users: u32,
-    /// Scripts an account may have enabled at once, across its users.
-    pub max_scripts: u32,
-    /// Sessions an account may have open at once, across its users.
-    pub max_sessions: u32,
-    /// Bytes an account may store, across its users.
-    pub max_size: u64,
-}
-
-impl From<Plan> for PlanOutput {
-    fn from(plan: Plan) -> Self {
-        Self {
-            id: plan.id().to_string(),
-            max_users: plan.max_users(),
-            max_scripts: plan.max_scripts(),
-            max_sessions: plan.max_sessions(),
-            max_size: plan.max_size(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct PlansOutput {
-    pub plans: Vec<PlanOutput>,
-}
-
 /// An open session (a device logged in), never with its token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SessionOutput {
@@ -633,7 +561,7 @@ pub struct SessionOutput {
     pub device_name: String,
     /// RFC 3339.
     pub created_at: String,
-    /// Whether it's an admin session, outside the plan's session limit.
+    /// Whether it's an admin session, outside the user's session limit.
     pub admin: bool,
 }
 
@@ -652,33 +580,13 @@ impl From<Session> for SessionOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct UserDetailsOutput {
     pub user: UserOutput,
-    pub account: AccountOutput,
-    pub plan: PlanOutput,
-    /// The user's open sessions, oldest first.
+    /// The user's open sessions, admin ones included, oldest first.
     pub sessions: Vec<SessionOutput>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct AccountsPageOutput {
-    /// Oldest first.
-    pub accounts: Vec<AccountOutput>,
-    /// How many accounts match in total, across every page.
-    pub total: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct AccountDetailsOutput {
-    pub account: AccountOutput,
-    pub plan: PlanOutput,
-    /// Every user of the account, oldest first.
-    pub users: Vec<UserOutput>,
-    /// Scripts its users have enabled, which the plan's `max_scripts` bounds.
+    /// Scripts the user has enabled, which `user.limits.max_scripts` bounds.
     pub enabled_scripts: u64,
-    /// Sessions its users have open, which the plan's `max_sessions` bounds
+    /// Sessions the user has open, which `user.limits.max_sessions` bounds
     /// (admin sessions don't count).
     pub open_sessions: u64,
-    /// Every session its users have open, admin ones included, oldest first.
-    pub sessions: Vec<SessionOutput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]

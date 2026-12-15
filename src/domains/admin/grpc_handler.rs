@@ -6,21 +6,18 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser,
-    GetAccount, GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents,
-    ListReports, ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions,
-    ScriptContent, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, Stats, UpdateScript,
-    UserSummary,
+    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
+    GetScript, GetStatsHistory, GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions,
+    ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetScriptVisibility,
+    SetUserLimits, SetUserRole, Stats, UpdateScript,
 };
-use crate::domains::accounts::Account;
 use crate::domains::audit::AuditEvent;
-use crate::domains::plans::Plan;
 use crate::domains::reports::{DeviceType, ReportSummary};
 use crate::domains::scripts::{
     Script, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
 };
 use crate::domains::sessions::Session;
-use crate::domains::users::{Role, User, UserSort as DomainUserSort};
+use crate::domains::users::{Role, User, UserLimits, UserSort as DomainUserSort};
 use crate::tools::auth;
 
 pub mod proto {
@@ -29,19 +26,16 @@ pub mod proto {
 
 use proto::{
     CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
-    DeleteAccountRequest, DeleteAccountResponse, DeleteScriptRequest, DeleteScriptResponse,
-    DeleteUserRequest, DeleteUserResponse, GetAccountRequest, GetAccountResponse, GetReportRequest,
-    GetReportResponse, GetScriptRequest, GetScriptResponse, GetStatsHistoryRequest,
-    GetStatsHistoryResponse, GetStatsRequest, GetStatsResponse, GetUserRequest, GetUserResponse,
-    ListAccountsRequest, ListAccountsResponse, ListAuditEventsRequest, ListAuditEventsResponse,
-    ListPlansRequest, ListPlansResponse, ListReportsRequest, ListReportsResponse,
-    ListScriptsRequest, ListScriptsResponse, ListSessionsRequest, ListSessionsResponse,
-    ListUsersRequest, ListUsersResponse, ReportDeviceType, RevokeSessionRequest,
-    RevokeSessionResponse, RevokeUserSessionsRequest, RevokeUserSessionsResponse,
-    SetAccountPlanRequest, SetAccountPlanResponse, SetPlanRequest, SetPlanResponse,
-    SetScriptVisibilityRequest, SetScriptVisibilityResponse, SetUserRoleRequest,
-    SetUserRoleResponse, StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole,
-    UserSort,
+    DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
+    GetReportRequest, GetReportResponse, GetScriptRequest, GetScriptResponse,
+    GetStatsHistoryRequest, GetStatsHistoryResponse, GetStatsRequest, GetStatsResponse,
+    GetUserRequest, GetUserResponse, ListAuditEventsRequest, ListAuditEventsResponse,
+    ListReportsRequest, ListReportsResponse, ListScriptsRequest, ListScriptsResponse,
+    ListSessionsRequest, ListSessionsResponse, ListUsersRequest, ListUsersResponse,
+    ReportDeviceType, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
+    RevokeUserSessionsResponse, SetScriptVisibilityRequest, SetScriptVisibilityResponse,
+    SetUserLimitsRequest, SetUserLimitsResponse, SetUserRoleRequest, SetUserRoleResponse,
+    StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole, UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
 };
 
@@ -209,6 +203,12 @@ fn unix_secs(time: SystemTime) -> i64 {
         .as_secs() as i64
 }
 
+/// Saturates instead of wrapping: a count above `u32::MAX` can't happen
+/// under any `u32` limit, and the proto's `uint32` only has to hold one.
+fn saturating_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
 #[tonic::async_trait]
 impl AdminServiceTrait for GrpcService {
     async fn get_stats(
@@ -240,7 +240,6 @@ impl AdminServiceTrait for GrpcService {
                 limit: page.limit,
                 username_contains: non_empty(request.username_contains),
                 role,
-                plan_id: non_empty(request.plan_id),
                 sort,
             })
             .await
@@ -264,18 +263,11 @@ impl AdminServiceTrait for GrpcService {
             .await
             .map_err(|err| to_status(err, "get user"))?;
 
-        let plan_id = details.plan.id().to_string();
         Ok(Response::new(GetUserResponse {
-            user: Some(
-                UserSummary {
-                    user: details.user,
-                    plan_id,
-                }
-                .into(),
-            ),
-            account: Some(details.account.into()),
-            plan: Some(details.plan.into()),
+            user: Some(details.user.into()),
             sessions: details.sessions.into_iter().map(Into::into).collect(),
+            enabled_scripts: saturating_u32(details.enabled_scripts),
+            open_sessions: saturating_u32(details.open_sessions),
         }))
     }
 
@@ -323,57 +315,28 @@ impl AdminServiceTrait for GrpcService {
         Ok(Response::new(DeleteUserResponse {}))
     }
 
-    async fn delete_account(
+    async fn set_user_limits(
         &self,
-        request: Request<DeleteAccountRequest>,
-    ) -> Result<Response<DeleteAccountResponse>, Status> {
-        let actor_id = auth::session(&request)?.user_id();
-        auth::audit_target(&request, &request.get_ref().account_id);
-        let account_id = parse_uuid("account_id", &request.into_inner().account_id)?;
-
-        self.service
-            .delete_account(DeleteAccount {
-                actor_id,
-                account_id,
-            })
-            .await
-            .map_err(|err| to_status(err, "delete account"))?;
-
-        Ok(Response::new(DeleteAccountResponse {}))
-    }
-
-    async fn list_plans(
-        &self,
-        _request: Request<ListPlansRequest>,
-    ) -> Result<Response<ListPlansResponse>, Status> {
-        let plans = self
-            .service
-            .list_plans()
-            .await
-            .map_err(|err| to_status(err, "list plans"))?;
-
-        Ok(Response::new(ListPlansResponse {
-            plans: plans.into_iter().map(Into::into).collect(),
-        }))
-    }
-
-    async fn set_account_plan(
-        &self,
-        request: Request<SetAccountPlanRequest>,
-    ) -> Result<Response<SetAccountPlanResponse>, Status> {
-        auth::audit_target(&request, &request.get_ref().account_id);
+        request: Request<SetUserLimitsRequest>,
+    ) -> Result<Response<SetUserLimitsResponse>, Status> {
+        auth::audit_target(&request, &request.get_ref().user_id);
         let request = request.into_inner();
-        let account_id = parse_uuid("account_id", &request.account_id)?;
+        let user_id = parse_uuid("user_id", &request.user_id)?;
+        let limits = request
+            .limits
+            .ok_or_else(|| Status::invalid_argument("missing limits"))?;
 
         self.service
-            .set_account_plan(SetAccountPlan {
-                account_id,
-                plan_id: request.plan_id,
+            .set_user_limits(SetUserLimits {
+                user_id,
+                max_scripts: limits.max_scripts,
+                max_sessions: limits.max_sessions,
+                max_size: limits.max_size,
             })
             .await
-            .map_err(|err| to_status(err, "set account plan"))?;
+            .map_err(|err| to_status(err, "set user limits"))?;
 
-        Ok(Response::new(SetAccountPlanResponse {}))
+        Ok(Response::new(SetUserLimitsResponse {}))
     }
 
     async fn revoke_session(
@@ -594,62 +557,6 @@ impl AdminServiceTrait for GrpcService {
         }))
     }
 
-    async fn list_accounts(
-        &self,
-        request: Request<ListAccountsRequest>,
-    ) -> Result<Response<ListAccountsResponse>, Status> {
-        let request = request.into_inner();
-        let page = request.page.unwrap_or_default();
-
-        let page = self
-            .service
-            .list_accounts(ListAccounts {
-                offset: page.offset,
-                limit: page.limit,
-                plan_id: non_empty(request.plan_id),
-            })
-            .await
-            .map_err(|err| to_status(err, "list accounts"))?;
-
-        Ok(Response::new(ListAccountsResponse {
-            accounts: page.accounts.into_iter().map(Into::into).collect(),
-            total: page.total,
-        }))
-    }
-
-    async fn get_account(
-        &self,
-        request: Request<GetAccountRequest>,
-    ) -> Result<Response<GetAccountResponse>, Status> {
-        let account_id = parse_uuid("account_id", &request.into_inner().account_id)?;
-
-        let details = self
-            .service
-            .get_account(GetAccount { account_id })
-            .await
-            .map_err(|err| to_status(err, "get account"))?;
-
-        let plan_id = details.plan.id().to_string();
-        Ok(Response::new(GetAccountResponse {
-            users: details
-                .users
-                .into_iter()
-                .map(|user: User| {
-                    UserSummary {
-                        user,
-                        plan_id: plan_id.clone(),
-                    }
-                    .into()
-                })
-                .collect(),
-            account: Some(details.account.into()),
-            plan: Some(details.plan.into()),
-            enabled_scripts: u32::try_from(details.enabled_scripts).unwrap_or(u32::MAX),
-            open_sessions: u32::try_from(details.open_sessions).unwrap_or(u32::MAX),
-            sessions: details.sessions.into_iter().map(Into::into).collect(),
-        }))
-    }
-
     async fn list_sessions(
         &self,
         request: Request<ListSessionsRequest>,
@@ -671,32 +578,6 @@ impl AdminServiceTrait for GrpcService {
             sessions: page.sessions.into_iter().map(Into::into).collect(),
             total: page.total,
         }))
-    }
-
-    async fn set_plan(
-        &self,
-        request: Request<SetPlanRequest>,
-    ) -> Result<Response<SetPlanResponse>, Status> {
-        if let Some(plan) = &request.get_ref().plan {
-            auth::audit_target(&request, &plan.id);
-        }
-        let plan = request
-            .into_inner()
-            .plan
-            .ok_or_else(|| Status::invalid_argument("missing plan"))?;
-
-        self.service
-            .set_plan(SetPlan {
-                id: plan.id,
-                max_users: plan.max_users,
-                max_scripts: plan.max_scripts,
-                max_sessions: plan.max_sessions,
-                max_size: plan.max_size,
-            })
-            .await
-            .map_err(|err| to_status(err, "set plan"))?;
-
-        Ok(Response::new(SetPlanResponse {}))
     }
 
     async fn list_audit_events(
@@ -759,7 +640,6 @@ impl From<Stats> for GetStatsResponse {
         Self {
             user_count: stats.user_count,
             admin_count: stats.admin_count,
-            account_count: stats.account_count,
             open_session_count: stats.open_session_count,
             script_count: stats.script_count,
             public_script_count: stats.public_script_count,
@@ -853,9 +733,8 @@ impl From<ReportSummary> for proto::ReportSummary {
     }
 }
 
-impl From<UserSummary> for proto::User {
-    fn from(summary: UserSummary) -> Self {
-        let UserSummary { user, plan_id } = summary;
+impl From<User> for proto::User {
+    fn from(user: User) -> Self {
         Self {
             id: user.id().to_string(),
             username: user.username().to_string(),
@@ -866,32 +745,17 @@ impl From<UserSummary> for proto::User {
             language: user.language().to_string(),
             created_at: unix_secs(user.created_at()),
             total_size: user.total_size(),
-            account_id: user.account_id().to_string(),
-            plan_id,
+            limits: Some(user.limits().into()),
         }
     }
 }
 
-impl From<Account> for proto::Account {
-    fn from(account: Account) -> Self {
+impl From<UserLimits> for proto::UserLimits {
+    fn from(limits: UserLimits) -> Self {
         Self {
-            id: account.id().to_string(),
-            plan_id: account.plan_id().to_string(),
-            total_size: account.total_size(),
-            created_at: unix_secs(account.created_at()),
-            principal_user_id: account.principal_user_id().to_string(),
-        }
-    }
-}
-
-impl From<Plan> for proto::Plan {
-    fn from(plan: Plan) -> Self {
-        Self {
-            id: plan.id().to_string(),
-            max_users: plan.max_users(),
-            max_scripts: plan.max_scripts(),
-            max_sessions: plan.max_sessions(),
-            max_size: plan.max_size(),
+            max_scripts: limits.max_scripts,
+            max_sessions: limits.max_sessions,
+            max_size: limits.max_size,
         }
     }
 }
@@ -959,14 +823,14 @@ mod tests {
         AdminServiceClient::connect(url.to_string()).await.unwrap()
     }
 
-    /// Inserts a user with `role` (and its own account), plus a session for
-    /// it, returning the user's id and the session's token.
+    /// Inserts a user with `role` (and the default limits), storing 3
+    /// bytes, plus a session for it, returning the user's id and the
+    /// session's token.
     async fn insert_user(pool: &PgPool, username: &str, role: &str) -> (Uuid, String) {
         let user_id = Uuid::now_v7();
-        crate::testing::insert_fixture_account(pool, user_id).await;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, $2, $3, 1700000000, $1, $4, 3, 'en')",
+            "INSERT INTO users (id, username, opaque_record, created_at, role, total_size, language) \
+             VALUES ($1, $2, $3, 1700000000, $4, 3, 'en')",
         )
         .bind(user_id)
         .bind(username)
@@ -975,11 +839,6 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE accounts SET total_size = 3 WHERE id = $1")
-            .bind(user_id)
-            .execute(pool)
-            .await
-            .unwrap();
 
         let token = format!("token-{username}");
         sqlx::query(
@@ -1008,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_lists_every_user_with_its_plan() {
+    async fn an_admin_lists_every_user_with_its_limits() {
         let (url, database) = start_server().await;
         let (admin_id, admin_token) = insert_user(&database, "root", "admin").await;
         let (user_id, _) = insert_user(&database, "alice", "user").await;
@@ -1030,7 +889,14 @@ mod tests {
         let ids: Vec<_> = response.users.iter().map(|user| user.id.clone()).collect();
         assert_eq!(ids, vec![admin_id.to_string(), user_id.to_string()]);
         assert_eq!(response.users[0].role, UserRole::Admin as i32);
-        assert_eq!(response.users[1].plan_id, "free");
+        assert_eq!(
+            response.users[1].limits,
+            Some(proto::UserLimits {
+                max_scripts: 5,
+                max_sessions: 1,
+                max_size: 5 * 1024 * 1024,
+            })
+        );
     }
 
     #[tokio::test]
@@ -1046,7 +912,13 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
         let err = client
-            .list_plans(authorized(ListPlansRequest {}, &token))
+            .set_user_limits(authorized(
+                SetUserLimitsRequest {
+                    user_id: Uuid::now_v7().to_string(),
+                    limits: Some(proto::UserLimits::default()),
+                },
+                &token,
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
@@ -1171,8 +1043,6 @@ mod tests {
             GetStatsResponse {
                 user_count: 2,
                 admin_count: 1,
-                // Alice's account stays.
-                account_count: 3,
                 open_session_count: 2,
                 script_count: 0,
                 public_script_count: 0,
@@ -1180,19 +1050,6 @@ mod tests {
                 total_size: 6,
             }
         );
-        // Without alice, nor what she stored.
-        let account = client
-            .get_account(authorized(
-                GetAccountRequest {
-                    account_id: user_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(account.users.is_empty());
-        assert_eq!(account.account.unwrap().total_size, 0);
         let err = client
             .get_user(authorized(
                 GetUserRequest {
@@ -1212,202 +1069,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_an_account_removes_it_and_every_user_it_holds() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, alice_token) = insert_user(&database, "alice", "user").await;
-        let (bob_id, _) = insert_user(&database, "bob", "user").await;
-        // A second user on alice's account.
-        let carol_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'carol', $2, 1700000000, $3, 'user', 0, 'en')",
-        )
-        .bind(carol_id)
-        .bind(vec![1u8, 2, 3])
-        .bind(alice_id)
-        .execute(&*database)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, 'x', 1)",
-        )
-        .bind(Uuid::now_v7())
-        .bind(carol_id)
-        .execute(&*database)
-        .await
-        .unwrap();
-        let mut client = client(&url).await;
-
-        client
-            .delete_account(authorized(
-                DeleteAccountRequest {
-                    account_id: alice_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap();
-
-        let err = client
-            .get_account(authorized(
-                GetAccountRequest {
-                    account_id: alice_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-        for user_id in [alice_id, carol_id] {
-            let err = client
-                .get_user(authorized(
-                    GetUserRequest {
-                        user_id: user_id.to_string(),
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code(), tonic::Code::NotFound);
-        }
-        // Another account is untouched.
-        client
-            .get_user(authorized(
-                GetUserRequest {
-                    user_id: bob_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap();
-        let stats = client
-            .get_stats(authorized(GetStatsRequest {}, &admin_token))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(stats.user_count, 2);
-        assert_eq!(stats.account_count, 2);
-        assert_eq!(stats.changelog_entry_count, 0);
-        // Alice's session went with her.
-        let err = client
-            .get_stats(authorized(GetStatsRequest {}, &alice_token))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unauthenticated);
-    }
-
-    #[tokio::test]
-    async fn deleting_an_unknown_account_is_not_found_and_audited() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let account_id = Uuid::now_v7().to_string();
-        let mut client = client(&url).await;
-
-        let err = client
-            .delete_account(authorized(
-                DeleteAccountRequest {
-                    account_id: account_id.clone(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::NotFound);
-        let response = client
-            .list_audit_events(authorized(
-                ListAuditEventsRequest {
-                    page: page(10),
-                    target_id: account_id,
-                    ..Default::default()
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.total, 1);
-        assert_eq!(
-            response.events[0].method,
-            "/admin.v1.AdminService/DeleteAccount"
-        );
-        assert_eq!(response.events[0].status_code, "NOT_FOUND");
-    }
-
-    #[tokio::test]
-    async fn an_admin_cant_delete_its_own_account_and_nothing_is_deleted() {
-        let (url, database) = start_server().await;
-        let (root_id, root_token) = insert_user(&database, "root", "admin").await;
-        // Another user on root's account, which must survive the refusal.
-        let other_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'aaron', $2, 1600000000, $3, 'user', 0, 'en')",
-        )
-        .bind(other_id)
-        .bind(vec![1u8, 2, 3])
-        .bind(root_id)
-        .execute(&*database)
-        .await
-        .unwrap();
-        let mut client = client(&url).await;
-
-        let err = client
-            .delete_account(authorized(
-                DeleteAccountRequest {
-                    account_id: root_id.to_string(),
-                },
-                &root_token,
-            ))
-            .await
-            .unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        let account = client
-            .get_account(authorized(
-                GetAccountRequest {
-                    account_id: root_id.to_string(),
-                },
-                &root_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(account.users.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn deleting_an_account_with_an_invalid_id_is_invalid_argument() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-
-        let err = client(&url)
-            .await
-            .delete_account(authorized(
-                DeleteAccountRequest {
-                    account_id: "not-a-uuid".to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[tokio::test]
-    async fn an_admin_moves_an_account_to_another_plan() {
+    async fn an_admin_sets_a_users_limits_then_reads_them_with_its_usage() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
         let (user_id, _) = insert_user(&database, "alice", "user").await;
+        // An admin session of alice's: listed, but not counted.
+        crate::testing::insert_fixture_session(&database, Uuid::now_v7(), user_id).await;
+        sqlx::query(
+            "UPDATE sessions SET admin = TRUE WHERE user_id = $1 AND name = 'fixture device'",
+        )
+        .bind(user_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        let script_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO scripts (id, user_id, version, script, last_updated, is_public) VALUES ($1, $2, 1, 'return {}', 1700000000, TRUE)",
+        )
+        .bind(script_id)
+        .bind(user_id)
+        .execute(&*database)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
+        )
+        .bind(user_id)
+        .bind(script_id)
+        .execute(&*database)
+        .await
+        .unwrap();
         let mut client = client(&url).await;
+        let limits = proto::UserLimits {
+            max_scripts: 20,
+            max_sessions: 3,
+            max_size: 100 * 1024 * 1024,
+        };
 
         client
-            .set_account_plan(authorized(
-                SetAccountPlanRequest {
-                    account_id: user_id.to_string(),
-                    plan_id: "basic".to_string(),
+            .set_user_limits(authorized(
+                SetUserLimitsRequest {
+                    user_id: user_id.to_string(),
+                    limits: Some(limits),
                 },
                 &admin_token,
             ))
@@ -1424,21 +1127,73 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(details.plan.unwrap().id, "basic");
-        assert_eq!(details.user.unwrap().plan_id, "basic");
-        assert_eq!(details.sessions.len(), 1);
+        let user = details.user.unwrap();
+        assert_eq!(user.limits, Some(limits));
+        assert_eq!(user.total_size, 3);
+        assert_eq!(details.sessions.len(), 2);
+        assert_eq!(details.open_sessions, 1);
+        assert_eq!(details.enabled_scripts, 1);
+        // The change is audited, naming the user.
+        let response = client
+            .list_audit_events(authorized(
+                ListAuditEventsRequest {
+                    page: page(10),
+                    target_id: user_id.to_string(),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.total, 1);
+        assert_eq!(
+            response.events[0].method,
+            "/admin.v1.AdminService/SetUserLimits"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_limits_refuses_an_unknown_user_a_bad_id_and_missing_limits() {
+        let (url, database) = start_server().await;
+        let (_, admin_token) = insert_user(&database, "root", "admin").await;
+        let mut client = client(&url).await;
 
         let err = client
-            .set_account_plan(authorized(
-                SetAccountPlanRequest {
-                    account_id: user_id.to_string(),
-                    plan_id: "gold".to_string(),
+            .set_user_limits(authorized(
+                SetUserLimitsRequest {
+                    user_id: Uuid::now_v7().to_string(),
+                    limits: Some(proto::UserLimits::default()),
                 },
                 &admin_token,
             ))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+
+        for request in [
+            SetUserLimitsRequest {
+                user_id: "not-a-uuid".to_string(),
+                limits: Some(proto::UserLimits::default()),
+            },
+            SetUserLimitsRequest {
+                user_id: Uuid::now_v7().to_string(),
+                limits: None,
+            },
+            SetUserLimitsRequest {
+                user_id: Uuid::now_v7().to_string(),
+                limits: Some(proto::UserLimits {
+                    max_size: u64::MAX,
+                    ..Default::default()
+                }),
+            },
+        ] {
+            let err = client
+                .set_user_limits(authorized(request, &admin_token))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[tokio::test]
@@ -1994,73 +1749,16 @@ mod tests {
             .into_inner();
         let ids: Vec<_> = response.users.iter().map(|user| user.id.clone()).collect();
         assert_eq!(ids, vec![alice_id.to_string(), admin_id.to_string()]);
-
-        let response = client
-            .list_users(authorized(
-                ListUsersRequest {
-                    page: page(10),
-                    plan_id: "basic".to_string(),
-                    ..Default::default()
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.total, 0);
     }
 
     #[tokio::test]
-    async fn an_admin_reads_an_account_and_every_session() {
+    async fn an_admin_lists_every_session() {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
-        let mut client = client(&url).await;
+        insert_user(&database, "alice", "user").await;
 
-        // `insert_user` gives each user an account with its own id.
-        let response = client
-            .get_account(authorized(
-                GetAccountRequest {
-                    account_id: alice_id.to_string(),
-                },
-                &admin_token,
-            ))
+        let response = client(&url)
             .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.account.unwrap().id, alice_id.to_string());
-        assert_eq!(response.plan.unwrap().id, "free");
-        assert_eq!(response.users.len(), 1);
-        assert_eq!(response.users[0].username, "alice");
-        assert_eq!(response.open_sessions, 1);
-        assert_eq!(response.sessions.len(), 1);
-        assert_eq!(response.enabled_scripts, 0);
-
-        let err = client
-            .get_account(authorized(
-                GetAccountRequest {
-                    account_id: Uuid::now_v7().to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
-
-        let response = client
-            .list_accounts(authorized(
-                ListAccountsRequest {
-                    page: page(10),
-                    plan_id: "free".to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(response.total, 2);
-
-        let response = client
             .list_sessions(authorized(
                 ListSessionsRequest {
                     page: page(10),
@@ -2072,69 +1770,6 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(response.total, 2);
-    }
-
-    #[tokio::test]
-    async fn an_admin_creates_and_edits_a_plan() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let mut client = client(&url).await;
-        let plan = proto::Plan {
-            id: "pro".to_string(),
-            max_users: 1,
-            max_scripts: 50,
-            max_sessions: 10,
-            max_size: 1 << 30,
-        };
-
-        client
-            .set_plan(authorized(
-                SetPlanRequest {
-                    plan: Some(plan.clone()),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap();
-        client
-            .set_plan(authorized(
-                SetPlanRequest {
-                    plan: Some(proto::Plan {
-                        max_scripts: 60,
-                        ..plan.clone()
-                    }),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap();
-
-        let plans = client
-            .list_plans(authorized(ListPlansRequest {}, &admin_token))
-            .await
-            .unwrap()
-            .into_inner()
-            .plans;
-        let pro = plans.iter().find(|plan| plan.id == "pro").unwrap();
-        assert_eq!(pro.max_scripts, 60);
-
-        for invalid in [
-            None,
-            Some(proto::Plan {
-                max_users: 2,
-                ..plan.clone()
-            }),
-            Some(proto::Plan {
-                id: "Pro".to_string(),
-                ..plan
-            }),
-        ] {
-            let err = client
-                .set_plan(authorized(SetPlanRequest { plan: invalid }, &admin_token))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! End-to-end coverage of an account's session management: a signed-in
-//! device lists every session open on its account, its own flagged, and
+//! End-to-end coverage of a user's session management: a signed-in
+//! device lists every session open on its user, its own flagged, and
 //! closes another one — the device that held it is logged out (by its next
 //! call, or its changelog stream's session check if that comes first) —
 //! driven through `fyde-sdk`'s public API against a real server (see
@@ -42,20 +42,20 @@ async fn client(server: &TestServer) -> Client {
 // Testing.
 #[tokio::test]
 #[serial(e2e)]
-async fn a_device_lists_the_accounts_sessions_and_closes_another_one() {
+async fn a_device_lists_the_users_sessions_and_closes_another_one() {
     let server = TestServer::start();
     let laptop = client(&server).await;
     let phone = client(&server).await;
     let username = random_username();
 
     async {
-        // The first account ever registered is the admin, whose plan allows
+        // The first user ever registered is the admin, whose limits allow
         // several sessions at once.
         laptop
             .users()
             .create(&username, TEST_PASSWORD, "laptop", false)
             .await
-            .context("failed to create the account")?;
+            .context("failed to create the user")?;
         let outcome = phone
             .users()
             .login(&username, TEST_PASSWORD, "phone", false, None)

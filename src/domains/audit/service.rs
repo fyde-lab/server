@@ -9,7 +9,7 @@ use super::storage_postgres::AuditStorage;
 use super::{AuditEvent, AuditEventsPage, AuditService, ListAuditEvents, RecordAuditEvent, Result};
 
 /// The longest a recorded target id is kept, in characters: every id the
-/// admin API takes is far shorter (a UUID, a plan or client id), so
+/// admin API takes is far shorter (a UUID or a client id), so
 /// anything longer is truncated rather than stored whole.
 const MAX_TARGET_ID_LEN: usize = 128;
 
@@ -108,7 +108,7 @@ mod tests {
         assert!(!is_action("mcp/get_script"));
         assert!(is_action("/admin.v1.AdminService/DeleteUser"));
         assert!(is_action("/clients.v1.ClientsService/SetClient"));
-        assert!(is_action("mcp/set_plan"));
+        assert!(is_action("mcp/set_user_limits"));
     }
 
     #[tokio::test]

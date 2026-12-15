@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::tools::transactor::{self, Connection};
 
-use super::{ListUsers, RecoveryKey, Result, Role, User, UserSort, UsersError};
+use super::{ListUsers, RecoveryKey, Result, Role, User, UserLimits, UserSort, UsersError};
 
 fn storage_err(err: impl std::fmt::Display) -> UsersError {
     UsersError::Storage(err.to_string())
@@ -46,7 +46,7 @@ pub trait UsersStorage: Send + Sync {
 
     /// Fetches a user by username, or `None` if it doesn't exist or is
     /// marked deleted (see [`UsersStorage::mark_deleted`]): a marked user
-    /// can't sign in nor recover its account.
+    /// can't sign in nor recover itself.
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>>;
 
     /// Whether a user's username equals `username` ignoring ASCII case.
@@ -56,7 +56,7 @@ pub trait UsersStorage: Send + Sync {
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>>;
 
     /// Counts every registered user. Used by
-    /// `UsersService::finish_registration` to decide whether the account
+    /// `UsersService::finish_registration` to decide whether the user
     /// being created is the very first one, and so should be promoted to
     /// [`super::Role::Admin`].
     async fn count(&self) -> Result<u64>;
@@ -65,12 +65,13 @@ pub trait UsersStorage: Send + Sync {
     async fn add_to_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 
     /// Atomically subtracts `delta_bytes` from `user_id`'s `total_size`,
-    /// never going below `0`.
+    /// never going below `0`. Fails with [`UsersError::NotFound`] if
+    /// `user_id` doesn't match a known user.
     async fn remove_from_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()>;
 
     /// Replaces `user_id`'s `opaque_record` and `encrypted_master_key` in
     /// place, leaving every other column untouched. Fails with
-    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known user.
     async fn update_password(
         &self,
         user_id: Uuid,
@@ -79,7 +80,7 @@ pub trait UsersStorage: Send + Sync {
     ) -> Result<()>;
 
     /// Replaces `user_id`'s recovery key with `recovery_key`. Fails with
-    /// [`UsersError::NotFound`] if `user_id` doesn't match a known account.
+    /// [`UsersError::NotFound`] if `user_id` doesn't match a known user.
     async fn set_recovery_key(&self, user_id: Uuid, recovery_key: &RecoveryKey) -> Result<()>;
 
     /// Removes `user_id`'s recovery key, if it has one (a no-op otherwise,
@@ -87,7 +88,7 @@ pub trait UsersStorage: Send + Sync {
     async fn delete_recovery_key(&self, user_id: Uuid) -> Result<()>;
 
     /// Fetches `user_id`'s recovery key, or `None` if it has none (or
-    /// `user_id` doesn't match a known account).
+    /// `user_id` doesn't match a known user).
     async fn fetch_recovery_key(&self, user_id: Uuid) -> Result<Option<RecoveryKey>>;
 
     /// Lists up to `limit` users after skipping `offset`, oldest first,
@@ -99,8 +100,15 @@ pub trait UsersStorage: Send + Sync {
     /// Counts the users with `role`.
     async fn count_by_role(&self, role: Role) -> Result<u64>;
 
+    /// Sums every user's `total_size`.
+    async fn sum_total_size(&self) -> Result<u64>;
+
+    /// Replaces `user_id`'s quotas. Fails with [`UsersError::NotFound`] if
+    /// `user_id` doesn't match a known user.
+    async fn set_limits(&self, user_id: Uuid, limits: &UserLimits) -> Result<()>;
+
     /// Replaces `user_id`'s role. Fails with [`UsersError::NotFound`] if
-    /// `user_id` doesn't match a known account.
+    /// `user_id` doesn't match a known user.
     async fn set_role(&self, user_id: Uuid, role: Role) -> Result<()>;
 
     /// Deletes the user matching `user_id`, returning whether a user was
@@ -110,7 +118,7 @@ pub trait UsersStorage: Send + Sync {
 
     /// Marks `user_id` deleted as of `at`, keeping the first mark if it's
     /// already marked. Fails with [`UsersError::NotFound`] if `user_id`
-    /// doesn't match a known account.
+    /// doesn't match a known user.
     async fn mark_deleted(&self, user_id: Uuid, at: SystemTime) -> Result<()>;
 
     /// Lists the ids of up to `limit` users marked deleted, earliest mark
@@ -145,7 +153,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(user.id)
         .bind(&user.username)
@@ -155,7 +163,9 @@ impl UsersStorage for PostgresUsersStorage {
         .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
         .bind(user.role.to_string())
-        .bind(user.account_id)
+        .bind(i64::from(user.limits.max_scripts))
+        .bind(i64::from(user.limits.max_sessions))
+        .bind(to_bigint(user.limits.max_size)?)
         .execute(&mut *conn)
         .await
         .map_err(|err| {
@@ -172,7 +182,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id, deleted_at FROM users WHERE username = $1 AND deleted_at IS NULL",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size, deleted_at FROM users WHERE username = $1 AND deleted_at IS NULL",
         )
         .bind(username)
         .fetch_optional(&mut *conn)
@@ -189,7 +199,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, account_id, deleted_at FROM users WHERE id = $1",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size, deleted_at FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -239,16 +249,22 @@ impl UsersStorage for PostgresUsersStorage {
 
     async fn remove_from_total_size(&self, user_id: Uuid, delta_bytes: u64) -> Result<()> {
         let mut conn = self.connection().await?;
-        sqlx::query("UPDATE users SET total_size = GREATEST(total_size - $1, 0) WHERE id = $2")
-            .bind(delta_bytes as i64)
-            .bind(user_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| {
-                UsersError::Storage(format!(
-                    "failed to remove {delta_bytes} bytes from user {user_id}'s total size: {err}"
-                ))
-            })?;
+        let result = sqlx::query(
+            "UPDATE users SET total_size = GREATEST(total_size - $1, 0) WHERE id = $2",
+        )
+        .bind(delta_bytes as i64)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            UsersError::Storage(format!(
+                "failed to remove {delta_bytes} bytes from user {user_id}'s total size: {err}"
+            ))
+        })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
 
         Ok(())
     }
@@ -354,9 +370,7 @@ impl UsersStorage for PostgresUsersStorage {
         let offset = i64::try_from(input.offset).map_err(storage_err)?;
         let mut conn = self.connection().await?;
 
-        let mut count = QueryBuilder::new(
-            "SELECT COUNT(*) FROM users u JOIN accounts a ON a.id = u.account_id",
-        );
+        let mut count = QueryBuilder::new("SELECT COUNT(*) FROM users u");
         push_user_filters(&mut count, input);
         let total: i64 = count
             .build_query_scalar()
@@ -374,8 +388,9 @@ impl UsersStorage for PostgresUsersStorage {
         };
         let mut list = QueryBuilder::new(
             "SELECT u.id, u.username, u.opaque_record, u.encrypted_master_key, u.total_size, \
-             u.language, u.created_at, u.role, u.account_id, u.deleted_at \
-             FROM users u JOIN accounts a ON a.id = u.account_id",
+             u.language, u.created_at, u.role, u.max_scripts, u.max_sessions, u.max_size, \
+             u.deleted_at \
+             FROM users u",
         );
         push_user_filters(&mut list, input);
         list.push(format!(" ORDER BY {order} OFFSET "))
@@ -402,6 +417,43 @@ impl UsersStorage for PostgresUsersStorage {
 
         let count: i64 = row.try_get("count").map_err(storage_err)?;
         Ok(count as u64)
+    }
+
+    async fn sum_total_size(&self) -> Result<u64> {
+        let mut conn = self.connection().await?;
+        // `SUM` of a `BIGINT` is a `NUMERIC`, cast back since a total over
+        // `i64::MAX` bytes isn't something to plan for.
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(total_size), 0)::BIGINT FROM users")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|err| {
+                    UsersError::Storage(format!("failed to sum the users' total size: {err}"))
+                })?;
+
+        Ok(total as u64)
+    }
+
+    async fn set_limits(&self, user_id: Uuid, limits: &UserLimits) -> Result<()> {
+        let mut conn = self.connection().await?;
+        let result = sqlx::query(
+            "UPDATE users SET max_scripts = $1, max_sessions = $2, max_size = $3 WHERE id = $4",
+        )
+        .bind(i64::from(limits.max_scripts))
+        .bind(i64::from(limits.max_sessions))
+        .bind(to_bigint(limits.max_size)?)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            UsersError::Storage(format!("failed to set the limits of user {user_id}: {err}"))
+        })?;
+
+        if result.rows_affected() == 0 {
+            return Err(UsersError::NotFound);
+        }
+
+        Ok(())
     }
 
     async fn set_role(&self, user_id: Uuid, role: Role) -> Result<()> {
@@ -469,8 +521,8 @@ impl UsersStorage for PostgresUsersStorage {
     }
 }
 
-/// Appends `input`'s filters to `query` (over `users u` joined with
-/// `accounts a`), as a `WHERE` clause.
+/// Appends `input`'s filters to `query` (over `users u`), as a `WHERE`
+/// clause.
 fn push_user_filters(query: &mut QueryBuilder<Postgres>, input: &ListUsers) {
     query.push(" WHERE TRUE");
     if let Some(username_contains) = &input.username_contains {
@@ -484,12 +536,22 @@ fn push_user_filters(query: &mut QueryBuilder<Postgres>, input: &ListUsers) {
     if let Some(role) = input.role {
         query.push(" AND u.role = ").push_bind(role.to_string());
     }
-    if let Some(plan_id) = &input.plan_id {
-        query.push(" AND a.plan_id = ").push_bind(plan_id.clone());
-    }
-    if let Some(account_id) = input.account_id {
-        query.push(" AND u.account_id = ").push_bind(account_id);
-    }
+}
+
+/// A quota as the `BIGINT` it's stored as.
+fn to_bigint(value: u64) -> Result<i64> {
+    i64::try_from(value)
+        .map_err(|err| UsersError::Storage(format!("{value} doesn't fit a BIGINT: {err}")))
+}
+
+/// Reads the `BIGINT` quota `column` back into the type it's handled as.
+fn quota<T: TryFrom<i64>>(row: &sqlx::postgres::PgRow, column: &str) -> Result<T>
+where
+    T::Error: std::fmt::Display,
+{
+    let value: i64 = row.try_get(column).map_err(storage_err)?;
+    T::try_from(value)
+        .map_err(|err| UsersError::Storage(format!("invalid {column} {value}: {err}")))
 }
 
 fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
@@ -505,7 +567,11 @@ fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
         language: language.parse().map_err(storage_err)?,
         created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         role: role.parse().map_err(storage_err)?,
-        account_id: row.try_get("account_id").map_err(storage_err)?,
+        limits: UserLimits {
+            max_scripts: quota(&row, "max_scripts")?,
+            max_sessions: quota(&row, "max_sessions")?,
+            max_size: quota(&row, "max_size")?,
+        },
         deleted_at: row
             .try_get::<Option<i64>, _>("deleted_at")
             .map_err(storage_err)?
@@ -525,8 +591,6 @@ mod tests {
             limit,
             username_contains: None,
             role: None,
-            plan_id: None,
-            account_id: None,
             sort: UserSort::CreatedAsc,
         }
     }
@@ -537,11 +601,7 @@ mod tests {
         (storage, pool)
     }
 
-    /// Builds a user belonging to a freshly inserted fixture account, so
-    /// inserting it satisfies the `users.account_id` foreign key.
-    async fn user(pool: &PgPool, username: &str) -> User {
-        let account_id = Uuid::now_v7();
-        crate::testing::insert_fixture_account(pool, account_id).await;
+    fn user(username: &str) -> User {
         User {
             id: Uuid::now_v7(),
             username: username.to_string(),
@@ -551,15 +611,19 @@ mod tests {
             language: "en".parse().unwrap(),
             created_at: from_unix_secs(1_700_000_000),
             role: Role::User,
-            account_id,
+            limits: UserLimits {
+                max_scripts: 7,
+                max_sessions: 2,
+                max_size: 10 * 1024 * 1024 * 1024,
+            },
             deleted_at: None,
         }
     }
 
     #[tokio::test]
     async fn inserts_and_fetches_a_user_by_username() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
 
         storage.insert(&user).await.unwrap();
 
@@ -579,22 +643,19 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_duplicate_username() {
-        let (storage, pool) = storage().await;
+        let (storage, _pool) = storage().await;
 
-        storage.insert(&user(&pool, "alice").await).await.unwrap();
+        storage.insert(&user("alice")).await.unwrap();
 
-        let err = storage
-            .insert(&user(&pool, "alice").await)
-            .await
-            .unwrap_err();
+        let err = storage.insert(&user("alice")).await.unwrap_err();
 
         assert!(matches!(err, UsersError::UsernameTaken));
     }
 
     #[tokio::test]
     async fn tells_whether_a_username_exists_ignoring_case() {
-        let (storage, pool) = storage().await;
-        storage.insert(&user(&pool, "Alice").await).await.unwrap();
+        let (storage, _pool) = storage().await;
+        storage.insert(&user("Alice")).await.unwrap();
 
         for username in ["Alice", "alice", "ALICE"] {
             assert!(
@@ -614,8 +675,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_a_user_by_id() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         let fetched = storage.fetch_by_id(user.id).await.unwrap();
@@ -634,8 +695,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_password_replaces_the_opaque_record_and_master_key() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         storage
@@ -663,8 +724,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_user_has_no_recovery_key() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         assert_eq!(storage.fetch_recovery_key(user.id).await.unwrap(), None);
@@ -672,8 +733,8 @@ mod tests {
 
     #[tokio::test]
     async fn sets_and_fetches_a_recovery_key() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
         let recovery_key = FakeRecoveryKey::new()
             .with_created_at(from_unix_secs(1_700_000_000))
@@ -692,8 +753,8 @@ mod tests {
 
     #[tokio::test]
     async fn setting_a_recovery_key_replaces_the_previous_one_and_nothing_else() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
         storage
             .set_recovery_key(user.id, &FakeRecoveryKey::new().build())
@@ -729,8 +790,8 @@ mod tests {
 
     #[tokio::test]
     async fn deletes_a_recovery_key() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
         storage
             .set_recovery_key(user.id, &FakeRecoveryKey::new().build())
@@ -746,8 +807,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_password_keeps_the_recovery_key() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
         let recovery_key = FakeRecoveryKey::new()
             .with_created_at(from_unix_secs(1_700_000_000))
@@ -770,8 +831,8 @@ mod tests {
 
     #[tokio::test]
     async fn remove_from_total_size_subtracts_without_going_below_zero() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
         storage.add_to_total_size(user.id, 10).await.unwrap();
 
@@ -799,9 +860,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_from_the_total_size_of_an_unknown_user_fails_with_not_found() {
+        let (storage, _pool) = storage().await;
+
+        let err = storage
+            .remove_from_total_size(Uuid::now_v7(), 1)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
     async fn add_to_total_size_accumulates_across_calls() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         storage.add_to_total_size(user.id, 10).await.unwrap();
@@ -813,20 +886,20 @@ mod tests {
 
     #[tokio::test]
     async fn count_reflects_the_number_of_inserted_users() {
-        let (storage, pool) = storage().await;
+        let (storage, _pool) = storage().await;
 
         assert_eq!(storage.count().await.unwrap(), 0);
 
-        storage.insert(&user(&pool, "alice").await).await.unwrap();
-        storage.insert(&user(&pool, "bob").await).await.unwrap();
+        storage.insert(&user("alice")).await.unwrap();
+        storage.insert(&user("bob")).await.unwrap();
 
         assert_eq!(storage.count().await.unwrap(), 2);
     }
 
     #[tokio::test]
     async fn inserts_and_fetches_a_user_with_an_admin_role() {
-        let (storage, pool) = storage().await;
-        let mut user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let mut user = user("alice");
         user.role = Role::Admin;
 
         storage.insert(&user).await.unwrap();
@@ -837,10 +910,10 @@ mod tests {
 
     #[tokio::test]
     async fn lists_users_oldest_first_with_the_total() {
-        let (storage, pool) = storage().await;
-        let alice = user(&pool, "alice").await;
-        let bob = user(&pool, "bob").await;
-        let carol = user(&pool, "carol").await;
+        let (storage, _pool) = storage().await;
+        let alice = user("alice");
+        let bob = user("bob");
+        let carol = user("carol");
         for user in [&alice, &bob, &carol] {
             storage.insert(user).await.unwrap();
         }
@@ -853,10 +926,10 @@ mod tests {
 
     #[tokio::test]
     async fn lists_only_users_whose_username_contains_the_filter_ignoring_case() {
-        let (storage, pool) = storage().await;
-        let alice = user(&pool, "Alice_1").await;
-        let malice = user(&pool, "malice").await;
-        let bob = user(&pool, "bob").await;
+        let (storage, _pool) = storage().await;
+        let alice = user("Alice_1");
+        let malice = user("malice");
+        let bob = user("bob");
         for user in [&alice, &malice, &bob] {
             storage.insert(user).await.unwrap();
         }
@@ -875,10 +948,10 @@ mod tests {
 
     #[tokio::test]
     async fn listing_users_treats_an_underscore_literally() {
-        let (storage, pool) = storage().await;
-        let underscored = user(&pool, "a_b").await;
+        let (storage, _pool) = storage().await;
+        let underscored = user("a_b");
         storage.insert(&underscored).await.unwrap();
-        storage.insert(&user(&pool, "axb").await).await.unwrap();
+        storage.insert(&user("axb")).await.unwrap();
 
         let (users, total) = storage
             .list(&ListUsers {
@@ -893,20 +966,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_users_by_role_plan_and_account() {
-        let (storage, pool) = storage().await;
-        let mut admin = user(&pool, "alice").await;
+    async fn lists_users_by_role() {
+        let (storage, _pool) = storage().await;
+        let mut admin = user("alice");
         admin.role = Role::Admin;
-        let bob = user(&pool, "bob").await;
-        let carol = user(&pool, "carol").await;
-        for user in [&admin, &bob, &carol] {
+        for user in [&admin, &user("bob"), &user("carol")] {
             storage.insert(user).await.unwrap();
         }
-        sqlx::query("UPDATE accounts SET plan_id = 'basic' WHERE id = $1")
-            .bind(bob.account_id)
-            .execute(&*pool)
-            .await
-            .unwrap();
 
         let (admins, admin_total) = storage
             .list(&ListUsers {
@@ -915,36 +981,82 @@ mod tests {
             })
             .await
             .unwrap();
-        let (basic, basic_total) = storage
-            .list(&ListUsers {
-                plan_id: Some("basic".to_string()),
-                ..listing(0, 10)
-            })
-            .await
-            .unwrap();
-        let (of_account, _) = storage
-            .list(&ListUsers {
-                account_id: Some(carol.account_id),
-                ..listing(0, 10)
-            })
-            .await
-            .unwrap();
 
         assert_eq!((admins, admin_total), (vec![admin], 1));
-        assert_eq!((basic, basic_total), (vec![bob], 1));
-        assert_eq!(of_account, vec![carol]);
+    }
+
+    #[tokio::test]
+    async fn sets_a_users_limits_and_nothing_else() {
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
+        storage.insert(&user).await.unwrap();
+        let limits = UserLimits {
+            max_scripts: 0,
+            max_sessions: u32::MAX,
+            max_size: i64::MAX as u64,
+        };
+
+        storage.set_limits(user.id, &limits).await.unwrap();
+
+        let fetched = storage.fetch_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(fetched, User { limits, ..user });
+    }
+
+    #[tokio::test]
+    async fn setting_the_limits_of_an_unknown_user_fails_with_not_found() {
+        let (storage, _pool) = storage().await;
+
+        let err = storage
+            .set_limits(Uuid::now_v7(), &user("alice").limits)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, UsersError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn a_user_inserted_without_limits_gets_the_default_ones() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, username, opaque_record, created_at, language) \
+             VALUES ($1, 'alice', $2, 1700000000, 'en')",
+        )
+        .bind(user_id)
+        .bind(vec![1u8, 2, 3])
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+        let fetched = storage.fetch_by_id(user_id).await.unwrap().unwrap();
+
+        assert_eq!(fetched.limits, super::super::DEFAULT_USER_LIMITS);
+    }
+
+    #[tokio::test]
+    async fn sums_every_users_total_size() {
+        let (storage, _pool) = storage().await;
+        assert_eq!(storage.sum_total_size().await.unwrap(), 0);
+        let mut alice = user("alice");
+        alice.total_size = 10;
+        let mut bob = user("bob");
+        bob.total_size = 32;
+        storage.insert(&alice).await.unwrap();
+        storage.insert(&bob).await.unwrap();
+
+        assert_eq!(storage.sum_total_size().await.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn sorts_users_as_asked() {
-        let (storage, pool) = storage().await;
+        let (storage, _pool) = storage().await;
         // Created out of username order: ids are UUIDv7, so they break the
         // tie between equal `created_at`s in this order.
-        let mut carol = user(&pool, "carol").await;
+        let mut carol = user("carol");
         carol.total_size = 20;
-        let mut alice = user(&pool, "alice").await;
+        let mut alice = user("alice");
         alice.total_size = 10;
-        let mut bob = user(&pool, "Bob").await;
+        let mut bob = user("Bob");
         bob.total_size = 30;
         for user in [&carol, &alice, &bob] {
             storage.insert(user).await.unwrap();
@@ -984,12 +1096,12 @@ mod tests {
 
     #[tokio::test]
     async fn counts_users_by_role() {
-        let (storage, pool) = storage().await;
-        let mut admin = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let mut admin = user("alice");
         admin.role = Role::Admin;
         storage.insert(&admin).await.unwrap();
-        storage.insert(&user(&pool, "bob").await).await.unwrap();
-        storage.insert(&user(&pool, "carol").await).await.unwrap();
+        storage.insert(&user("bob")).await.unwrap();
+        storage.insert(&user("carol")).await.unwrap();
 
         assert_eq!(storage.count_by_role(Role::Admin).await.unwrap(), 1);
         assert_eq!(storage.count_by_role(Role::User).await.unwrap(), 2);
@@ -997,8 +1109,8 @@ mod tests {
 
     #[tokio::test]
     async fn sets_a_users_role() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         storage.set_role(user.id, Role::Admin).await.unwrap();
@@ -1021,8 +1133,8 @@ mod tests {
 
     #[tokio::test]
     async fn deletes_a_user() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         assert!(storage.delete(user.id).await.unwrap());
@@ -1033,8 +1145,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_user_marked_deleted_is_hidden_by_username_but_not_by_id() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         storage
@@ -1056,8 +1168,8 @@ mod tests {
 
     #[tokio::test]
     async fn marking_a_user_deleted_twice_keeps_the_first_mark() {
-        let (storage, pool) = storage().await;
-        let user = user(&pool, "alice").await;
+        let (storage, _pool) = storage().await;
+        let user = user("alice");
         storage.insert(&user).await.unwrap();
 
         storage
@@ -1087,11 +1199,11 @@ mod tests {
 
     #[tokio::test]
     async fn lists_only_the_users_marked_deleted_earliest_first() {
-        let (storage, pool) = storage().await;
-        let kept = user(&pool, "alice").await;
-        let later = user(&pool, "bobby").await;
-        let earlier = user(&pool, "carol").await;
-        let third = user(&pool, "david").await;
+        let (storage, _pool) = storage().await;
+        let kept = user("alice");
+        let later = user("bobby");
+        let earlier = user("carol");
+        let third = user("david");
         for user in [&kept, &later, &earlier, &third] {
             storage.insert(user).await.unwrap();
         }

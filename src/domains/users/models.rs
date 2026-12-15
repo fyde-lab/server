@@ -29,7 +29,7 @@ const RECOVERY_AUTH_KEY_LEN: u64 = 32;
 /// other exotic spaces), format characters such as the zero-width and
 /// bidirectional-formatting ones (U+200B-U+200F, U+202A-U+202E, ...),
 /// private-use and unassigned code points. With those, "Pierre's iPhone"
-/// could be made to read as another device in the account's session lists.
+/// could be made to read as another device in the user's session lists.
 fn device_name_charset(device_name: &str) -> Result<(), ValidationError> {
     let allowed = |c: char| {
         c == ' '
@@ -118,13 +118,12 @@ pub struct FinishLogin {
         custom(function = "device_name_charset")
     )]
     pub device_name: String,
-    /// One of the account's open sessions to close in favor of the new one,
-    /// when it's already at its plan's session limit. Checked against the
-    /// account's sessions by `finish_login` itself, once the caller is
-    /// authenticated.
+    /// One of the user's open sessions to close in favor of the new one,
+    /// when it's already at its session limit. Checked against the user's
+    /// sessions by `finish_login` itself, once the caller is authenticated.
     pub replace_session_id: Option<Uuid>,
     /// Opens an admin session (see `sessions::Session::is_admin`), which
-    /// doesn't count toward the account's plan session limit. Refused with
+    /// doesn't count toward the user's session limit. Refused with
     /// [`super::UsersError::NotAdmin`] unless the user is an admin.
     pub admin_session: bool,
 }
@@ -319,7 +318,7 @@ pub struct ListSessions {
 
 /// Input to [`super::UsersService::revoke_session`]. `user_id` comes from the
 /// caller's already-authenticated session, like [`ListSessions`];
-/// `session_id` is checked against the caller's account by the service.
+/// `session_id` is checked against the caller's own sessions by the service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeSession {
     pub user_id: Uuid,
@@ -337,10 +336,6 @@ pub struct ListUsers {
     pub username_contains: Option<String>,
     /// Only lists users with this role.
     pub role: Option<Role>,
-    /// Only lists users whose account is on this plan.
-    pub plan_id: Option<String>,
-    /// Only lists the users of this account.
-    pub account_id: Option<Uuid>,
     pub sort: UserSort,
 }
 
@@ -371,6 +366,8 @@ pub struct UsersPage {
 pub struct UsersStats {
     pub user_count: u64,
     pub admin_count: u64,
+    /// Total size, in bytes, of everything stored by every user.
+    pub total_size: u64,
 }
 
 /// Input to [`super::UsersService::set_role`]. Not validated here: only
@@ -380,6 +377,15 @@ pub struct UsersStats {
 pub struct SetRole {
     pub user_id: Uuid,
     pub role: Role,
+}
+
+/// Input to [`super::UsersService::set_limits`]. Not validated here: only
+/// reachable through `admin::AdminService::set_user_limits`, which
+/// validates its own input first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetLimits {
+    pub user_id: Uuid,
+    pub limits: UserLimits,
 }
 
 /// Input to [`super::UsersService::delete`]. Not validated here, for the
@@ -410,24 +416,55 @@ pub struct ListDeletedUsers {
     pub excluding: Vec<Uuid>,
 }
 
-/// Which newly registered account, if any, is made an admin (on the admin
-/// plan) by [`super::UsersService::finish_registration`]. Registration is
-/// open to anyone, so the server's operator has to name the admin: `main`
-/// reads it from `FYDE_ADMIN_USERNAME`.
+/// A user's quotas, each bounding what that user alone may have at once.
+/// Only the server enforces them; the admin panel, which owns accounts and
+/// plans, sets them through `admin.v1.AdminService/SetUserLimits`. A user
+/// may be over one after it was lowered: what it already has is kept, and
+/// only further writes are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserLimits {
+    /// Scripts the user may have enabled at once.
+    pub max_scripts: u32,
+    /// Sessions the user may have open at once, admin sessions (see
+    /// `sessions::Session::is_admin`) aside.
+    pub max_sessions: u32,
+    /// Bytes the user may store ([`User::total_size`]).
+    pub max_size: u64,
+}
+
+/// The quotas every newly registered user starts with (the `users` table's
+/// column defaults too): no admin panel takes part in registration.
+pub const DEFAULT_USER_LIMITS: UserLimits = UserLimits {
+    max_scripts: 5,
+    max_sessions: 1,
+    max_size: 5 * 1024 * 1024,
+};
+
+/// The quotas the admin [`AdminBootstrap`] names starts with.
+pub const ADMIN_USER_LIMITS: UserLimits = UserLimits {
+    max_scripts: 200,
+    max_sessions: 3,
+    max_size: 10 * 1024 * 1024 * 1024,
+};
+
+/// Which newly registered user, if any, is made an admin (with
+/// [`ADMIN_USER_LIMITS`]) by [`super::UsersService::finish_registration`].
+/// Registration is open to anyone, so the server's operator has to name the
+/// admin: `main` reads it from `FYDE_ADMIN_USERNAME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminBootstrap {
-    /// No new account is made an admin; existing admins promote others
+    /// No new user is made an admin; existing admins promote others
     /// through `admin.v1.AdminService/SetUserRole`.
     Nobody,
-    /// The account registering this username, whenever it does.
+    /// The user registering this username, whenever it does.
     Username(String),
-    /// The very first account ever registered. Only for
+    /// The very first user ever registered. Only for
     /// `spawn_test_server`'s throwaway servers: on a real one, whoever
     /// reaches a fresh deployment first would own it.
     FirstUser,
 }
 
-/// A user account's privilege level. A newly registered account is a
+/// A user's privilege level. A newly registered user is a
 /// [`Role::User`] unless [`AdminBootstrap`] names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -487,10 +524,9 @@ pub struct User {
     pub(super) language: LanguageIdentifier,
     pub(super) created_at: SystemTime,
     pub(super) role: Role,
-    /// The account this user belongs to. Every user has exactly one,
-    /// created alongside it at registration when the user is the account's
-    /// principal (see [`super::UsersService::finish_registration`]).
-    pub(super) account_id: Uuid,
+    /// The user's quotas: [`DEFAULT_USER_LIMITS`] (or
+    /// [`ADMIN_USER_LIMITS`]) from registration until an admin sets others.
+    pub(super) limits: UserLimits,
     /// When the user asked to delete itself, `None` until it does. A
     /// marked user can no longer sign in nor use its sessions, until
     /// `user_deletion`'s purge job deletes it.
@@ -530,8 +566,8 @@ impl User {
         self.created_at
     }
 
-    pub fn account_id(&self) -> Uuid {
-        self.account_id
+    pub fn limits(&self) -> UserLimits {
+        self.limits
     }
 
     pub fn total_size(&self) -> u64 {
@@ -593,17 +629,17 @@ pub struct LoggedInUser {
 pub enum LoginOutcome {
     /// A new session was opened.
     LoggedIn(LoggedInUser),
-    /// The account is already at its plan's session limit: no session was
-    /// opened, and none was closed.
+    /// The user is already at its session limit: no session was opened,
+    /// and none was closed.
     SessionLimitReached(SessionLimitReached),
 }
 
-/// Why a login didn't open a session: the account already has as many open
-/// sessions as its plan allows.
+/// Why a login didn't open a session: the user already has as many open
+/// sessions as its quotas allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLimitReached {
     pub(super) max_sessions: u32,
-    /// Every session the account has open that counts toward the limit
+    /// Every session the user has open that counts toward the limit
     /// (admin sessions don't), oldest first, for the user to pick one to
     /// replace.
     pub(super) sessions: Vec<Session>,
@@ -631,7 +667,11 @@ impl FakeUser {
                     .expect("random_language must produce a well-formed BCP 47 tag"),
                 created_at: crate::testing::random_past_time(),
                 role: Role::User,
-                account_id: Uuid::now_v7(),
+                limits: UserLimits {
+                    max_scripts: crate::testing::random_u64(50) as u32 + 1,
+                    max_sessions: crate::testing::random_u64(10) as u32 + 1,
+                    max_size: crate::testing::random_u64(1 << 30) + 1,
+                },
                 deleted_at: None,
             },
         }
@@ -679,8 +719,8 @@ impl FakeUser {
         self
     }
 
-    pub fn with_account_id(mut self, account_id: Uuid) -> Self {
-        self.user.account_id = account_id;
+    pub fn with_limits(mut self, limits: UserLimits) -> Self {
+        self.user.limits = limits;
         self
     }
 
@@ -835,7 +875,11 @@ mod tests {
     #[test]
     fn fake_user_with_methods_override_defaults() {
         let id = Uuid::now_v7();
-        let account_id = Uuid::now_v7();
+        let limits = UserLimits {
+            max_scripts: 7,
+            max_sessions: 2,
+            max_size: 1024,
+        };
         let created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
 
         let user = FakeUser::new()
@@ -846,7 +890,7 @@ mod tests {
             .with_total_size(42)
             .with_language("fr")
             .with_created_at(created_at)
-            .with_account_id(account_id)
+            .with_limits(limits)
             .build();
 
         assert_eq!(
@@ -860,7 +904,7 @@ mod tests {
                 language: "fr".parse().unwrap(),
                 created_at,
                 role: Role::User,
-                account_id,
+                limits,
                 deleted_at: None,
             }
         );

@@ -86,34 +86,16 @@ pub(crate) fn random_past_time() -> SystemTime {
     SystemTime::now() - std::time::Duration::from_secs(random_u64(30 * 24 * 60 * 60))
 }
 
-/// Inserts a fixture `accounts` row with `id` as both the account id and
-/// its principal user id, so a user row inserted with `account_id = id`
-/// satisfies the `users.account_id` foreign key.
-pub(crate) async fn insert_fixture_account(pool: &sqlx::PgPool, id: Uuid) {
-    sqlx::query(
-        "INSERT INTO accounts (id, plan_id, created_at, principal_user_id) VALUES ($1, 'free', $2, $3)",
-    )
-        .bind(id)
-        .bind(1_700_000_000_i64)
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-/// Inserts a fixture `users` row (and the account it belongs to, sharing its
-/// id), so rows in other tables referencing user `id` satisfy their
-/// `user_id` foreign key.
+/// Inserts a fixture `users` row (with the default limits), so rows in
+/// other tables referencing user `id` satisfy their `user_id` foreign key.
 pub(crate) async fn insert_fixture_user(pool: &sqlx::PgPool, id: Uuid) {
-    insert_fixture_account(pool, id).await;
     sqlx::query(
-        "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO users (id, username, opaque_record, created_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(id)
     .bind(format!("user-{id}"))
     .bind(vec![1u8, 2, 3])
     .bind(1_700_000_000_i64)
-    .bind(id)
     .execute(pool)
     .await
     .unwrap();

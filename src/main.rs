@@ -9,7 +9,7 @@ async fn main() {
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5432/fyde".to_string());
-    // Registration is open to anyone, so the operator names the one account
+    // Registration is open to anyone, so the operator names the one user
     // to be made an admin when it registers (see `users::AdminBootstrap`).
     let admin_username = std::env::var("FYDE_ADMIN_USERNAME")
         .ok()

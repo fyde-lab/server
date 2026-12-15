@@ -92,15 +92,11 @@ impl UserDeletionServiceTrait for GrpcService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::accounts::{
-        AccountsService, DefaultAccountsService, FetchAccountById, PostgresAccountsStorage,
-    };
     use crate::domains::changelog::{
         DefaultService as DefaultChangelogService, PostgresChangelogStorage,
     };
     use crate::domains::errors::DefaultErrorsService;
     use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
-    use crate::domains::plans::{DefaultPlansService, PlansService, PostgresPlansStorage};
     use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
     use crate::domains::sessions::{
         DefaultSessionsService, NewSession, PostgresSessionsStorage, Session, SessionsService,
@@ -121,13 +117,12 @@ mod tests {
         ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
     };
 
-    /// The handler on real services and a throwaway database, plus `users`,
-    /// `accounts` and `sessions` to set the scene and check the outcome.
+    /// The handler on real services and a throwaway database, plus `users`
+    /// and `sessions` to set the scene and check the outcome.
     /// Keep the database alive while they're used.
     struct Harness {
         grpc: GrpcService,
         users: Arc<dyn UsersService>,
-        accounts: Arc<dyn AccountsService>,
         sessions: Arc<dyn SessionsService>,
         db: TestDatabase,
     }
@@ -144,16 +139,6 @@ mod tests {
             Arc::new(DefaultTokenProvider),
             clock.clone(),
         ));
-        let plans: Arc<dyn PlansService> = Arc::new(DefaultPlansService::new(Arc::new(
-            PostgresPlansStorage::new(pool.clone()),
-        )));
-        let accounts: Arc<dyn AccountsService> = Arc::new(DefaultAccountsService::new(
-            Arc::new(PostgresAccountsStorage::new(pool.clone())),
-            plans,
-            uuid.clone(),
-            clock.clone(),
-            transactor.clone(),
-        ));
         let opaque = Arc::new(DefaultOpaqueServer::new(opaque_ke::ServerSetup::<
             FydeCipherSuite,
         >::new(&mut OsRng)));
@@ -161,7 +146,6 @@ mod tests {
             Arc::new(PostgresUsersStorage::new(pool.clone())),
             uuid.clone(),
             sessions.clone(),
-            accounts.clone(),
             clock.clone(),
             opaque,
             Arc::new(DefaultErrorsService::new()),
@@ -184,7 +168,6 @@ mod tests {
         let scripts = Arc::new(DefaultScriptsService::new(
             Arc::new(PostgresScriptsStorage::new(pool.clone())),
             users.clone(),
-            accounts.clone(),
             icons,
             uuid,
             clock,
@@ -192,7 +175,6 @@ mod tests {
         ));
         let service = Arc::new(DefaultUserDeletionService::new(
             users.clone(),
-            accounts.clone(),
             sessions.clone(),
             scripts,
             changelog,
@@ -202,7 +184,6 @@ mod tests {
         Harness {
             grpc: GrpcService { service },
             users,
-            accounts,
             sessions,
             db: pool,
         }
@@ -334,18 +315,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_oneself_marks_it_then_the_purge_erases_it_but_not_its_account() {
+    async fn deleting_oneself_marks_it_then_the_purge_erases_it() {
         let harness = harness().await;
         let session = register(&harness, "alice", "correct horse").await;
-        let account_id = user_by_id(&harness, &session).await.unwrap().account_id();
-        // What alice stored, counted against her account.
+        // What alice stored, counted against her.
         sqlx::query("UPDATE users SET total_size = 5 WHERE id = $1")
             .bind(session.user_id())
-            .execute(&*harness.db)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE accounts SET total_size = 5 WHERE id = $1")
-            .bind(account_id)
             .execute(&*harness.db)
             .await
             .unwrap();
@@ -375,14 +350,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // Her account stays, without what she stored.
-        let account = harness
-            .accounts
-            .fetch_by_id(FetchAccountById { account_id })
-            .await
-            .unwrap()
-            .expect("the account outlives its user");
-        assert_eq!(account.total_size(), 0);
+        // Nothing she stored counts anywhere anymore.
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(total_size), 0)::BIGINT FROM users")
+                .fetch_one(&*harness.db)
+                .await
+                .unwrap();
+        assert_eq!(total, 0);
         // The username is free again.
         register(&harness, "alice", "another password").await;
     }

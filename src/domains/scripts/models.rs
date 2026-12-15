@@ -433,12 +433,12 @@ pub struct DeleteUserScripts {
     pub user_id: Uuid,
 }
 
-/// Input to [`super::ScriptsService::count_enabled_for_account`]. Not
-/// validated: `account_id` is never client-supplied, only ever read back
-/// from an already-persisted [`crate::domains::users::User`].
+/// Input to [`super::ScriptsService::count_enabled_for_user`]. Not
+/// validated: `user_id` is never client-supplied, only ever the caller's
+/// session's or parsed from its request by `admin::AdminService`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CountAccountEnabledScripts {
-    pub account_id: Uuid,
+pub struct CountUserEnabledScripts {
+    pub user_id: Uuid,
 }
 
 /// Input to [`super::ScriptsService::count_enabled_by`]. Not validated:

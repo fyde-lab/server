@@ -5,9 +5,8 @@ mod storage_postgres;
 #[cfg(test)]
 pub(crate) use models::FakeSession;
 pub use models::{
-    DeleteUserSessions, ListAccountSessions, ListAllSessions, ListMyAccountSessions,
-    ListUserSessions, NewSession, RevokeAdminSessions, RevokeSessionById, RevokeUserSessions,
-    Session, SessionsPage,
+    DeleteUserSessions, ListAllSessions, ListUserSessions, NewSession, RevokeAdminSessions,
+    RevokeSessionById, RevokeUserSessions, Session, SessionsPage,
 };
 pub use service::DefaultSessionsService;
 #[cfg(test)]
@@ -56,10 +55,6 @@ pub trait SessionsService: Send + Sync {
     /// [`SessionsError::NotFound`] if there's none.
     async fn revoke(&self, token: &str) -> Result<()>;
 
-    /// Lists every open session of every user of the account the
-    /// authenticated `input.user_id` belongs to, oldest first.
-    async fn list_my_account(&self, input: ListMyAccountSessions) -> Result<Vec<Session>>;
-
     /// Revokes the open session identified by `input.session_id`. Fails
     /// with [`SessionsError::NotFound`] if there's none.
     async fn revoke_by_id(&self, input: RevokeSessionById) -> Result<()>;
@@ -82,10 +77,6 @@ pub trait SessionsService: Send + Sync {
 
     /// Counts every open session, across every user.
     async fn count(&self) -> Result<u64>;
-
-    /// Lists every open session of every user of `input.account_id`,
-    /// oldest first.
-    async fn list_by_account(&self, input: ListAccountSessions) -> Result<Vec<Session>>;
 
     /// Lists open sessions across every user, newest first, a page at a
     /// time, filtered as [`ListAllSessions`] says.

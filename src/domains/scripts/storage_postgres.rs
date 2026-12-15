@@ -61,9 +61,8 @@ pub trait ScriptsStorage: Send + Sync {
     /// Whether `user_id` currently has `script_id` enabled.
     async fn is_enabled(&self, user_id: Uuid, script_id: Uuid) -> Result<bool>;
 
-    /// Counts the scripts currently enabled across every user belonging to
-    /// `account_id`.
-    async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64>;
+    /// Counts the scripts `user_id` currently has enabled.
+    async fn count_enabled_for_user(&self, user_id: Uuid) -> Result<u64>;
 
     /// Counts the users who currently have `script_id` enabled.
     async fn count_enabled_by(&self, script_id: Uuid) -> Result<u64>;
@@ -214,17 +213,17 @@ impl ScriptsStorage for PostgresScriptsStorage {
         Ok(row.is_some())
     }
 
-    async fn count_enabled_for_account(&self, account_id: Uuid) -> Result<u64> {
+    async fn count_enabled_for_user(&self, user_id: Uuid) -> Result<u64> {
         let mut conn = self.connection().await?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM user_scripts \
-             INNER JOIN users ON users.id = user_scripts.user_id \
-             WHERE users.account_id = $1",
-        )
-        .bind(account_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(storage_err)?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_scripts WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| {
+                ScriptsError::Storage(format!(
+                    "failed to count the scripts user {user_id} enabled: {err}"
+                ))
+            })?;
 
         Ok(count as u64)
     }
@@ -782,48 +781,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counts_the_scripts_enabled_across_an_accounts_users() {
+    async fn counts_only_the_scripts_a_user_enabled() {
         let (storage, pool) = storage().await;
-        // `insert_fixture_user` gives each user its own account, sharing its
-        // id; a second user is attached to the first one's account by hand.
-        let account_id = Uuid::now_v7();
-        let other_account_user_id = Uuid::now_v7();
-        insert_user(&pool, account_id).await;
-        insert_user(&pool, other_account_user_id).await;
-        let second_user_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id) VALUES ($1, $2, '\\x01', 1700000000, $3)",
-        )
-        .bind(second_user_id)
-        .bind(format!("user-{second_user_id}"))
-        .bind(account_id)
-        .execute(&*pool)
-        .await
-        .unwrap();
-
-        for user_id in [account_id, second_user_id, other_account_user_id] {
+        let user_id = Uuid::now_v7();
+        let other_user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        insert_user(&pool, other_user_id).await;
+        for owner in [user_id, user_id, other_user_id] {
             let script_id = Uuid::now_v7();
-            insert_script(&pool, script_id, user_id).await;
+            insert_script(&pool, script_id, owner).await;
             storage
-                .enable(user_id, script_id, from_unix_secs(1_700_000_000))
+                .enable(owner, script_id, from_unix_secs(1_700_000_000))
                 .await
                 .unwrap();
         }
 
+        assert_eq!(storage.count_enabled_for_user(user_id).await.unwrap(), 2);
         assert_eq!(
-            storage.count_enabled_for_account(account_id).await.unwrap(),
-            2
-        );
-        assert_eq!(
-            storage
-                .count_enabled_for_account(other_account_user_id)
-                .await
-                .unwrap(),
+            storage.count_enabled_for_user(other_user_id).await.unwrap(),
             1
         );
         assert_eq!(
             storage
-                .count_enabled_for_account(Uuid::now_v7())
+                .count_enabled_for_user(Uuid::now_v7())
                 .await
                 .unwrap(),
             0

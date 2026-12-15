@@ -421,9 +421,8 @@ impl Service for DefaultService {
             .transaction(async {
                 let size_byte = encrypted_content.len() as u64;
 
-                // Reserved before anything is written, so an entry that
-                // would take the user's account over its plan's size limit
-                // is rejected up front.
+                // Added before anything is written, so an entry that would
+                // take the user over its size limit is rejected up front.
                 self.users
                     .add_to_total_size(AddToTotalSize {
                         user_id,
@@ -489,7 +488,7 @@ impl Service for DefaultService {
         // History is streamed a page at a time, the next one only read once
         // the consumer has taken the previous one off this bounded channel:
         // the whole history used to be loaded into memory first, which for a
-        // large account (and several concurrent calls) could exhaust the
+        // large user's (and several concurrent calls) could exhaust the
         // server's.
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(stream_entries(
@@ -522,7 +521,7 @@ impl Service for DefaultService {
         ids.dedup();
 
         // The entries and the size they took leave together, so the user's
-        // and its account's totals never drift from what's stored.
+        // total never drifts from what's stored.
         self.transactor
             .transaction(async {
                 let (count, released_bytes) = self.storage.delete_entries(user_id, &ids).await?;
@@ -807,7 +806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_an_entry_over_the_accounts_size_quota_without_writing_it() {
+    async fn rejects_an_entry_over_the_users_size_quota_without_writing_it() {
         // Init
         let storage = MockChangelogStorage::new();
         let mut users = MockUsersService::new();

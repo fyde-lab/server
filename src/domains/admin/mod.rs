@@ -2,15 +2,14 @@ mod grpc_handler;
 mod models;
 mod service;
 
-pub use crate::domains::accounts::AccountsPage;
 pub use crate::domains::stats::Stats;
+pub use crate::domains::users::UsersPage;
 pub use grpc_handler::{PATH_PREFIX, server};
 pub use models::{
-    AccountDetails, CreateIcon, CreateScript, DeleteAccount, DeleteScript, DeleteUser, GetAccount,
-    GetReport, GetScript, GetStatsHistory, GetUser, ListAccounts, ListAuditEvents, ListReports,
-    ListScripts, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, ScriptContent,
-    ScriptDetails, SetAccountPlan, SetPlan, SetScriptVisibility, SetUserRole, UpdateScript,
-    UserDetails, UserSummary, UsersPage,
+    CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport, GetScript, GetStatsHistory,
+    GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions, ListUsers, RevokeSession,
+    RevokeUserSessions, ScriptContent, ScriptDetails, SetScriptVisibility, SetUserLimits,
+    SetUserRole, UpdateScript, UserDetails,
 };
 pub use service::DefaultAdminService;
 
@@ -20,7 +19,6 @@ use mockall::automock;
 
 use crate::domains::audit::AuditEventsPage;
 use crate::domains::icons::Icon;
-use crate::domains::plans::Plan;
 use crate::domains::reports::{ReportsPage, StoredReport};
 use crate::domains::scripts::{Script, ScriptsPage};
 use crate::domains::sessions::SessionsPage;
@@ -50,8 +48,8 @@ impl From<TransactorError> for AdminError {
     }
 }
 
-/// Server administration: inspects and manages every user, account,
-/// session and script, whoever owns them, by orchestrating the other
+/// Server administration: inspects and manages every user, session and
+/// script, whoever owns them, by orchestrating the other
 /// domains' services — `admin` has no storage of its own.
 ///
 /// Only admins may reach it: `tools::auth::AuthLayer` refuses every call to
@@ -64,12 +62,13 @@ pub trait AdminService: Send + Sync {
     /// Gathers server-wide counters, for an administration dashboard.
     async fn stats(&self) -> Result<Stats>;
 
-    /// Lists users a page at a time, each with its account's plan,
-    /// filtered and ordered as [`ListUsers`] says.
+    /// Lists users a page at a time, each with its limits, filtered and
+    /// ordered as [`ListUsers`] says.
     async fn list_users(&self, input: ListUsers) -> Result<UsersPage>;
 
-    /// Fetches `input.user_id` with its account, plan and open sessions.
-    /// Fails with [`AdminError::NotFound`] if the user doesn't exist.
+    /// Fetches `input.user_id` with its limits, its open sessions and its
+    /// usage of each quota. Fails with [`AdminError::NotFound`] if the user
+    /// doesn't exist.
     async fn get_user(&self, input: GetUser) -> Result<UserDetails>;
 
     /// Changes `input.user_id`'s role. Fails with
@@ -81,26 +80,14 @@ pub trait AdminService: Send + Sync {
     /// Deletes `input.user_id` and everything it owns on the server, in one
     /// unit of work: its sessions, its scripts (disabled for every user that
     /// had them enabled), its changelog entries, its attribute definitions.
-    /// Never its account, which stays (its size released of what the user
-    /// stored) until [`AdminService::delete_account`] deletes it. Fails with
-    /// [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
+    /// Fails with [`AdminError::FailedPrecondition`] if it's `input.actor_id` itself,
     /// and [`AdminError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUser) -> Result<()>;
 
-    /// Deletes `input.account_id` and everything it holds on the server:
-    /// each of its users, as [`AdminService::delete_user`] deletes one, then
-    /// the account itself, all in one unit of work (a failure partway
-    /// through deletes nothing). Fails with [`AdminError::NotFound`] if the
-    /// account doesn't exist, and [`AdminError::FailedPrecondition`] if
-    /// `input.actor_id` belongs to it.
-    async fn delete_account(&self, input: DeleteAccount) -> Result<()>;
-
-    /// Lists every plan an account can be on.
-    async fn list_plans(&self) -> Result<Vec<Plan>>;
-
-    /// Moves `input.account_id` to the plan `input.plan_id`. Fails with
-    /// [`AdminError::NotFound`] if either doesn't exist.
-    async fn set_account_plan(&self, input: SetAccountPlan) -> Result<()>;
+    /// Replaces every quota of `input.user_id`. Fails with
+    /// [`AdminError::InvalidInput`] if a limit is out of bounds, and
+    /// [`AdminError::NotFound`] if the user doesn't exist.
+    async fn set_user_limits(&self, input: SetUserLimits) -> Result<()>;
 
     /// Closes `input.session_id`. Fails with [`AdminError::NotFound`] if it
     /// doesn't exist.
@@ -154,23 +141,9 @@ pub trait AdminService: Send + Sync {
     /// [`AdminError::NotFound`] if it doesn't exist.
     async fn get_report(&self, input: GetReport) -> Result<StoredReport>;
 
-    /// Lists accounts, oldest first, a page at a time, optionally only
-    /// those on one plan.
-    async fn list_accounts(&self, input: ListAccounts) -> Result<AccountsPage>;
-
-    /// Fetches `input.account_id` with its plan, its users, its sessions
-    /// and its usage of each quota. Fails with [`AdminError::NotFound`] if
-    /// it doesn't exist.
-    async fn get_account(&self, input: GetAccount) -> Result<AccountDetails>;
-
     /// Lists every open session on the server, newest first, a page at a
     /// time, optionally only those whose device name contains a string.
     async fn list_sessions(&self, input: ListSessions) -> Result<SessionsPage>;
-
-    /// Creates the plan `input.id`, or replaces every quota of the existing
-    /// one, returning it. Fails with [`AdminError::InvalidInput`] if a
-    /// field is out of bounds.
-    async fn set_plan(&self, input: SetPlan) -> Result<Plan>;
 
     /// Lists the recorded admin actions, newest first, a page at a time,
     /// matching every filter given. Fails with [`AdminError::InvalidInput`]

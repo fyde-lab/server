@@ -10,7 +10,7 @@ pub mod proto {
 }
 
 use proto::{
-    AccountUsage, GetUsageRequest, GetUsageResponse, PlanLimits,
+    GetUsageRequest, GetUsageResponse, Limits, Usage,
     usage_service_server::{UsageService as UsageServiceTrait, UsageServiceServer},
 };
 
@@ -38,7 +38,7 @@ fn to_status(err: UsageError, action: &str) -> Status {
 }
 
 /// Saturates instead of wrapping: a count above `u32::MAX` can't happen
-/// under any plan, and the proto's `uint32` only has to hold one.
+/// under any `u32` limit, and the proto's `uint32` only has to hold one.
 fn saturating_u32(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -58,13 +58,12 @@ impl UsageServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "get usage"))?;
 
         Ok(Response::new(GetUsageResponse {
-            plan_id: usage.plan.id().to_string(),
-            limits: Some(PlanLimits {
-                max_scripts: usage.plan.max_scripts(),
-                max_sessions: usage.plan.max_sessions(),
-                max_size: usage.plan.max_size(),
+            limits: Some(Limits {
+                max_scripts: usage.limits.max_scripts,
+                max_sessions: usage.limits.max_sessions,
+                max_size: usage.limits.max_size,
             }),
-            usage: Some(AccountUsage {
+            usage: Some(Usage {
                 enabled_scripts: saturating_u32(usage.enabled_scripts),
                 open_sessions: saturating_u32(usage.open_sessions),
                 total_size: usage.total_size,
@@ -112,21 +111,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_the_callers_plan_and_usage() {
+    async fn reports_the_callers_own_limits_and_usage() {
         let (url, database) = start_server().await;
         let user_id = Uuid::now_v7();
-        crate::testing::insert_fixture_account(&database, user_id).await;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, created_at, account_id, role, total_size, language) \
-             VALUES ($1, 'alice', $2, 1700000000, $1, 'user', 42, 'en')",
+            "INSERT INTO users (id, username, opaque_record, created_at, role, total_size, language, \
+             max_scripts, max_sessions, max_size) \
+             VALUES ($1, 'alice', $2, 1700000000, 'user', 42, 'en', 20, 3, 1000)",
         )
         .bind(user_id)
         .bind(vec![1u8, 2, 3])
         .execute(database.pool())
         .await
         .unwrap();
-        sqlx::query("UPDATE accounts SET total_size = 42 WHERE id = $1")
-            .bind(user_id)
+        // Another user's figures are none of alice's.
+        let bob_id = Uuid::now_v7();
+        crate::testing::insert_fixture_user(database.pool(), bob_id).await;
+        crate::testing::insert_fixture_session(database.pool(), Uuid::now_v7(), bob_id).await;
+        sqlx::query("UPDATE users SET total_size = 7 WHERE id = $1")
+            .bind(bob_id)
             .execute(database.pool())
             .await
             .unwrap();
@@ -150,13 +153,12 @@ mod tests {
         assert_eq!(
             response,
             GetUsageResponse {
-                plan_id: "free".to_string(),
-                limits: Some(PlanLimits {
-                    max_scripts: 5,
-                    max_sessions: 1,
-                    max_size: 5 * 1024 * 1024,
+                limits: Some(Limits {
+                    max_scripts: 20,
+                    max_sessions: 3,
+                    max_size: 1000,
                 }),
-                usage: Some(AccountUsage {
+                usage: Some(Usage {
                     enabled_scripts: 0,
                     open_sessions: 1,
                     total_size: 42,

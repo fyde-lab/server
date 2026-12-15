@@ -1,6 +1,5 @@
-//! Deleting a user and everything it holds on the server, never its
-//! account (only `admin::AdminService::delete_account` deletes one). A user
-//! asking for it (`user_deletion.v1`, after proving its password again) is
+//! Deleting a user and everything it holds on the server. A user asking
+//! for it (`user_deletion.v1`, after proving its password again) is
 //! only marked deleted (`users::UsersService::mark_deleted`), which signs it
 //! out everywhere at once; the purge job ([`start_purge_job`]) then erases
 //! each marked user, in one unit of work per user. An admin deleting a user
@@ -65,10 +64,9 @@ pub trait UserDeletionService: Send + Sync {
     /// if the password doesn't check out.
     async fn finish_delete_user(&self, input: FinishDeleteUser) -> Result<()>;
 
-    /// Deletes `input.user_id` and everything it holds, children first, and
-    /// releases its size from its account, in one unit of work (nested in
-    /// the caller's, if any): a failure partway through deletes nothing.
-    /// Never deletes the account, which outlives its users. Fails with
+    /// Deletes `input.user_id` and everything it holds, children first, in
+    /// one unit of work (nested in the caller's, if any): a failure partway
+    /// through deletes nothing. Fails with
     /// [`UserDeletionError::NotFound`] if the user doesn't exist.
     async fn delete_user(&self, input: DeleteUserData) -> Result<()>;
 

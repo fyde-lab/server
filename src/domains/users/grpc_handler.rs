@@ -87,7 +87,7 @@ impl UsersGrpcService {
     /// None of these calls have an authenticated caller with a known
     /// language preference to localize into — registration and login happen
     /// before any session exists, and the two change-password calls don't
-    /// expose the account's stored language through [`UsersService`] — so
+    /// expose the user's stored language through [`UsersService`] — so
     /// every response here is localized as an anonymous, English-speaking
     /// caller.
     fn to_status(&self, err: UsersError) -> Status {
@@ -98,7 +98,7 @@ impl UsersGrpcService {
 
 #[tonic::async_trait]
 impl UsersServiceTrait for UsersGrpcService {
-    /// First step of registering a new account: forwards the client's
+    /// First step of registering a new user: forwards the client's
     /// OPAQUE registration request to the service and returns its
     /// response.
     async fn start_registration(
@@ -125,7 +125,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Second and final step of registering a new account: persists the
+    /// Second and final step of registering a new user: persists the
     /// client's finalized OPAQUE registration record and opens a new
     /// session for it, named from `request.device_name`, failing with
     /// `ALREADY_EXISTS` if the username is already taken.
@@ -194,9 +194,9 @@ impl UsersServiceTrait for UsersGrpcService {
     /// `request.login_id` and opens a new session linked to the
     /// authenticated user, named from `request.device_name`, failing with
     /// `UNAUTHENTICATED` if the credentials are invalid or `login_id` is
-    /// unknown. Answers with `session_limit_reached` instead if the account
-    /// is already at its plan's session limit, and fails with `NOT_FOUND` if
-    /// `request.replace_session_id` isn't one of the account's sessions, and
+    /// unknown. Answers with `session_limit_reached` instead if the user is
+    /// already at its session limit, and fails with `NOT_FOUND` if
+    /// `request.replace_session_id` isn't one of the user's sessions, and
     /// with `PERMISSION_DENIED` if `request.admin_session` is set for a user
     /// that isn't an admin.
     async fn finish_login(
@@ -276,7 +276,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Lists the sessions open on the account behind the session
+    /// Lists the sessions open for the user behind the session
     /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
     /// authenticated this call against, flagging which one that is.
     async fn list_sessions(
@@ -300,7 +300,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Closes one of the sessions of the account behind the session
+    /// Closes one of the sessions of the user behind the session
     /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
     /// authenticated this call against, failing with `NOT_FOUND` if
     /// `request.session_id` isn't one of them.
@@ -330,7 +330,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// First step of changing the password of the account behind the
+    /// First step of changing the password of the user behind the
     /// session [`AuthMiddleware`][crate::tools::auth::AuthMiddleware]
     /// already authenticated this call against: forwards the client's
     /// OPAQUE registration request (derived from the new password) to the
@@ -357,7 +357,7 @@ impl UsersServiceTrait for UsersGrpcService {
                 if let UsersError::Storage(ref msg) = err {
                     tracing::error!(error = %msg, "failed to start change password");
                 }
-                // A session's `user_id` naming no known account is reported
+                // A session's `user_id` naming no known user is reported
                 // the same way as an outright invalid session, rather than
                 // `NotFound`: it shouldn't be distinguishable from a stale
                 // or forged token.
@@ -372,7 +372,7 @@ impl UsersServiceTrait for UsersGrpcService {
 
     /// Second and final step of changing password: persists the client's
     /// finalized OPAQUE registration record and re-encrypted master key in
-    /// place of the account's previous ones, and closes every other session
+    /// place of the user's previous ones, and closes every other session
     /// of the user.
     async fn finish_change_password(
         &self,
@@ -408,7 +408,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Sets up (or regenerates) the recovery key of the account behind the
+    /// Sets up (or regenerates) the recovery key of the user behind the
     /// session [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
     /// authenticated this call against.
     async fn set_recovery_key(
@@ -443,7 +443,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Deletes the recovery key of the account behind the session
+    /// Deletes the recovery key of the user behind the session
     /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
     /// authenticated this call against, if any.
     async fn delete_recovery_key(
@@ -467,7 +467,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Tells whether the account behind the session
+    /// Tells whether the user behind the session
     /// [`AuthMiddleware`][crate::tools::auth::AuthMiddleware] already
     /// authenticated this call against has a recovery key, and since when.
     async fn get_recovery_key_status(
@@ -494,7 +494,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// First step of recovering an account with its recovery key: forwards
+    /// First step of recovering a user with its recovery key: forwards
     /// the proof of the recovery key and the OPAQUE registration request for
     /// the new password to the service, failing with `UNAUTHENTICATED` if the
     /// recovery key doesn't check out.
@@ -529,7 +529,7 @@ impl UsersServiceTrait for UsersGrpcService {
         }
     }
 
-    /// Second and final step of recovering an account: replaces its password
+    /// Second and final step of recovering a user: replaces its password
     /// and opens a new session in place of every one it had, failing with
     /// `UNAUTHENTICATED` if the recovery key doesn't check out.
     async fn finish_recovery(
@@ -572,7 +572,7 @@ fn to_unix_secs(time: std::time::SystemTime) -> i64 {
 }
 
 /// A placeholder [`User`] used only to localize an error response for a
-/// caller this handler has no real account to read the language of.
+/// caller this handler has no real user to read the language of.
 fn anonymous_user() -> User {
     User {
         id: Uuid::nil(),
@@ -583,7 +583,7 @@ fn anonymous_user() -> User {
         language: unic_langid::langid!("en"),
         created_at: std::time::UNIX_EPOCH,
         role: Role::User,
-        account_id: Uuid::nil(),
+        limits: crate::domains::users::DEFAULT_USER_LIMITS,
         deleted_at: None,
     }
 }
@@ -600,11 +600,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::domains::accounts::{
-        AccountsService, DefaultAccountsService, PostgresAccountsStorage,
-    };
     use crate::domains::errors::DefaultErrorsService;
-    use crate::domains::plans::{DefaultPlansService, PlansService, PostgresPlansStorage};
     use crate::domains::sessions::{DefaultSessionsService, FakeSession, PostgresSessionsStorage};
     use crate::domains::users::{DefaultUsersService, PostgresUsersStorage};
     use crate::tools::clock::DefaultClockProvider;
@@ -628,18 +624,6 @@ mod tests {
             Arc::new(DefaultClockProvider),
         ));
 
-        let plans: Arc<dyn PlansService> = Arc::new(DefaultPlansService::new(Arc::new(
-            PostgresPlansStorage::new(pool.clone()),
-        )));
-        let accounts_storage = PostgresAccountsStorage::new(pool.clone());
-        let accounts: Arc<dyn AccountsService> = Arc::new(DefaultAccountsService::new(
-            Arc::new(accounts_storage),
-            plans,
-            uuid_provider.clone(),
-            Arc::new(DefaultClockProvider),
-            Arc::new(PostgresTransactor::new(pool.clone())),
-        ));
-
         let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
         let users_storage = PostgresUsersStorage::new(pool.clone());
         let mut rng = OsRng;
@@ -648,7 +632,6 @@ mod tests {
             Arc::new(users_storage),
             uuid_provider,
             sessions.clone(),
-            accounts,
             Arc::new(DefaultClockProvider),
             opaque,
             errors_service.clone(),
@@ -919,13 +902,13 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::AlreadyExists);
-        // The account created for the rejected registration was rolled back
-        // along with it, leaving only the first user's.
-        let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+        // Nothing of the rejected registration is left: only the first
+        // user's session.
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
             .fetch_one(&*pool)
             .await
             .unwrap();
-        assert_eq!(accounts, 1);
+        assert_eq!(sessions, 1);
     }
 
     #[tokio::test]
@@ -996,8 +979,8 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
-    // The first user ever registered is the admin, on the admin plan (3
-    // sessions); every later one is on the free plan (1 session), which the
+    // The first user ever registered is the admin, with the admin limits (3
+    // sessions); every later one has the default ones (1 session), which the
     // session opened at registration already fills.
 
     #[tokio::test]
@@ -1025,6 +1008,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_follows_the_users_own_session_limit() {
+        let (grpc, pool) = grpc_service().await;
+        create_user(&grpc, "admin", "admin password", "device").await;
+        create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
+        create_user(&grpc, "carol", "carol password", "Carol's laptop").await;
+        // Bob alone is allowed a second session.
+        sqlx::query("UPDATE users SET max_sessions = 2 WHERE username = 'bob'")
+            .execute(&*pool)
+            .await
+            .unwrap();
+
+        let bob = try_opaque_login(&grpc, "bob", "bob password", "Bob's phone")
+            .await
+            .unwrap();
+        let carol = try_opaque_login(&grpc, "carol", "carol password", "Carol's phone")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            bob.result,
+            Some(finish_login_response::Result::Succeeded(_))
+        ));
+        // Carol's limit is still 1, whatever others have open.
+        let reached = session_limit_reached(carol);
+        assert_eq!(reached.max_sessions, 1);
+        assert_eq!(reached.sessions.len(), 1);
+        assert_eq!(reached.sessions[0].device_name, "Carol's laptop");
+        let reached = session_limit_reached(
+            try_opaque_login(&grpc, "bob", "bob password", "Bob's tablet")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(reached.max_sessions, 2);
+        assert_eq!(reached.sessions.len(), 2);
+    }
+
+    #[tokio::test]
     async fn an_admin_session_is_refused_to_a_user_that_isnt_an_admin() {
         let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "admin", "admin password", "device").await;
@@ -1038,9 +1058,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_admin_session_isnt_counted_toward_the_plans_session_limit() {
+    async fn an_admin_session_isnt_counted_toward_the_users_session_limit() {
         let (grpc, _pool) = grpc_service().await;
-        // The admin plan allows 3 sessions: fill them.
+        // The admin limits allow 3 sessions: fill them.
         create_user(&grpc, "admin", "admin password", "device 1").await;
         opaque_login(&grpc, "admin", "admin password", "device 2").await;
         opaque_login(&grpc, "admin", "admin password", "device 3").await;
@@ -1132,7 +1152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_cannot_replace_another_accounts_session() {
+    async fn login_cannot_replace_another_users_session() {
         let (grpc, _pool) = grpc_service().await;
         let admin = create_user(&grpc, "admin", "admin password", "device").await;
         create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
@@ -1224,9 +1244,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_sessions_lists_the_accounts_sessions_and_flags_the_current_one() {
+    async fn list_sessions_lists_the_users_own_sessions_and_flags_the_current_one() {
         let (grpc, _pool) = grpc_service().await;
-        // The first user is the admin, whose plan allows several sessions.
+        // The first user is the admin, whose limits allow several sessions.
         let registration = create_user(&grpc, "alice", "alice password", "Alice's laptop").await;
         let login = opaque_login(&grpc, "alice", "alice password", "Alice's phone").await;
         create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
@@ -1263,7 +1283,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoke_session_closes_one_of_the_accounts_sessions() {
+    async fn revoke_session_closes_one_of_the_users_sessions() {
         let (grpc, _pool) = grpc_service().await;
         let registration = create_user(&grpc, "alice", "alice password", "Alice's laptop").await;
         let login = opaque_login(&grpc, "alice", "alice password", "Alice's phone").await;
@@ -1299,7 +1319,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoke_session_cannot_close_another_accounts_session() {
+    async fn revoke_session_cannot_close_another_users_session() {
         let (grpc, _pool) = grpc_service().await;
         let admin = create_user(&grpc, "admin", "admin password", "device").await;
         let bob = create_user(&grpc, "bob", "bob password", "Bob's laptop").await;
@@ -1570,7 +1590,7 @@ mod tests {
 
     const RECOVERY_AUTH_KEY: [u8; 32] = [7; 32];
 
-    /// Sets up a recovery key for the account behind `token`, whose auth key
+    /// Sets up a recovery key for the user behind `token`, whose auth key
     /// is [`RECOVERY_AUTH_KEY`].
     async fn set_recovery_key(grpc: &UsersGrpcService, token: &str) {
         let request = authenticated(
@@ -1585,7 +1605,7 @@ mod tests {
         grpc.set_recovery_key(request).await.unwrap();
     }
 
-    /// Drives a full recovery of `username`'s account with `recovery_auth_key`
+    /// Drives a full recovery of `username` with `recovery_auth_key`
     /// against `grpc`, setting `new_password`.
     async fn try_recover(
         grpc: &UsersGrpcService,
@@ -1675,7 +1695,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
-        // The free plan allows a single session, so the new password's login
+        // The default limits allow a single session, so the new password's login
         // replaces the one recovery opened.
         let response = try_opaque_login_replacing(
             &grpc,
@@ -1715,7 +1735,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_rejects_an_account_without_a_recovery_key() {
+    async fn recovery_rejects_a_user_without_a_recovery_key() {
         let (grpc, _pool) = grpc_service().await;
         create_user(&grpc, "alice", "password", "device").await;
 

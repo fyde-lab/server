@@ -110,7 +110,7 @@ impl AuditTarget {
             .unwrap_or_default()
     }
 
-    /// Names what the call targets (a user, script, plan... id).
+    /// Names what the call targets (a user, script, client... id).
     pub fn set(&self, target: &str) {
         if let Ok(mut slot) = self.0.lock() {
             *slot = Some(target.to_string());
@@ -122,7 +122,7 @@ impl AuditTarget {
     }
 }
 
-/// Names what an admin call targets (a user, script, plan... id) for its
+/// Names what an admin call targets (a user, script, client... id) for its
 /// audit event. A no-op outside an admin call.
 pub fn audit_target<T>(request: &tonic::Request<T>, target: &str) {
     AuditTarget::of(request).set(target);

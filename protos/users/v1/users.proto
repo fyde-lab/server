@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package users.v1;
 
-// Manages storage and authentication of user accounts using the OPAQUE
+// Manages storage and authentication of users using the OPAQUE
 // asymmetric password-authenticated key exchange protocol (RFC 9807). The
 // server never receives a plaintext password or anything equivalent to it
 // (like a traditional password hash): every `opaque_*` field below is an
@@ -13,7 +13,7 @@ package users.v1;
 // RPCs, because OPAQUE requires a response from the other party before the
 // final message can be computed.
 service UsersService {
-  // First step of registering a new account: the client sends an OPAQUE
+  // First step of registering a new user: the client sends an OPAQUE
   // registration request derived from the chosen password via an oblivious
   // PRF, and the server responds with a registration response. Stateless on
   // the server — nothing is persisted or correlated between this call and
@@ -43,10 +43,10 @@ service UsersService {
   // if the credentials are invalid or `login_id` is unknown (e.g. already
   // used, or `StartLogin` was never called).
   //
-  // Each account's plan bounds how many sessions it may have open at once.
-  // If the credentials check out but the account is already at that limit,
-  // no session is opened and the response carries `session_limit_reached`
-  // instead, listing the account's open sessions. To log in anyway, the
+  // Each user's quotas bound how many sessions it may have open at once.
+  // If the credentials check out but the user is already at that limit, no
+  // session is opened and the response carries `session_limit_reached`
+  // instead, listing the user's open sessions. To log in anyway, the
   // client picks one of them and runs the whole login again (`StartLogin`
   // then `FinishLogin`, since `login_id` is single-use) with
   // `replace_session_id` set to it: the server closes that session and opens
@@ -58,31 +58,30 @@ service UsersService {
   // doesn't match an active session.
   rpc Logout(LogoutRequest) returns (LogoutResponse);
 
-  // Lists every session open on the account behind the current session
+  // Lists every session open for the user behind the current session
   // (identified by the bearer token carried in the call's `authorization`
-  // metadata), across all of its users, oldest first — the same sessions
-  // its plan's session limit counts, and that `session_limit_reached`
-  // lists at login.
+  // metadata), oldest first — the same sessions its session limit counts,
+  // and that `session_limit_reached` lists at login.
   rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
 
   // Closes one of the sessions `ListSessions` lists, logging its device out:
   // it finds out on its next call (UNAUTHENTICATED). Fails with NOT_FOUND if
-  // `session_id` doesn't name an open session of the caller's account.
+  // `session_id` doesn't name an open session of the caller.
   // Naming the current session itself closes it like `Logout` does.
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
 
-  // First step of changing the password of the account behind the current
-  // session: like StartRegistration, but for an account that already
-  // exists. The client sends an OPAQUE registration request derived from
-  // the new password, and the server responds with a registration
-  // response. Requires an active session, identified by the bearer token
-  // carried in the call's `authorization` metadata — the account to change
-  // is derived from that session, not from a username field.
+  // First step of changing the password of the user behind the current
+  // session: like StartRegistration, but for a user that already exists.
+  // The client sends an OPAQUE registration request derived from the new
+  // password, and the server responds with a registration response.
+  // Requires an active session, identified by the bearer token carried in
+  // the call's `authorization` metadata — the user to change is derived
+  // from that session, not from a username field.
   rpc StartChangePassword(StartChangePasswordRequest) returns (StartChangePasswordResponse);
 
   // Second and final step of changing password: the client sends the
   // OPAQUE registration record derived from the new password, which the
-  // server persists in place of the account's previous record, alongside
+  // server persists in place of the user's previous record, alongside
   // the master key re-encrypted client-side under a key derived from the
   // new password's OPAQUE export key. Requires an active session, same as
   // StartChangePassword, and a non-empty `encrypted_master_key`
@@ -90,12 +89,11 @@ service UsersService {
   // the same step: only the calling device stays signed in.
   rpc FinishChangePassword(FinishChangePasswordRequest) returns (FinishChangePasswordResponse);
 
-  // Sets up the recovery key of the account behind the current session
+  // Sets up the recovery key of the user behind the current session
   // (identified by the bearer token carried in the call's `authorization`
   // metadata). A user has at most one: setting one replaces (regenerates)
-  // the previous one, which stops working. It keeps the account
-  // recoverable if its password is forgotten, so the account stays
-  // recoverable if its password is forgotten. The recovery key itself is a
+  // the previous one, which stops working. It keeps the user recoverable
+  // if its password is forgotten. The recovery key itself is a
   // BIP39 mnemonic generated and shown to the user client-side, which never
   // reaches the server: the client derives two independent keys from it, and
   // sends only `recovery_auth_key`, proving knowledge of the mnemonic at
@@ -103,16 +101,16 @@ service UsersService {
   // encrypted under the other one.
   rpc SetRecoveryKey(SetRecoveryKeyRequest) returns (SetRecoveryKeyResponse);
 
-  // Deletes the recovery key of the account behind the current session, if
-  // any: the account can no longer be recovered with it. A no-op if none is
+  // Deletes the recovery key of the user behind the current session, if
+  // any: the user can no longer be recovered with it. A no-op if none is
   // set up.
   rpc DeleteRecoveryKey(DeleteRecoveryKeyRequest) returns (DeleteRecoveryKeyResponse);
 
-  // Tells whether the account behind the current session has a recovery key
+  // Tells whether the user behind the current session has a recovery key
   // set up, and since when.
   rpc GetRecoveryKeyStatus(GetRecoveryKeyStatusRequest) returns (GetRecoveryKeyStatusResponse);
 
-  // First step of recovering an account whose password is forgotten, with
+  // First step of recovering a user whose password is forgotten, with
   // its recovery key (see `SetRecoveryKey`) and no session: the client
   // proves knowledge of the recovery key with `recovery_auth_key`, and sends
   // an OPAQUE registration request derived from the new password, like
@@ -124,7 +122,7 @@ service UsersService {
   // doesn't match it.
   rpc StartRecovery(StartRecoveryRequest) returns (StartRecoveryResponse);
 
-  // Second and final step of recovering an account: checks
+  // Second and final step of recovering a user: checks
   // `recovery_auth_key` again, then, atomically, persists the OPAQUE
   // registration record derived from the new password and the master key
   // re-encrypted under it in place of the previous ones, closes every
@@ -135,9 +133,8 @@ service UsersService {
   rpc FinishRecovery(FinishRecoveryRequest) returns (FinishRecoveryResponse);
 }
 
-// A user account's privilege level. The very first account ever
-// registered on a server is promoted to ROLE_ADMIN; every account after
-// that defaults to ROLE_USER.
+// A user's privilege level. A newly registered user is ROLE_USER, unless
+// it's the one the server's operator named as its admin.
 enum Role {
   ROLE_UNSPECIFIED = 0;
   ROLE_USER = 1;
@@ -158,8 +155,8 @@ message StartRegistrationResponse {
 message FinishRegistrationRequest {
   string username = 1;
   // Serialized OPAQUE `RegistrationUpload` message, which the server turns
-  // into the registration record it persists for this account in place of
-  // a password hash.
+  // into the registration record it persists for this user in place of a
+  // password hash.
   bytes opaque_upload = 2;
   // Human-readable name of the device opening the session (e.g. "Pierre's
   // iPhone"), chosen by the SDK/caller.
@@ -197,13 +194,13 @@ message FinishLoginRequest {
   // Human-readable name of the device opening the session, chosen by the
   // SDK/caller.
   string device_name = 3;
-  // Optional. The `id` of one of the account's open sessions (as listed by
-  // a previous `session_limit_reached` response) to close in favor of the
-  // new one. Fails with NOT_FOUND if it doesn't name an open session of the
-  // authenticated account. Leave empty for a regular login.
+  // Optional. The `id` of one of the user's open sessions (as listed by a
+  // previous `session_limit_reached` response) to close in favor of the new
+  // one. Fails with NOT_FOUND if it doesn't name an open session of the
+  // authenticated user. Leave empty for a regular login.
   string replace_session_id = 4;
   // Opens an admin session: one used for administration (e.g. by an admin
-  // panel), which doesn't count toward the account's plan session limit,
+  // panel), which doesn't count toward the user's session limit,
   // so it's never refused with `session_limit_reached`. Fails with
   // PERMISSION_DENIED, opening nothing, unless the user has the ROLE_ADMIN
   // role. The session is closed when its user stops being an admin; like a
@@ -223,8 +220,8 @@ message FinishRegistrationResponse {
   // persisted, by unwrapping this under the export key its own OPAQUE
   // login exchange produces.
   bytes encrypted_master_key = 2;
-  // The newly created account's role. Always ROLE_ADMIN for the very
-  // first account ever registered on the server, ROLE_USER otherwise.
+  // The newly registered user's role: ROLE_ADMIN only for the user the
+  // server's operator named as its admin, ROLE_USER otherwise.
   Role role = 3;
   // Canonical string form of the UUID of the session just opened, like
   // `LoginSucceeded.session_id`.
@@ -235,8 +232,8 @@ message FinishLoginResponse {
   oneof result {
     // The credentials checked out and a new session was opened.
     LoginSucceeded succeeded = 1;
-    // The credentials checked out, but the account already has as many
-    // open sessions as its plan allows: no session was opened (and none was
+    // The credentials checked out, but the user already has as many open
+    // sessions as its quotas allow: no session was opened (and none was
     // closed, even if `replace_session_id` was set).
     SessionLimitReached session_limit_reached = 2;
   }
@@ -254,7 +251,7 @@ message LoginSucceeded {
   // persisted, by unwrapping this under the export key its own OPAQUE
   // login exchange produces.
   bytes encrypted_master_key = 2;
-  // The authenticated account's role.
+  // The authenticated user's role.
   Role role = 3;
   // Canonical string form of the UUID of the user who logged in.
   string user_id = 4;
@@ -264,17 +261,17 @@ message LoginSucceeded {
 }
 
 message SessionLimitReached {
-  // The most sessions the account's plan allows it to have open at once.
+  // The most sessions the user's quotas allow it to have open at once.
   uint32 max_sessions = 1;
-  // Every session the account currently has open that counts toward the
+  // Every session the user currently has open that counts toward the
   // limit (admin sessions don't), oldest first. Pass one's `id` as
   // `FinishLoginRequest.replace_session_id` to close it in favor of the new
   // one.
   repeated SessionInfo sessions = 2;
 }
 
-// A session (a device logged into an account), as listed to the account's
-// own user. Never carries the session's token.
+// A session (a device a user is logged in on), as listed to that user.
+// Never carries the session's token.
 message SessionInfo {
   string id = 1;
   // Human-readable name of the device, as given when the session was opened.
@@ -283,7 +280,7 @@ message SessionInfo {
   int64 created_at = 3;
   // Whether this is an admin session (see
   // `FinishLoginRequest.admin_session`), which doesn't count toward the
-  // account's plan session limit.
+  // user's session limit.
   bool admin = 4;
 }
 
@@ -294,7 +291,7 @@ message LogoutResponse {}
 message ListSessionsRequest {}
 
 message ListSessionsResponse {
-  // Every session open on the caller's account, oldest first, the current
+  // Every session open for the caller, oldest first, the current
   // one included.
   repeated SessionInfo sessions = 1;
   // The `id` of the session the call was made from, among `sessions`.
@@ -321,7 +318,7 @@ message StartChangePasswordResponse {
 
 message FinishChangePasswordRequest {
   // Serialized OPAQUE `RegistrationUpload` message, which the server turns
-  // into the registration record it persists in place of the account's
+  // into the registration record it persists in place of the user's
   // previous one.
   bytes opaque_upload = 1;
   // The user's master key, re-encrypted client-side under a key derived
@@ -353,7 +350,7 @@ message DeleteRecoveryKeyResponse {}
 message GetRecoveryKeyStatusRequest {}
 
 message GetRecoveryKeyStatusResponse {
-  // Whether the account has a recovery key set up.
+  // Whether the user has a recovery key set up.
   bool configured = 1;
   // Unix timestamp, in seconds, of when the current recovery key was set
   // up. 0 when `configured` is false.
@@ -382,7 +379,7 @@ message FinishRecoveryRequest {
   // The key derived from the recovery key, as sent to `StartRecovery`.
   bytes recovery_auth_key = 2;
   // Serialized OPAQUE `RegistrationUpload` message, which the server turns
-  // into the registration record it persists in place of the account's
+  // into the registration record it persists in place of the user's
   // previous one.
   bytes opaque_upload = 3;
   // The user's master key, re-encrypted client-side under a key derived
@@ -398,7 +395,7 @@ message FinishRecoveryResponse {
   // Opaque session token for the newly opened session, like
   // `LoginSucceeded.session_token`.
   string session_token = 1;
-  // The recovered account's role.
+  // The recovered user's role.
   Role role = 2;
   // Canonical string form of the UUID of the session just opened, like
   // `LoginSucceeded.session_id`.

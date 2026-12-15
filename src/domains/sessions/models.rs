@@ -2,7 +2,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
-/// A device's authenticated connection to a user account, identified by an
+/// A device's authenticated connection to a user, identified by an
 /// opaque `token` the device presents on subsequent requests in place of
 /// its username/password.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +17,8 @@ pub struct Session {
     pub(super) token: String,
     pub(super) created_at: SystemTime,
     /// Whether this is an admin session: opened by an admin for
-    /// administration, it doesn't count toward the account's plan session
-    /// limit, and is closed when its user stops being an admin.
+    /// administration, it doesn't count toward its user's session limit,
+    /// and is closed when its user stops being an admin.
     pub(super) admin: bool,
 }
 
@@ -58,16 +58,8 @@ pub struct NewSession {
     pub admin: bool,
 }
 
-/// Input to [`super::SessionsService::list_my_account`]. Not validated:
-/// `user_id` is never client-supplied, only ever the authenticated caller's
-/// (e.g. the user `users::finish_login` just authenticated).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListMyAccountSessions {
-    pub user_id: Uuid,
-}
-
 /// Input to [`super::SessionsService::revoke_by_id`]. Not validated here:
-/// callers check `session_id` belongs to the right account first (see
+/// callers check `session_id` belongs to the right user first (see
 /// `users::finish_login`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeSessionById {
@@ -75,8 +67,9 @@ pub struct RevokeSessionById {
 }
 
 /// Input to [`super::SessionsService::list_by_user`]. Not validated here:
-/// only reachable through `admin::AdminService`, which parses `user_id`
-/// from its request.
+/// `user_id` is either the authenticated caller's (e.g. the user
+/// `users::finish_login` just authenticated) or parsed from its request by
+/// `admin::AdminService`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListUserSessions {
     pub user_id: Uuid,
@@ -103,14 +96,6 @@ pub struct DeleteUserSessions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokeAdminSessions {
     pub user_id: Uuid,
-}
-
-/// Input to [`super::SessionsService::list_by_account`]. Not validated
-/// here: only reachable through `admin::AdminService::get_account`, which
-/// parses `account_id` from its request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListAccountSessions {
-    pub account_id: Uuid,
 }
 
 /// Input to [`super::SessionsService::list`]. Not validated here: only

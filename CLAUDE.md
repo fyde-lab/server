@@ -26,9 +26,9 @@ task lint-protos            # = cd protos && buf lint
   then back at `master`.
 - Runtime env: `DATABASE_URL` (default `postgres://postgres@127.0.0.1:5432/fyde`, created if
   missing; migrations in `migrations/` apply on connect), `RUST_LOG` (default `info`),
-  `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the account registering this username
-  is made an admin, on the admin plan; unset, no new account is: registration is open, so
-  "first account is admin" would hand a fresh deployment to whoever registers first — that
+  `LOG_FORMAT` (`text`|`json`), `FYDE_ADMIN_USERNAME` (the user registering this username
+  is made an admin, with `ADMIN_USER_LIMITS`; unset, no new user is: registration is open, so
+  "first user is admin" would hand a fresh deployment to whoever registers first — that
   mode, `AdminBootstrap::FirstUser`, is only for `spawn_test_server`), `FYDE_MCP_ADDR`
   (admin MCP server's address, default `0.0.0.0:40052`, `off` disables it). An invalid
   `RUST_LOG`/`LOG_FORMAT`/`FYDE_MCP_ADDR` fails startup.
@@ -61,14 +61,16 @@ live in `src/domains/<name>/`:
 - `storage_postgres.rs` — `*Storage` trait + Postgres impl: SQL and row mapping only.
 - `grpc_handler.rs` — proto ↔ domain translation and `server(Arc<dyn Service>)`, nothing else.
 
-Not every domain has every layer: `sessions`, `accounts`, `plans`, `audit`, `stats` have no
-gRPC handler (in-process only); `admin` and `usage` have no storage (they orchestrate other domains'
+Not every domain has every layer: `sessions`, `audit`, `stats` have no gRPC handler
+(in-process only); `admin` and `usage` have no storage (they orchestrate other domains'
 services); `status` is the gRPC health service; `errors` turns `validator` errors and
 domain errors into localized, sanitized gRPC statuses. If you find a business decision in a
 handler or storage file, move it to `service.rs`.
 
-Schema: only via new files in `migrations/` (never in storage code). Native Postgres types:
-`UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; Postgres won't decode
+Schema: only via new files in `migrations/` (never in storage code). `0001_init.sql` creates
+the whole schema at once (the history before it was squashed, existing databases dropped);
+add each later change as the next numbered file, never by editing an applied one. Native
+Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; Postgres won't decode
 `INTEGER` into `i64`), `BOOLEAN`, timestamps as Unix seconds in `BIGINT`. `$1` placeholders.
 
 ### Transactions (`src/tools/transactor/`)
@@ -114,7 +116,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   NULL`). Rows are hard-deleted only with their user (`delete_all_for_user`, the last child
   `user_deletion` erases).
   Admin sessions (`sessions.admin`, opened by `FinishLogin` with `admin_session`, admins only)
-  don't count toward the plan's session limit nor `usage`, and `SetUserRole` closes them when it
+  don't count toward the user's session limit nor `usage`, and `SetUserRole` closes them when it
   demotes an admin. No session expires, admin or not: it lasts until logout or revocation.
 - **users / password change** — `FinishChangePassword` replaces the OPAQUE record + master
   key (required, non-empty) and closes every other session of the user, in one unit of work;
@@ -122,11 +124,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   client-side, not proven to the server.
 - **user_deletion** (`user_deletion.v1.UserDeletionService`) — no storage: erases a
   user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
-  entries, the user row with its OPAQUE record, master and recovery keys, its size released from
-  its account), in one unit of work per user. **Never its account**: a
-  user may only delete itself, accounts are managed by admins (`admin`'s `DeleteAccount`), so the
-  account outlives it (still naming it as `principal_user_id`). A user deleting itself
-  (`StartDeleteUser`/`FinishDeleteUser`) first proves its password again with
+  entries, the user row with its OPAQUE record, master and recovery keys and limits), in one
+  unit of work per user. A user may only delete itself; admins delete others. A user deleting
+  itself (`StartDeleteUser`/`FinishDeleteUser`) first proves its password again with
   `users`' password check (an OPAQUE login exchange for the session's user whose `login_id` can
   never finish a login, nor another user's check), and is then **only marked deleted**
   (`users.deleted_at`, `users::mark_deleted`), every session it had revoked in the same unit of
@@ -138,33 +138,38 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   `PURGE_BATCH` at a time; one that fails is logged and skipped for the rest of the pass (left
   out of its next listings, so it never holds back the others), and stays marked for the next
   pass. Until then the username stays taken. `admin`'s `DeleteUser` erases at once
-  (`delete_user`, its account kept too). A wrong password is `PERMISSION_DENIED`, never
+  (`delete_user`). A wrong password is `PERMISSION_DENIED`, never
   `UNAUTHENTICATED` (clients read that as a dead session); an admin can't delete itself, nor change a marked user's role, so
   the purge never erases an admin (both `FAILED_PRECONDITION`). Reports are kept: never linked
   to a user.
-- **accounts / plans** — every user belongs to an account; registration creates account +
-  user + session in one transaction. Plans (`free`, `basic`, `admin`) are seeded; admins create
-  or replace plans with `SetPlan` (`max_users` must be 1). Quotas are enforced in `service.rs` inside the caller's unit of work: size
-  (`changelog::record` → `users::add_to_total_size` → `accounts::reserve_size`), enabled
-  scripts (`scripts::enable`), open sessions (`users::finish_login` returns
-  `SessionLimitReached` as a normal response; the client retries with `replace_session_id`).
-  `max_users` is not enforced.
+- **users / quotas** — the server knows no account, plan nor role beyond the admin flag
+  (`users.role`): those live in the admin panel's own database, which pushes a user's quotas
+  here with `admin.v1`'s `SetUserLimits` (`AdminService::set_user_limits` →
+  `users::set_limits`). Each user carries its own `UserLimits` (`users.max_scripts`,
+  `max_sessions`, `max_size`), counting only what it alone has. Registration creates user +
+  session in one transaction, with `DEFAULT_USER_LIMITS` (5 scripts, 1 session, 5 MiB — also
+  the columns' defaults), or `ADMIN_USER_LIMITS` (200 scripts, 3 sessions, 10 GiB) for the
+  admin `AdminBootstrap` names. Quotas are enforced in `service.rs` inside the caller's unit
+  of work: size (`changelog::record` → `users::add_to_total_size`, `QuotaExceeded` →
+  `RESOURCE_EXHAUSTED` past `max_size`; `prune` releases it with `remove_from_total_size`),
+  enabled scripts (`scripts::enable` counts the user's own against `max_scripts`), open
+  sessions (`users::finish_login`/`replace_session_id` count the user's own non-admin ones
+  and return `SessionLimitReached`, carrying the user's `max_sessions`, as a normal response;
+  the client retries with `replace_session_id`). A lowered limit keeps what the user already
+  has and only refuses further writes.
 - **admin** (`admin.v1.AdminService`) and **clients** (`clients.v1.ClientsService`) are
   admin-only. Access is enforced once in `tools::auth` for every path under
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
-  itself, nor delete the account it belongs to.
-  `DeleteAccount` (`AdminService::delete_account`) erases an account at once: in one unit of
-  work, it lists the account's users a page at a time (`users::list` filtered on the account,
-  always from offset 0, each page erased before the next) and erases each through
-  `user_deletion::delete_user` (nested, savepoints), then deletes the account row
-  (`accounts::delete`, which refuses an account that still has users).
+  itself.
   Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
   enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
   them through the `scripts`/`icons` services, after validating every field in
   `admin/models.rs` (`ScriptContent`). An admin updates any script, whoever owns it.
-  `admin` lists users (filters on role/plan, sorts), scripts (owner/type/visibility/name),
-  accounts and every session server-wide, and reads one account with its usage.
+  `admin` lists users (with their limits; filters on role/username, sorts), scripts
+  (owner/type/visibility/name) and every session server-wide, reads one user with its
+  sessions and usage (`GetUser`: `enabled_scripts`, `open_sessions`), and sets a user's
+  limits (`SetUserLimits`).
 - **audit** — the admin audit trail (`audit_events`), listed by `ListAuditEvents`. Recorded by
   the transports once a call is answered, never by a handler: `tools::auth`'s middleware for
   every call under `ADMIN_PATH_PREFIXES` made with a session (refused ones included, with their
@@ -177,7 +182,7 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   today has one), listed by `GetStatsHistory`.
 - **No attributes domain** — the server holds no attribute definitions (nor values): the
   defaults are compiled into `fyde-sdk`, and each user's own travel as client-encrypted
-  changelog entries. Migration `0030` dropped the former `attributes` table.
+  changelog entries.
 - **changelog** — blind relay of client-encrypted entries; there is no documents domain here.
   Scoped per user: `consume_since` takes the session's user (never caller-supplied) and
   streams only that user's entries, from history (`list_since` filters on `user_id`) and the
@@ -225,8 +230,9 @@ Schema: only via new files in `migrations/` (never in storage code). Native Post
   otherwise. Any `Origin` header is refused (no browser use); `Host` isn't checked (the
   bearer token is the guard). Domain failures are tool errors (`isError`, message shown
   to the model); storage faults are logged and answered generically.
-- **usage** — reads each figure from its owning domain; the user always comes from the
-  session, never the request.
+- **usage** (`usage.v1.UsageService`) — `GetUsage` reports the caller's own limits and what
+  it uses of each (enabled scripts, non-admin open sessions, total size), reading each figure
+  from its owning domain; the user always comes from the session, never the request.
 
 ## Rules
 

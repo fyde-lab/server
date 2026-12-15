@@ -13,7 +13,6 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tower_http::trace::TraceLayer;
 
-use domains::accounts::{self, DefaultAccountsService, PostgresAccountsStorage};
 use domains::admin::{self, DefaultAdminService};
 use domains::audit::{self, DefaultAuditService, PostgresAuditStorage};
 use domains::changelog::{
@@ -23,7 +22,6 @@ use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
 use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
 use domains::mcp;
-use domains::plans::{self, DefaultPlansService, PostgresPlansStorage};
 use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
 use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
@@ -127,20 +125,6 @@ pub(crate) async fn serve_with_limits(
             clock_provider.clone(),
         ));
 
-    let plans_storage = PostgresPlansStorage::new(pool.clone());
-    let plans_service: Arc<dyn plans::PlansService> =
-        Arc::new(DefaultPlansService::new(Arc::new(plans_storage)));
-
-    let accounts_storage = PostgresAccountsStorage::new(pool.clone());
-    let accounts_service: Arc<dyn accounts::AccountsService> =
-        Arc::new(DefaultAccountsService::new(
-            Arc::new(accounts_storage),
-            plans_service.clone(),
-            uuid_provider.clone(),
-            clock_provider.clone(),
-            transactor.clone(),
-        ));
-
     let errors_service: Arc<dyn ErrorsService> = Arc::new(DefaultErrorsService::new());
 
     let users_storage = PostgresUsersStorage::new(pool.clone());
@@ -148,7 +132,6 @@ pub(crate) async fn serve_with_limits(
         Arc::new(users_storage),
         uuid_provider.clone(),
         sessions_service.clone(),
-        accounts_service.clone(),
         clock_provider.clone(),
         opaque,
         errors_service.clone(),
@@ -201,7 +184,6 @@ pub(crate) async fn serve_with_limits(
     let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
         Arc::new(scripts_storage),
         users_service.clone(),
-        accounts_service.clone(),
         icons_service.clone(),
         uuid_provider,
         clock_provider,
@@ -210,7 +192,6 @@ pub(crate) async fn serve_with_limits(
 
     let usage_service: Arc<dyn usage::UsageService> = Arc::new(DefaultUsageService::new(
         users_service.clone(),
-        accounts_service.clone(),
         sessions_service.clone(),
         scripts_service.clone(),
     ));
@@ -218,7 +199,6 @@ pub(crate) async fn serve_with_limits(
     let user_deletion_service: Arc<dyn user_deletion::UserDeletionService> =
         Arc::new(DefaultUserDeletionService::new(
             users_service.clone(),
-            accounts_service.clone(),
             sessions_service.clone(),
             scripts_service.clone(),
             changelog_service.clone(),
@@ -231,8 +211,6 @@ pub(crate) async fn serve_with_limits(
 
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),
-        accounts_service,
-        plans_service,
         sessions_service.clone(),
         scripts_service.clone(),
         icons_service.clone(),
@@ -373,12 +351,12 @@ pub async fn run(
     }
     let admin_bootstrap = match admin_username {
         Some(username) => {
-            tracing::info!(%username, "the account registering this username will be an admin");
+            tracing::info!(%username, "the user registering this username will be an admin");
             users::AdminBootstrap::Username(username)
         }
         None => {
             tracing::warn!(
-                "FYDE_ADMIN_USERNAME isn't set: no newly registered account will be an admin"
+                "FYDE_ADMIN_USERNAME isn't set: no newly registered user will be an admin"
             );
             users::AdminBootstrap::Nobody
         }
@@ -477,7 +455,7 @@ pub fn spawn_test_server() -> TestServer {
 
             tokio::select! {
                 // Each test server is a fresh, private database, so the
-                // first account the test registers is its admin, as the
+                // first user the test registers is its admin, as the
                 // end-to-end suites expect.
                 result = serve(
                     listener,
