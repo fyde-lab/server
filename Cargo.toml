@@ -30,7 +30,7 @@ tonic-health = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-types = "0.14.6"
 tower = { version = "0.5.3", features = ["limit"] }
-tower-http = { version = "0.6.11", features = ["timeout", "trace"] }
+tower-http = { version = "0.7.1", features = ["timeout", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 unic-langid = { version = "0.9.6", features = ["macros"] }
