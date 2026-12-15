@@ -10,8 +10,6 @@ pub struct Stats {
     pub user_count: u64,
     pub admin_count: u64,
     pub open_session_count: u64,
-    pub script_count: u64,
-    pub public_script_count: u64,
     pub changelog_entry_count: u64,
     /// Total size, in bytes, of everything stored by every user.
     pub total_size: u64,

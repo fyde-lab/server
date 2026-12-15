@@ -10,11 +10,6 @@ async-trait = "0.1.92"
 http = "1.5.0"
 opaque-ke = { version = "4.0.1", features = ["argon2"] }
 prost = "0.14.4"
-# Reads scripts and icons from the script store (`tools::store`), over
-# rustls on `ring` (installed by `HttpStoreClient::new`): no default
-# features, which would bring `aws-lc-rs` (banned in deny.toml).
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rand = { version = "0.8.5", features = ["getrandom"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -40,7 +35,6 @@ validator = { version = "0.20.0", features = ["derive"] }
 rmcp = { version = "3.11.0", features = ["server", "macros", "transport-streamable-http-server", "schemars"] }
 schemars = "1"
 axum = "0.8.9"
-base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [build-dependencies]
@@ -50,10 +44,10 @@ tonic-prost-build = "0.14.6"
 anyhow = "1.0.104"
 # Only used by the `tests/` end-to-end suite (see `tests/common/mod.rs`),
 # which drives a real server started by `spawn_test_server` through the
-# real client SDK. Tracked at the sdk repo's remote `master`, pinned to a
+# real client SDK. Tracked at the sdk repo's `scripts-from-store` branch (back to `master` once it lands), pinned to a
 # commit in Cargo.lock (`cargo update -p fyde-sdk` to bump it), and built
 # against this repo's own `protos/` (see `.cargo/config.toml`).
-fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "master" }
+fyde-sdk = { git = "https://github.com/fyde-lab/sdk.git", branch = "scripts-from-store" }
 lopdf = "0.39"
 mockall = "0.15.0"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

@@ -2,13 +2,13 @@ syntax = "proto3";
 
 package admin.v1;
 
-// Server administration: inspecting and managing every user, session and
-// script on the server, regardless of who owns it. The server knows
-// nothing of accounts or plans: those are the admin panel's (which sets
-// each user's quotas with SetUserLimits).
+// Server administration: inspecting and managing every user and session on
+// the server, regardless of who owns it. The server knows nothing of
+// accounts or plans: those are the admin panel's (which sets each user's
+// quotas with SetUserLimits). Nor of scripts: they are published, reviewed
+// and served by the script store (fyde-lab/store), administered there.
 //
-// Kept apart from the public services (`users.v1`, `scripts.v1`,
-// `changelog.v1`) on purpose: every RPC here requires an active session,
+// Kept apart from the public services (`users.v1`, `changelog.v1`) on purpose: every RPC here requires an active session,
 // identified by the bearer token carried in the call's `authorization`
 // metadata, whose user has the ROLE_ADMIN role. A call from any other
 // session fails with PERMISSION_DENIED before reaching its handler, and a
@@ -36,15 +36,14 @@ service AdminService {
   // out).
   rpc SetUserRole(SetUserRoleRequest) returns (SetUserRoleResponse);
 
-  // Deletes a user and everything it owns on the server: its sessions, its
-  // changelog entries, its scripts (disabled for every user that had them
-  // enabled), all in one transaction. Fails with NOT_FOUND if the user
+  // Deletes a user and everything it owns on the server: its sessions and
+  // its changelog entries, all in one transaction. Fails with NOT_FOUND if the user
   // doesn't exist, and FAILED_PRECONDITION when targeting the calling admin
   // itself.
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserResponse);
 
   // Replaces a user's quotas. They apply immediately; what the user already
-  // stores (or has enabled, or open) is kept even if it's over them, which
+  // stores (or has open) is kept even if it's over them, which
   // then only block further writes. A user registers with the server's
   // default quotas (an admin bootstrapped by `FYDE_ADMIN_USERNAME` with the
   // admin ones) until this sets others. Fails with NOT_FOUND if the user
@@ -59,40 +58,6 @@ service AdminService {
   // with NOT_FOUND if the user doesn't exist.
   rpc RevokeUserSessions(RevokeUserSessionsRequest) returns (RevokeUserSessionsResponse);
 
-  // Lists the scripts the script store serves (fyde-lab/store, every one
-  // approved and public), most recently updated first. Owners live in the
-  // store: `Script.owner_user_id` is empty, and filtering on an owner lists
-  // nothing.
-  rpc ListScripts(ListScriptsRequest) returns (ListScriptsResponse);
-
-  // Deprecated: scripts are published and reviewed in the script store.
-  // Fails with INVALID_ARGUMENT if the request is malformed, and
-  // FAILED_PRECONDITION otherwise.
-  rpc SetScriptVisibility(SetScriptVisibilityRequest) returns (SetScriptVisibilityResponse) {
-    option deprecated = true;
-  }
-
-  // Deprecated, like SetScriptVisibility.
-  rpc DeleteScript(DeleteScriptRequest) returns (DeleteScriptResponse) {
-    option deprecated = true;
-  }
-
-  // Deprecated, like SetScriptVisibility.
-  rpc CreateScript(CreateScriptRequest) returns (CreateScriptResponse) {
-    option deprecated = true;
-  }
-
-  // Deprecated, like SetScriptVisibility.
-  rpc UpdateScript(UpdateScriptRequest) returns (UpdateScriptResponse) {
-    option deprecated = true;
-  }
-
-  // Deprecated, like SetScriptVisibility: icons are created in the script
-  // store too.
-  rpc CreateIcon(CreateIconRequest) returns (CreateIconResponse) {
-    option deprecated = true;
-  }
-
   // Lists the reports clients uploaded after running a script
   // (`reports.v1`), most recently uploaded first, without their content,
   // optionally filtered. Like every report, they carry nothing about the
@@ -103,11 +68,6 @@ service AdminService {
   // Fetches one report with its content. Fails with NOT_FOUND if it doesn't
   // exist.
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
-
-  // Fetches one script from the script store, with its content (source,
-  // description, allowed domains, parameters...) and how many users have it
-  // enabled. Fails with NOT_FOUND if the store serves no such script.
-  rpc GetScript(GetScriptRequest) returns (GetScriptResponse);
 
   // Lists every open session on the server, newest first, optionally only
   // those whose device name contains a string.
@@ -151,8 +111,9 @@ message GetStatsResponse {
   uint64 user_count = 1;
   uint64 admin_count = 2;
   uint64 open_session_count = 3;
-  uint64 script_count = 4;
-  uint64 public_script_count = 5;
+  // Scripts live in the script store: it counts them.
+  reserved 4, 5;
+  reserved "script_count", "public_script_count";
   uint64 changelog_entry_count = 6;
   // Total size, in bytes, of everything stored by every user.
   uint64 total_size = 7;
@@ -177,8 +138,9 @@ message User {
 
 // A user's quotas, each bounding what it alone may have at once.
 message UserLimits {
-  // Scripts the user may have enabled at once.
-  uint32 max_scripts = 1;
+  // The server no longer bounds scripts: it knows nothing of them.
+  reserved 1;
+  reserved "max_scripts";
   // Sessions (logged-in devices) the user may have open at once, admin
   // sessions (see `users.v1.FinishLoginRequest.admin_session`) aside.
   uint32 max_sessions = 2;
@@ -201,27 +163,6 @@ message Session {
   // `users.v1.FinishLoginRequest.admin_session`): it doesn't count toward
   // the user's session limit.
   bool admin = 5;
-}
-
-// A script, as listed to an admin: everything but its source and icon,
-// which `scripts.v1.ScriptsService/FetchScript` returns.
-message Script {
-  // Canonical string form of a UUID.
-  string id = 1;
-  // Canonical string form of the UUID of the user owning the script.
-  string owner_user_id = 2;
-  string name = 3;
-  string short_description = 4;
-  bool is_public = 5;
-  // e.g. "parser", "scraper".
-  string type = 6;
-  uint64 version = 7;
-  // Unix timestamp, in seconds, of the last time the script was updated.
-  int64 last_updated = 8;
-  // Whether the script drives the embedded browser (`fyde.browser`), so a
-  // client can start it while setting the run up. False means it never
-  // does (a client may still start it lazily).
-  bool uses_browser = 9;
 }
 
 message ListUsersRequest {
@@ -263,9 +204,9 @@ message GetUserResponse {
   User user = 1;
   // The user's open sessions, oldest first.
   repeated Session sessions = 2;
-  // How many scripts the user has enabled, which `user.limits.max_scripts`
-  // bounds.
-  uint32 enabled_scripts = 3;
+  // The server no longer counts enabled scripts: it knows nothing of them.
+  reserved 3;
+  reserved "enabled_scripts";
   // How many sessions the user has open, which `user.limits.max_sessions`
   // bounds (admin sessions don't count).
   uint32 open_sessions = 4;
@@ -311,136 +252,6 @@ message RevokeUserSessionsRequest {
 message RevokeUserSessionsResponse {
   // How many sessions were closed.
   uint64 revoked = 1;
-}
-
-message ListScriptsRequest {
-  Page page = 1;
-  // Optional. Only lists scripts owned by this user, canonical string form
-  // of a UUID.
-  string owner_user_id = 2;
-  // Optional. Only lists scripts of this type, e.g. "scraper".
-  string type = 3;
-  // Optional. Only lists public scripts when true, private ones when false.
-  optional bool is_public = 4;
-  // Optional. Only lists scripts whose name contains this, ignoring case.
-  string name_contains = 5;
-}
-
-message ListScriptsResponse {
-  repeated Script scripts = 1;
-  // How many scripts match the request in total, across every page.
-  uint64 total = 2;
-}
-
-message SetScriptVisibilityRequest {
-  // Canonical string form of a UUID.
-  string script_id = 1;
-  bool is_public = 2;
-}
-
-message SetScriptVisibilityResponse {}
-
-message DeleteScriptRequest {
-  // Canonical string form of a UUID.
-  string script_id = 1;
-}
-
-message DeleteScriptResponse {}
-
-// A parameter a script needs from the user before it can run. Mirrors
-// `scripts.v1.ScriptParameter`, redeclared here so this package stands on
-// its own.
-message ScriptParameter {
-  enum Type {
-    TYPE_UNSPECIFIED = 0;
-    TYPE_STRING = 1;
-    TYPE_NUMBER = 2;
-    TYPE_BOOLEAN = 3;
-  }
-
-  // Human-readable label for the form control, e.g. "Mot de passe". From 1
-  // to 128 characters.
-  string label = 1;
-  // Example value shown in the empty form control. At most 256 characters.
-  string placeholder = 2;
-  // TYPE_UNSPECIFIED reads as TYPE_STRING.
-  Type type = 3;
-  bool required = 4;
-  // Whether the value is sensitive (e.g. a password) and should be masked
-  // by the client.
-  bool secret = 5;
-
-  // One of the values a parameter with `choices` accepts.
-  message Choice {
-    // What the script receives when this choice is picked, e.g. "sms". From
-    // 1 to 128 characters, unique within the parameter.
-    string value = 1;
-    // What the form shows for it, e.g. "SMS". From 1 to 128 characters.
-    string label = 2;
-  }
-
-  // The only values a TYPE_STRING parameter accepts, offered by the client
-  // as a select, in this order. Empty means free input. At most 32, and only
-  // on a TYPE_STRING (or TYPE_UNSPECIFIED) parameter.
-  repeated Choice choices = 6;
-}
-
-// The content and metadata of a script, as written by CreateScript and
-// UpdateScript.
-message ScriptContent {
-  // From 1 to 128 characters.
-  string name = 1;
-  bool is_public = 2;
-  // The script's source. From 1 byte to 1 MiB.
-  string script = 3;
-  // At most 4096 characters.
-  string description = 4;
-  // At most 256 characters.
-  string short_description = 5;
-  // The only hosts (or subdomains of them) the script's HTTP/browser calls
-  // may reach. At most 64, each from 1 to 253 characters.
-  repeated string allowed_domains = 6;
-  // "scraper" or "parser".
-  string type = 7;
-  // Keyed by the parameter's machine name (e.g. "username"), from 1 to 64
-  // characters. At most 64 parameters.
-  map<string, ScriptParameter> parameters = 8;
-  // Optional. The id of an icon created beforehand with CreateIcon,
-  // canonical string form of a UUID. Empty for none.
-  string icon_id = 9;
-  // Whether the script drives the embedded browser (`fyde.browser`), so a
-  // client can start it while setting the run up. False means it never
-  // does (a client may still start it lazily).
-  bool uses_browser = 10;
-}
-
-message CreateScriptRequest {
-  ScriptContent content = 1;
-}
-
-message CreateScriptResponse {
-  Script script = 1;
-}
-
-message UpdateScriptRequest {
-  // Canonical string form of a UUID.
-  string script_id = 1;
-  ScriptContent content = 2;
-}
-
-message UpdateScriptResponse {
-  Script script = 1;
-}
-
-message CreateIconRequest {
-  // The encoded image (e.g. a PNG), opaque to the server. From 1 byte to
-  // 1 MiB.
-  bytes content = 1;
-}
-
-message CreateIconResponse {
-  // Canonical string form of the icon's UUID.
-  string icon_id = 1;
 }
 
 // The kind of device a report was generated on. Mirrors
@@ -511,19 +322,6 @@ message GetReportResponse {
   string report = 2;
 }
 
-message GetScriptRequest {
-  // Canonical string form of a UUID.
-  string script_id = 1;
-}
-
-message GetScriptResponse {
-  Script script = 1;
-  // How many users have the script enabled.
-  uint64 enabled_by_count = 2;
-  // Everything UpdateScript takes, as currently stored.
-  ScriptContent content = 3;
-}
-
 message ListSessionsRequest {
   Page page = 1;
   // Optional. Only lists sessions whose device name contains this,
@@ -549,9 +347,9 @@ message AuditEvent {
   // The gRPC method called, e.g. "/admin.v1.AdminService/DeleteUser", or
   // "mcp/<tool>" for a call to the admin MCP server's tool.
   string method = 4;
-  // The id of what the action targeted (a user, session, script or
-  // client), empty when there's none (e.g. CreateScript, before it
-  // exists) or the call was refused before its target was read.
+  // The id of what the action targeted (a user, session or client),
+  // empty when there's none or the call was refused before its target was
+  // read. Older events may name a script, from when the server held them.
   string target_id = 5;
   // "OK", or the name of the gRPC status code the call failed with, e.g.
   // "NOT_FOUND", "PERMISSION_DENIED". "ERROR" for an MCP tool that failed.

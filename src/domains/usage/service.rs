@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::domains::scripts::{CountUserEnabledScripts, ScriptsService};
 use crate::domains::sessions::{ListUserSessions, SessionsService};
 use crate::domains::users::{FetchUserById, UsersService};
 
@@ -21,20 +20,11 @@ fn storage_err<E: std::fmt::Display>(
 pub struct DefaultUsageService {
     users: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
-    scripts: Arc<dyn ScriptsService>,
 }
 
 impl DefaultUsageService {
-    pub fn new(
-        users: Arc<dyn UsersService>,
-        sessions: Arc<dyn SessionsService>,
-        scripts: Arc<dyn ScriptsService>,
-    ) -> Self {
-        Self {
-            users,
-            sessions,
-            scripts,
-        }
+    pub fn new(users: Arc<dyn UsersService>, sessions: Arc<dyn SessionsService>) -> Self {
+        Self { users, sessions }
     }
 }
 
@@ -62,17 +52,9 @@ impl UsageService for DefaultUsageService {
             // Admin sessions don't count toward the session limit.
             .filter(|session| !session.is_admin())
             .count() as u64;
-        let enabled_scripts = self
-            .scripts
-            .count_enabled_for_user(CountUserEnabledScripts { user_id })
-            .await
-            .map_err(storage_err(format!(
-                "failed to count the enabled scripts of user {user_id}"
-            )))?;
 
         Ok(UserUsage {
             limits: user.limits(),
-            enabled_scripts,
             open_sessions,
             total_size: user.total_size(),
         })
@@ -82,7 +64,6 @@ impl UsageService for DefaultUsageService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domains::scripts::{MockScriptsService, ScriptsError};
     use crate::domains::sessions::{FakeSession, MockSessionsService};
     use crate::domains::users::{FakeUser, MockUsersService, UserLimits};
     use mockall::predicate::*;
@@ -93,7 +74,6 @@ mod tests {
     struct Mocks {
         users: MockUsersService,
         sessions: MockSessionsService,
-        scripts: MockScriptsService,
     }
 
     impl Mocks {
@@ -101,16 +81,11 @@ mod tests {
             Self {
                 users: MockUsersService::new(),
                 sessions: MockSessionsService::new(),
-                scripts: MockScriptsService::new(),
             }
         }
 
         fn service(self) -> DefaultUsageService {
-            DefaultUsageService::new(
-                Arc::new(self.users),
-                Arc::new(self.sessions),
-                Arc::new(self.scripts),
-            )
+            DefaultUsageService::new(Arc::new(self.users), Arc::new(self.sessions))
         }
     }
 
@@ -121,7 +96,6 @@ mod tests {
 
         // Variables
         let limits = UserLimits {
-            max_scripts: 20,
             max_sessions: 3,
             max_size: 100 * 1024 * 1024,
         };
@@ -154,12 +128,6 @@ mod tests {
             .with(eq(ListUserSessions { user_id: user.id() }))
             .times(1)
             .return_once(move |_| Ok(sessions));
-        mocks
-            .scripts
-            .expect_count_enabled_for_user()
-            .with(eq(CountUserEnabledScripts { user_id: user.id() }))
-            .times(1)
-            .return_once(|_| Ok(3));
 
         // Run
         let usage = mocks
@@ -173,7 +141,6 @@ mod tests {
             usage,
             UserUsage {
                 limits,
-                enabled_scripts: 3,
                 open_sessions: 2,
                 total_size: 1234,
             }
@@ -218,14 +185,11 @@ mod tests {
             .users
             .expect_fetch_by_id()
             .return_once(move |_| Ok(Some(user)));
-        mocks
-            .sessions
-            .expect_list_by_user()
-            .return_once(|_| Ok(vec![]));
-        mocks
-            .scripts
-            .expect_count_enabled_for_user()
-            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
+        mocks.sessions.expect_list_by_user().return_once(|_| {
+            Err(crate::domains::sessions::SessionsError::Storage(
+                "boom".to_string(),
+            ))
+        });
 
         // Run
         let err = mocks
@@ -238,7 +202,7 @@ mod tests {
 
         // Asserts
         let UsageError::Storage(message) = err;
-        assert!(message.starts_with("failed to count the enabled scripts of user"));
+        assert!(message.starts_with("failed to list the sessions of user"));
         assert!(message.ends_with("boom"));
     }
 }

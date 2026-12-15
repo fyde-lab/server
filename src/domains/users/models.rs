@@ -423,8 +423,6 @@ pub struct ListDeletedUsers {
 /// only further writes are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserLimits {
-    /// Scripts the user may have enabled at once.
-    pub max_scripts: u32,
     /// Sessions the user may have open at once, admin sessions (see
     /// `sessions::Session::is_admin`) aside.
     pub max_sessions: u32,
@@ -435,14 +433,12 @@ pub struct UserLimits {
 /// The quotas every newly registered user starts with (the `users` table's
 /// column defaults too): no admin panel takes part in registration.
 pub const DEFAULT_USER_LIMITS: UserLimits = UserLimits {
-    max_scripts: 5,
     max_sessions: 1,
     max_size: 5 * 1024 * 1024,
 };
 
 /// The quotas the admin [`AdminBootstrap`] names starts with.
 pub const ADMIN_USER_LIMITS: UserLimits = UserLimits {
-    max_scripts: 200,
     max_sessions: 3,
     max_size: 10 * 1024 * 1024 * 1024,
 };
@@ -668,7 +664,6 @@ impl FakeUser {
                 created_at: crate::testing::random_past_time(),
                 role: Role::User,
                 limits: UserLimits {
-                    max_scripts: crate::testing::random_u64(50) as u32 + 1,
                     max_sessions: crate::testing::random_u64(10) as u32 + 1,
                     max_size: crate::testing::random_u64(1 << 30) + 1,
                 },
@@ -876,7 +871,6 @@ mod tests {
     fn fake_user_with_methods_override_defaults() {
         let id = Uuid::now_v7();
         let limits = UserLimits {
-            max_scripts: 7,
             max_sessions: 2,
             max_size: 1024,
         };

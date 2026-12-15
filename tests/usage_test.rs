@@ -17,12 +17,12 @@ use common::{TEST_PASSWORD, TestServer, random_username, write_temp_pdf};
 async fn client(server: &TestServer) -> Client {
     Client::init(ClientConfig {
         url: server.url().to_string(),
+        store_url: "http://127.0.0.1:9".to_string(),
         client_name: "test".to_string(),
         storage: Storage::Memory,
         // Nothing here runs an on-device model, so nothing is ever
         // downloaded there.
         models_dir: std::env::temp_dir().join("fyde-server-test-models"),
-        attribute_model_idle_timeout: None,
         background_jobs: fyde_sdk::BackgroundJobs::default(),
         log_level: LogLevel::Off,
         on_log: None,
@@ -70,10 +70,8 @@ async fn a_user_reports_its_own_limits_and_usage() {
             .context("failed to get the user's usage")?;
 
         ensure!(usage.max_sessions() == 1, "unexpected max_sessions");
-        ensure!(usage.max_scripts() == 5, "unexpected max_scripts");
         ensure!(usage.max_size() == 5 * 1024 * 1024, "unexpected max_size");
         ensure!(usage.open_sessions() == 1, "unexpected open_sessions");
-        ensure!(usage.enabled_scripts() == 0, "unexpected enabled_scripts");
         ensure!(usage.total_size() == 0, "unexpected total_size");
 
         let file = write_temp_pdf("counted against the user's quota");

@@ -2,7 +2,6 @@
 //! (`schemars`) clients are handed for them. Plain data: translating them to
 //! and from domain types is [`super::handler`]'s job.
 
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
@@ -10,13 +9,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::domains::admin::{ScriptDetails, Stats};
+use crate::domains::admin::Stats;
 use crate::domains::audit::AuditEvent;
 use crate::domains::clients::Client;
 use crate::domains::reports::{DeviceType, ReportSummary};
-use crate::domains::scripts::{
-    Script, ScriptMetadata, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
-};
 use crate::domains::sessions::Session;
 use crate::domains::stats::StatsSample;
 use crate::domains::users::{Role, User, UserLimits, UserSort};
@@ -153,8 +149,6 @@ pub struct SetUserRoleInput {
 /// A user's quotas, each bounding what it alone may have at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LimitsValue {
-    /// Scripts the user may have enabled at once.
-    pub max_scripts: u32,
     /// Sessions the user may have open at once (admin sessions aside).
     pub max_sessions: u32,
     /// Bytes the user may store.
@@ -164,7 +158,6 @@ pub struct LimitsValue {
 impl From<UserLimits> for LimitsValue {
     fn from(limits: UserLimits) -> Self {
         Self {
-            max_scripts: limits.max_scripts,
             max_sessions: limits.max_sessions,
             max_size: limits.max_size,
         }
@@ -186,24 +179,6 @@ pub struct SessionIdInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct ListScriptsInput {
-    #[serde(flatten)]
-    pub page: PageInput,
-    /// Only lists scripts owned by this user, a UUID.
-    #[serde(default)]
-    pub owner_user_id: Option<String>,
-    /// Only lists scripts of this type: "scraper" or "parser".
-    #[serde(default, rename = "type")]
-    pub script_type: Option<String>,
-    /// Only lists public scripts when true, private ones when false.
-    #[serde(default)]
-    pub is_public: Option<bool>,
-    /// Only lists scripts whose name contains this, ignoring case.
-    #[serde(default)]
-    pub name_contains: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct ListSessionsInput {
     #[serde(flatten)]
     pub page: PageInput,
@@ -219,7 +194,7 @@ pub struct ListAuditEventsInput {
     /// Only actions of this admin, a UUID.
     #[serde(default)]
     pub actor_user_id: Option<String>,
-    /// Only actions on this target (a user, session, script or client id).
+    /// Only actions on this target (a user, session or client id).
     #[serde(default)]
     pub target_id: Option<String>,
     /// Only actions at or after this time, RFC 3339.
@@ -238,181 +213,6 @@ pub struct GetStatsHistoryInput {
     /// Only samples taken before this time, RFC 3339.
     #[serde(default)]
     pub until: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct ScriptIdInput {
-    /// The script's id, a UUID.
-    pub script_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct SetScriptVisibilityInput {
-    /// The script's id, a UUID.
-    pub script_id: String,
-    /// Whether every user may find and enable the script.
-    pub is_public: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ParameterTypeValue {
-    #[default]
-    String,
-    Number,
-    Boolean,
-}
-
-impl From<ScriptParameterType> for ParameterTypeValue {
-    fn from(parameter_type: ScriptParameterType) -> Self {
-        match parameter_type {
-            ScriptParameterType::String => Self::String,
-            ScriptParameterType::Number => Self::Number,
-            ScriptParameterType::Boolean => Self::Boolean,
-        }
-    }
-}
-
-impl From<ParameterTypeValue> for ScriptParameterType {
-    fn from(parameter_type: ParameterTypeValue) -> Self {
-        match parameter_type {
-            ParameterTypeValue::String => Self::String,
-            ParameterTypeValue::Number => Self::Number,
-            ParameterTypeValue::Boolean => Self::Boolean,
-        }
-    }
-}
-
-/// One of the values a parameter with `choices` accepts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ParameterChoiceValue {
-    /// What the script receives when this choice is picked, e.g. "sms".
-    /// From 1 to 128 characters, unique within the parameter.
-    pub value: String,
-    /// What the form shows for it, e.g. "SMS". From 1 to 128 characters.
-    pub label: String,
-}
-
-/// A parameter a script needs from the user before it can run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ParameterValue {
-    /// Human-readable label for the form control. From 1 to 128 characters.
-    pub label: String,
-    /// Example value shown in the empty form control. At most 256 characters.
-    #[serde(default)]
-    pub placeholder: String,
-    /// Defaults to "string".
-    #[serde(default, rename = "type")]
-    pub parameter_type: ParameterTypeValue,
-    #[serde(default)]
-    pub required: bool,
-    /// Whether the value is sensitive (e.g. a password) and masked by clients.
-    #[serde(default)]
-    pub secret: bool,
-    /// The only values a "string" parameter accepts, offered as a select, in
-    /// this order. Empty means free input. At most 32.
-    #[serde(default)]
-    pub choices: Vec<ParameterChoiceValue>,
-}
-
-impl From<ScriptParameter> for ParameterValue {
-    fn from(parameter: ScriptParameter) -> Self {
-        Self {
-            label: parameter.label,
-            placeholder: parameter.placeholder,
-            parameter_type: parameter.parameter_type.into(),
-            required: parameter.required,
-            secret: parameter.secret,
-            choices: parameter
-                .choices
-                .into_iter()
-                .map(|choice| ParameterChoiceValue {
-                    value: choice.value,
-                    label: choice.label,
-                })
-                .collect(),
-        }
-    }
-}
-
-impl From<ParameterValue> for ScriptParameter {
-    fn from(parameter: ParameterValue) -> Self {
-        Self {
-            label: parameter.label,
-            placeholder: parameter.placeholder,
-            parameter_type: parameter.parameter_type.into(),
-            required: parameter.required,
-            secret: parameter.secret,
-            choices: parameter
-                .choices
-                .into_iter()
-                .map(|choice| ScriptParameterChoice {
-                    value: choice.value,
-                    label: choice.label,
-                })
-                .collect(),
-        }
-    }
-}
-
-/// The content and metadata of a script, as `create_script` and
-/// `update_script` write them (whole: `update_script` replaces every field).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct ScriptContentInput {
-    /// From 1 to 128 characters.
-    pub name: String,
-    /// At most 4096 characters.
-    #[serde(default)]
-    pub description: String,
-    /// At most 256 characters.
-    #[serde(default)]
-    pub short_description: String,
-    #[serde(default)]
-    pub is_public: bool,
-    /// The script's Lua source. From 1 byte to 1 MiB.
-    pub script: String,
-    /// "scraper" or "parser".
-    #[serde(rename = "type")]
-    pub script_type: String,
-    /// The only hosts (or subdomains of them) the script's HTTP/browser calls
-    /// may reach. At most 64.
-    #[serde(default)]
-    pub allowed_domains: Vec<String>,
-    /// Keyed by the parameter's machine name (e.g. "username"), from 1 to 64
-    /// characters. At most 64 parameters.
-    #[serde(default)]
-    pub parameters: HashMap<String, ParameterValue>,
-    /// The id of an icon created beforehand with `create_icon`, a UUID.
-    #[serde(default)]
-    pub icon_id: Option<String>,
-    /// Whether the script drives the embedded browser (`fyde.browser`).
-    #[serde(default)]
-    pub uses_browser: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct CreateScriptInput {
-    pub content: ScriptContentInput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct UpdateScriptInput {
-    /// The script's id, a UUID.
-    pub script_id: String,
-    pub content: ScriptContentInput,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct CreateIconInput {
-    /// The encoded image (e.g. a PNG), base64-encoded (standard alphabet,
-    /// padded). At most 1 MiB once decoded.
-    pub content_base64: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-pub struct IconIdInput {
-    /// The icon's id, a UUID (a script's `icon_id`).
-    pub icon_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -495,8 +295,6 @@ pub struct StatsOutput {
     pub user_count: u64,
     pub admin_count: u64,
     pub open_session_count: u64,
-    pub script_count: u64,
-    pub public_script_count: u64,
     pub changelog_entry_count: u64,
     /// Total size, in bytes, of everything stored by every user.
     pub total_size: u64,
@@ -508,8 +306,6 @@ impl From<Stats> for StatsOutput {
             user_count: stats.user_count,
             admin_count: stats.admin_count,
             open_session_count: stats.open_session_count,
-            script_count: stats.script_count,
-            public_script_count: stats.public_script_count,
             changelog_entry_count: stats.changelog_entry_count,
             total_size: stats.total_size,
         }
@@ -582,8 +378,6 @@ pub struct UserDetailsOutput {
     pub user: UserOutput,
     /// The user's open sessions, admin ones included, oldest first.
     pub sessions: Vec<SessionOutput>,
-    /// Scripts the user has enabled, which `user.limits.max_scripts` bounds.
-    pub enabled_scripts: u64,
     /// Sessions the user has open, which `user.limits.max_sessions` bounds
     /// (admin sessions don't count).
     pub open_sessions: u64,
@@ -675,97 +469,6 @@ impl DoneOutput {
 pub struct RevokedOutput {
     /// How many sessions were closed.
     pub revoked: u64,
-}
-
-/// A script as listed: everything but its source and settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ScriptSummaryOutput {
-    pub id: String,
-    pub owner_user_id: String,
-    pub name: String,
-    pub short_description: String,
-    pub is_public: bool,
-    /// "scraper" or "parser".
-    #[serde(rename = "type")]
-    pub script_type: String,
-    pub version: u64,
-    /// When the script was last updated, RFC 3339.
-    pub last_updated: String,
-    pub uses_browser: bool,
-}
-
-impl From<&ScriptMetadata> for ScriptSummaryOutput {
-    fn from(script: &ScriptMetadata) -> Self {
-        Self {
-            id: script.id().to_string(),
-            // Owners live in the store, which doesn't serve them.
-            owner_user_id: String::new(),
-            name: script.name().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            script_type: script.r#type().to_string(),
-            version: script.version(),
-            last_updated: timestamp(script.last_updated()),
-            uses_browser: script.uses_browser(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ScriptsPageOutput {
-    pub scripts: Vec<ScriptSummaryOutput>,
-    /// How many scripts exist in total, across every page.
-    pub total: u64,
-}
-
-/// A script with everything `update_script` takes, so it can be edited and
-/// written back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ScriptOutput {
-    #[serde(flatten)]
-    pub summary: ScriptSummaryOutput,
-    pub description: String,
-    /// The script's Lua source.
-    pub script: String,
-    pub allowed_domains: Vec<String>,
-    pub parameters: HashMap<String, ParameterValue>,
-    pub icon_id: Option<String>,
-    /// How many users have the script enabled (`get_script` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled_by_count: Option<u64>,
-}
-
-impl From<ScriptDetails> for ScriptOutput {
-    fn from(details: ScriptDetails) -> Self {
-        Self {
-            enabled_by_count: Some(details.enabled_by_count),
-            ..details.script.into()
-        }
-    }
-}
-
-impl From<Script> for ScriptOutput {
-    fn from(script: Script) -> Self {
-        Self {
-            enabled_by_count: None,
-            summary: script.metadata().into(),
-            description: script.description().to_string(),
-            script: script.script().to_string(),
-            allowed_domains: script.allowed_domains().to_vec(),
-            parameters: script
-                .parameters()
-                .iter()
-                .map(|(key, parameter)| (key.clone(), parameter.clone().into()))
-                .collect(),
-            icon_id: script.icon_id().map(|id| id.to_string()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct IconCreatedOutput {
-    /// The icon's id, for a script's `icon_id`.
-    pub icon_id: String,
 }
 
 /// A report a client uploaded after running a script, without its content.
@@ -868,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_page_defaults_to_the_first_twenty_items() {
-        let input: ListScriptsInput = serde_json::from_str("{}").unwrap();
+        let input: ListSessionsInput = serde_json::from_str("{}").unwrap();
 
         assert_eq!(
             input.page,
@@ -877,23 +580,5 @@ mod tests {
                 limit: 20
             }
         );
-    }
-
-    #[test]
-    fn script_content_reads_type_and_defaults_the_rest() {
-        let content: ScriptContentInput = serde_json::from_value(serde_json::json!({
-            "name": "Impots",
-            "script": "return 1",
-            "type": "scraper",
-            "parameters": { "username": { "label": "Identifiant" } },
-        }))
-        .unwrap();
-
-        assert_eq!(content.script_type, "scraper");
-        assert!(!content.is_public);
-        assert_eq!(content.icon_id, None);
-        let parameter = &content.parameters["username"];
-        assert_eq!(parameter.parameter_type, ParameterTypeValue::String);
-        assert!(parameter.choices.is_empty());
     }
 }

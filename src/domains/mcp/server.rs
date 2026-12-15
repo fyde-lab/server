@@ -27,9 +27,8 @@ use crate::tools::logging;
 /// Where the MCP endpoint lives, e.g. `http://127.0.0.1:40052/mcp`.
 pub const MCP_PATH: &str = "/mcp";
 
-/// The largest request body accepted: a script's source is up to 1 MiB and
-/// an icon 1 MiB, inflated by JSON escaping and base64.
-const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// The largest request body accepted: no tool takes anything near it.
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 /// How long a request may take to produce its response. Every tool is a
 /// quick unary call, nothing streams.
@@ -215,7 +214,6 @@ async fn require_admin(
 mod tests {
     use super::*;
     use crate::tools::postgres::TestDatabase;
-    use crate::tools::store::{StoreScript, fake_store, fake_store_script};
     use rmcp::ServiceExt;
     use rmcp::model::{CallToolRequestParams, CallToolResult};
     use rmcp::service::RunningService;
@@ -226,11 +224,6 @@ mod tests {
 
     /// Starts a server with its MCP endpoint, returning that endpoint's URL.
     async fn start_server() -> (String, TestDatabase) {
-        start_server_with(Vec::new()).await
-    }
-
-    /// [`start_server`], its store serving `scripts`.
-    async fn start_server_with(scripts: Vec<StoreScript>) -> (String, TestDatabase) {
         // rmcp's client and reqwest use rustls, built without a default
         // provider here (fyde-sdk picks `ring` and installs it the same way).
         #[allow(
@@ -249,7 +242,6 @@ mod tests {
                 grpc,
                 Some(mcp),
                 pool,
-                Arc::new(fake_store(scripts)),
                 crate::domains::users::AdminBootstrap::Nobody,
                 crate::ServerLimits::default(),
             )
@@ -423,31 +415,23 @@ mod tests {
         assert_eq!(
             tools,
             [
-                "create_icon",
-                "create_script",
                 "delete_client",
-                "delete_script",
                 "delete_user",
                 "get_client",
-                "get_icon",
                 "get_report",
-                "get_script",
                 "get_stats",
                 "get_stats_history",
                 "get_user",
                 "list_audit_events",
                 "list_clients",
                 "list_reports",
-                "list_scripts",
                 "list_sessions",
                 "list_users",
                 "revoke_session",
                 "revoke_user_sessions",
                 "set_client",
-                "set_script_visibility",
                 "set_user_limits",
                 "set_user_role",
-                "update_script",
             ]
         );
     }
@@ -639,13 +623,12 @@ mod tests {
         // A user starts with the default quotas.
         assert_eq!(
             user["user"]["limits"],
-            json!({ "max_scripts": 5, "max_sessions": 1, "max_size": 5 * 1024 * 1024 }),
+            json!({ "max_sessions": 1, "max_size": 5 * 1024 * 1024 }),
             "{user}"
         );
         assert_eq!(user["open_sessions"], 1, "{user}");
-        assert_eq!(user["enabled_scripts"], 0, "{user}");
 
-        let limits = json!({ "max_scripts": 50, "max_sessions": 10, "max_size": 1_000_000_000u64 });
+        let limits = json!({ "max_sessions": 10, "max_size": 1_000_000_000u64 });
         let done = output(
             call(
                 &client,
@@ -674,7 +657,7 @@ mod tests {
                 "set_user_limits",
                 json!({
                     "user_id": other_id.to_string(),
-                    "limits": { "max_scripts": 1, "max_sessions": 1, "max_size": u64::MAX },
+                    "limits": { "max_sessions": 1, "max_size": u64::MAX },
                 }),
             )
             .await,
@@ -711,40 +694,6 @@ mod tests {
             history["samples"].as_array().unwrap().len() <= 1,
             "{history}"
         );
-    }
-
-    #[tokio::test]
-    async fn an_admin_reads_a_script_from_the_store_but_cant_write_one() {
-        let served = fake_store_script("Impots", 1_700_000_000);
-        let script_id = served.id.to_string();
-        let (url, database) = start_server_with(vec![served]).await;
-        let (_, token) = insert_user(&database, "root", "admin").await;
-        let client = connect(&url, &token).await;
-        let content = json!({
-            "name": "Impots",
-            "script": "return 1",
-            "type": "scraper",
-        });
-
-        let fetched = output(call(&client, "get_script", json!({ "script_id": script_id })).await);
-        let listed = output(call(&client, "list_scripts", json!({})).await);
-        let created =
-            error_message(call(&client, "create_script", json!({ "content": content })).await);
-        let updated = error_message(
-            call(
-                &client,
-                "update_script",
-                json!({ "script_id": script_id, "content": content }),
-            )
-            .await,
-        );
-
-        assert_eq!(fetched["script"], crate::tools::store::FAKE_SOURCE);
-        assert_eq!(fetched["type"], "scraper");
-        assert_eq!(listed["total"], 1);
-        assert_eq!(listed["scripts"][0]["id"], script_id);
-        assert!(created.contains("script store"), "{created}");
-        assert!(updated.contains("script store"), "{updated}");
     }
 
     fn headers(authorization: &str) -> HeaderMap {

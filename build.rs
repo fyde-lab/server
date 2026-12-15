@@ -11,11 +11,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tonic_prost_build::compile_protos(proto_dir.join("users/v1/users.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("changelog/v1/changelog.proto"))?;
-    tonic_prost_build::compile_protos(proto_dir.join("scripts/v1/scripts.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("admin/v1/admin.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("clients/v1/clients.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("usage/v1/usage.proto"))?;
-    tonic_prost_build::compile_protos(proto_dir.join("icons/v1/icons.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("reports/v1/reports.proto"))?;
     tonic_prost_build::compile_protos(proto_dir.join("user_deletion/v1/user_deletion.proto"))?;
 

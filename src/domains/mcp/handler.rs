@@ -1,12 +1,9 @@
 //! The MCP tools: each translates its JSON input into a domain call on an
-//! admin-only service (`admin`, `clients`) or one the admin panel reads
-//! (`icons`), and the result back into JSON. No business rules: validation
+//! admin-only service (`admin`, `clients`), and the result back into JSON. No business rules: validation
 //! and decisions stay in those services.
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http::request::Parts;
 use rmcp::handler::server::tool::{Extension, ToolCallContext};
 use rmcp::handler::server::wrapper::Parameters;
@@ -19,37 +16,33 @@ use rmcp::{ErrorData, Json, RoleServer, ServerHandler, tool, tool_router};
 use uuid::Uuid;
 
 use super::models::{
-    AuditEventsPageOutput, ClientIdInput, ClientOutput, ClientsOutput, CreateIconInput,
-    CreateScriptInput, DoneOutput, GetStatsHistoryInput, IconCreatedOutput, IconIdInput,
-    ListAuditEventsInput, ListReportsInput, ListScriptsInput, ListSessionsInput, ListUsersInput,
-    ReportIdInput, ReportOutput, ReportsPageOutput, RevokedOutput, ScriptContentInput,
-    ScriptIdInput, ScriptOutput, ScriptsPageOutput, SessionIdInput, SessionsPageOutput,
-    SetClientInput, SetScriptVisibilityInput, SetUserLimitsInput, SetUserRoleInput,
-    StatsHistoryOutput, StatsOutput, UpdateScriptInput, UserDetailsOutput, UserIdInput,
-    UsersPageOutput, parse_timestamp,
+    AuditEventsPageOutput, ClientIdInput, ClientOutput, ClientsOutput, DoneOutput,
+    GetStatsHistoryInput, ListAuditEventsInput, ListReportsInput, ListSessionsInput,
+    ListUsersInput, ReportIdInput, ReportOutput, ReportsPageOutput, RevokedOutput, SessionIdInput,
+    SessionsPageOutput, SetClientInput, SetUserLimitsInput, SetUserRoleInput, StatsHistoryOutput,
+    StatsOutput, UserDetailsOutput, UserIdInput, UsersPageOutput, parse_timestamp,
 };
 use crate::domains::admin::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetScript, GetStatsHistory, GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions,
-    ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetScriptVisibility,
-    SetUserLimits, SetUserRole, UpdateScript,
+    AdminError, AdminService, DeleteUser, GetReport, GetStatsHistory, GetUser, ListAuditEvents,
+    ListReports, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, SetUserLimits,
+    SetUserRole,
 };
 use crate::domains::audit::{AuditService, RecordAuditEvent};
 use crate::domains::clients::{ClientsError, ClientsService, DeleteClient, GetClient, SetClient};
-use crate::domains::icons::{FetchIcon, IconsError, IconsService};
 use crate::domains::sessions::Session;
 
 /// Told to every client at initialization, so a model knows what it's
 /// connected to before it lists the tools.
-const INSTRUCTIONS: &str = "Administration of a fyde server: users and their quotas (scripts \
-enabled, sessions open, bytes stored, which `set_user_limits` changes), sessions, scripts and their icons, client applications, and the reports \
-clients upload after running a script. `list_audit_events` tells who changed what, \
+const INSTRUCTIONS: &str = "Administration of a fyde server: users and their quotas (sessions \
+open, bytes stored, which `set_user_limits` changes), sessions, client applications, and the reports \
+clients upload after running a script. Scripts aren't here: the script store publishes, reviews \
+and serves them. `list_audit_events` tells who changed what, \
 `get_stats_history` how the server grew. Every call acts as the signed-in admin. The server never sees anything users \
 encrypted (documents, master keys), so no tool can read or return it. Listings are paginated \
 with `offset`/`limit` (at most 100) and return a `total`. To investigate failing scripts, start \
 with `list_reports` (filter on `outcome: \"failed\"`, a `script_id` or a `device_type`), then \
 read the reports themselves with `get_report`. Changes take effect immediately and can't be \
-undone: `delete_user` and `delete_script` are permanent.";
+undone: `delete_user` is permanent.";
 
 /// A tool's result: its JSON output, or an error the model is shown
 /// (`isError`), as MCP wants for a call that ran but failed.
@@ -105,7 +98,7 @@ fn parse_optional_timestamp(
 
 /// The arguments a tool call may name its target with, in the order
 /// they're looked for: what the audit trail records the call targeted.
-const TARGET_ARGUMENTS: [&str; 5] = ["user_id", "session_id", "script_id", "id", "name"];
+const TARGET_ARGUMENTS: [&str; 4] = ["user_id", "session_id", "id", "name"];
 
 /// What a tool call targets, from its arguments (see [`TARGET_ARGUMENTS`]).
 fn call_target(arguments: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
@@ -132,50 +125,12 @@ fn caller(parts: &Parts) -> Result<&Session, CallToolResult> {
         .ok_or_else(|| tool_error("unauthenticated"))
 }
 
-fn content_into_domain(content: ScriptContentInput) -> Result<ScriptContent, CallToolResult> {
-    Ok(ScriptContent {
-        icon_id: parse_optional_uuid("content.icon_id", content.icon_id.as_deref())?,
-        name: content.name,
-        description: content.description,
-        short_description: content.short_description,
-        is_public: content.is_public,
-        script: content.script,
-        allowed_domains: content.allowed_domains,
-        parameters: content
-            .parameters
-            .into_iter()
-            .map(|(key, parameter)| (key, parameter.into()))
-            .collect(),
-        script_type: content.script_type,
-        uses_browser: content.uses_browser,
-    })
-}
-
-/// The MIME type of an image, from its magic bytes, for the formats an icon
-/// is expected in. `None` for anything else.
-fn image_mime_type(content: &[u8]) -> Option<&'static str> {
-    if content.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if content.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if content.starts_with(b"GIF87a") || content.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if content.len() >= 12 && &content[..4] == b"RIFF" && &content[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        let head = String::from_utf8_lossy(&content[..content.len().min(256)]);
-        let head = head.trim_start();
-        (head.starts_with("<svg") || head.starts_with("<?xml")).then_some("image/svg+xml")
-    }
-}
-
 /// The admin MCP server's tools. Cloned for each request (stateless
 /// streamable HTTP), so it only holds shared handles.
 #[derive(Clone)]
 pub struct AdminTools {
     admin: Arc<dyn AdminService>,
     clients: Arc<dyn ClientsService>,
-    icons: Arc<dyn IconsService>,
     audit: Arc<dyn AuditService>,
 }
 
@@ -184,13 +139,11 @@ impl AdminTools {
     pub fn new(
         admin: Arc<dyn AdminService>,
         clients: Arc<dyn ClientsService>,
-        icons: Arc<dyn IconsService>,
         audit: Arc<dyn AuditService>,
     ) -> Self {
         Self {
             admin,
             clients,
-            icons,
             audit,
         }
     }
@@ -198,8 +151,8 @@ impl AdminTools {
     // ----- Dashboard -----
 
     #[tool(
-        description = "Server-wide counters: users, admins, open sessions, scripts \
-        (and how many are public), changelog entries, and the total bytes stored.",
+        description = "Server-wide counters: users, admins, open sessions, changelog entries, \
+        and the total bytes stored.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_stats(&self) -> ToolResult<StatsOutput> {
@@ -240,7 +193,7 @@ impl AdminTools {
 
     #[tool(
         description = "Fetches one user with its quotas, its open sessions (devices), and how \
-        much of each quota it uses (`enabled_scripts`, `open_sessions`, its `total_size`).",
+        much of each quota it uses (`open_sessions`, its `total_size`).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_user(
@@ -258,7 +211,6 @@ impl AdminTools {
         Ok(Json(UserDetailsOutput {
             user: details.user.into(),
             sessions: details.sessions.into_iter().map(Into::into).collect(),
-            enabled_scripts: details.enabled_scripts,
             open_sessions: details.open_sessions,
         }))
     }
@@ -295,8 +247,7 @@ impl AdminTools {
 
     #[tool(
         description = "Permanently deletes a user and everything it owns on the server: its \
-        sessions, changelog entries (its encrypted documents), scripts (disabled for every user \
-        that had them enabled). Can't be undone. An admin can't delete itself.",
+        sessions and changelog entries (its encrypted documents). Can't be undone. An admin can't delete itself.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -321,8 +272,8 @@ impl AdminTools {
     }
 
     #[tool(
-        description = "Replaces every quota of a user: `max_scripts` it may have enabled, \
-        `max_sessions` it may have open (admin sessions aside), `max_size` bytes it may store. \
+        description = "Replaces every quota of a user: `max_sessions` it may have open (admin \
+        sessions aside), `max_size` bytes it may store. \
         Effective immediately; what it already has is kept even over the new limits, which then \
         only block further writes.",
         annotations(
@@ -341,7 +292,6 @@ impl AdminTools {
         self.admin
             .set_user_limits(SetUserLimits {
                 user_id,
-                max_scripts: input.limits.max_scripts,
                 max_sessions: input.limits.max_sessions,
                 max_size: input.limits.max_size,
             })
@@ -397,231 +347,6 @@ impl AdminTools {
             .map_err(admin_error("revoke user sessions"))?;
 
         Ok(Json(RevokedOutput { revoked }))
-    }
-
-    // ----- Scripts and icons -----
-
-    #[tool(
-        description = "Lists scripts, public or not, most recently updated first, without their \
-        source (see `get_script`), optionally only those owned by `owner_user_id`, of a `type` \
-        (\"scraper\" or \"parser\"), public or not (`is_public`), or whose name contains \
-        `name_contains` (ignoring case).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn list_scripts(
-        &self,
-        Parameters(input): Parameters<ListScriptsInput>,
-    ) -> ToolResult<ScriptsPageOutput> {
-        let owner_user_id = parse_optional_uuid("owner_user_id", input.owner_user_id.as_deref())?;
-
-        let page = self
-            .admin
-            .list_scripts(ListScripts {
-                offset: input.page.offset,
-                limit: input.page.limit,
-                owner_user_id,
-                script_type: non_empty(input.script_type),
-                is_public: input.is_public,
-                name_contains: non_empty(input.name_contains),
-            })
-            .await
-            .map_err(admin_error("list scripts"))?;
-
-        Ok(Json(ScriptsPageOutput {
-            scripts: page.scripts.iter().map(Into::into).collect(),
-            total: page.total,
-        }))
-    }
-
-    #[tool(
-        description = "Fetches one script, public or not, with its Lua source, description, \
-        allowed domains and parameters (everything `update_script` takes), and how many users \
-        have it enabled (`enabled_by_count`: who'd lose it if it were deleted).",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_script(
-        &self,
-        Parameters(input): Parameters<ScriptIdInput>,
-    ) -> ToolResult<ScriptOutput> {
-        let script_id = parse_uuid("script_id", &input.script_id)?;
-
-        let script = self
-            .admin
-            .get_script(GetScript { script_id })
-            .await
-            .map_err(admin_error("get script"))?;
-
-        Ok(Json(script.into()))
-    }
-
-    #[tool(
-        description = "Publishes (every user can find and enable it) or unpublishes a script, \
-        whoever owns it, without changing its version.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn set_script_visibility(
-        &self,
-        Parameters(input): Parameters<SetScriptVisibilityInput>,
-    ) -> ToolResult<DoneOutput> {
-        let script_id = parse_uuid("script_id", &input.script_id)?;
-
-        self.admin
-            .set_script_visibility(SetScriptVisibility {
-                script_id,
-                is_public: input.is_public,
-            })
-            .await
-            .map_err(admin_error("set script visibility"))?;
-
-        Ok(Json(DoneOutput::new(if input.is_public {
-            "script published"
-        } else {
-            "script unpublished"
-        })))
-    }
-
-    #[tool(
-        description = "Permanently deletes a script, whoever owns it, disabling it for every user \
-        that had it enabled. Can't be undone.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn delete_script(
-        &self,
-        Parameters(input): Parameters<ScriptIdInput>,
-    ) -> ToolResult<DoneOutput> {
-        let script_id = parse_uuid("script_id", &input.script_id)?;
-
-        self.admin
-            .delete_script(DeleteScript { script_id })
-            .await
-            .map_err(admin_error("delete script"))?;
-
-        Ok(Json(DoneOutput::new("script deleted")))
-    }
-
-    #[tool(
-        description = "Creates a script owned by the calling admin, at version 1. Upload its icon \
-        first with `create_icon` to set `icon_id`.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn create_script(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(input): Parameters<CreateScriptInput>,
-    ) -> ToolResult<ScriptOutput> {
-        let actor_id = caller(&parts)?.user_id();
-        let content = content_into_domain(input.content)?;
-
-        let script = self
-            .admin
-            .create_script(CreateScript { actor_id, content })
-            .await
-            .map_err(admin_error("create script"))?;
-
-        Ok(Json(script.into()))
-    }
-
-    #[tool(
-        description = "Replaces a script's content and metadata, whoever owns it, incrementing its \
-        version. Every field is replaced: read the current ones with `get_script` first.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    async fn update_script(
-        &self,
-        Parameters(input): Parameters<UpdateScriptInput>,
-    ) -> ToolResult<ScriptOutput> {
-        let script_id = parse_uuid("script_id", &input.script_id)?;
-        let content = content_into_domain(input.content)?;
-
-        let script = self
-            .admin
-            .update_script(UpdateScript { script_id, content })
-            .await
-            .map_err(admin_error("update script"))?;
-
-        Ok(Json(script.into()))
-    }
-
-    #[tool(
-        description = "Stores an image (e.g. a PNG), base64-encoded, as an icon a script can point \
-        at, and returns its id. The very same image twice returns the same id. At most 1 MiB.",
-        annotations(
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn create_icon(
-        &self,
-        Parameters(input): Parameters<CreateIconInput>,
-    ) -> ToolResult<IconCreatedOutput> {
-        let content = BASE64
-            .decode(input.content_base64.trim())
-            .map_err(|err| tool_error(format!("invalid content_base64: {err}")))?;
-
-        let icon = self
-            .admin
-            .create_icon(CreateIcon { content })
-            .await
-            .map_err(admin_error("create icon"))?;
-
-        Ok(Json(IconCreatedOutput {
-            icon_id: icon.id().to_string(),
-        }))
-    }
-
-    #[tool(
-        description = "Fetches an icon (a script's `icon_id`) as an image.",
-        annotations(read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_icon(
-        &self,
-        Parameters(input): Parameters<IconIdInput>,
-    ) -> Result<CallToolResult, CallToolResult> {
-        let icon_id = parse_uuid("icon_id", &input.icon_id)?;
-
-        let icon = self
-            .icons
-            .fetch(FetchIcon { icon_id })
-            .await
-            .map_err(|err| match err {
-                IconsError::NotFound => tool_error("icon not found"),
-                IconsError::Storage(detail) => internal_error(&detail, "get icon"),
-            })?;
-
-        let content = icon.content();
-        let encoded = BASE64.encode(content);
-        Ok(CallToolResult::success(vec![
-            match image_mime_type(content) {
-                Some(mime_type) => ContentBlock::image(encoded, mime_type),
-                None => ContentBlock::text(format!(
-                    "icon {icon_id} isn't an image format this server recognizes ({} bytes), \
-                 base64: {encoded}",
-                    content.len()
-                )),
-            },
-        ]))
     }
 
     // ----- Reports -----
@@ -880,7 +605,7 @@ impl ServerHandler for AdminTools {
     ) -> Result<CallToolResponse, ErrorData> {
         tracing::info!(tool = %request.name, "mcp tool called");
         let method = format!("mcp/{}", request.name);
-        let mut target_id = call_target(request.arguments.as_ref());
+        let target_id = call_target(request.arguments.as_ref());
         let actor_user_id = context
             .extensions
             .get::<Parts>()
@@ -892,24 +617,7 @@ impl ServerHandler for AdminTools {
 
         if let Some(actor_user_id) = actor_user_id {
             let status_code = match &result {
-                Ok(CallToolResponse::Complete(response)) if response.is_error != Some(true) => {
-                    // What a creation targets only exists once it's done:
-                    // the new script's or icon's id, as the gRPC handlers
-                    // record it.
-                    let created = match method.as_str() {
-                        "mcp/create_script" => Some("id"),
-                        "mcp/create_icon" => Some("icon_id"),
-                        _ => None,
-                    };
-                    if let Some(key) = created {
-                        target_id = response
-                            .structured_content
-                            .as_ref()
-                            .and_then(|content| content.get(key)?.as_str())
-                            .map(str::to_string);
-                    }
-                    "OK"
-                }
+                Ok(CallToolResponse::Complete(response)) if response.is_error != Some(true) => "OK",
                 _ => "ERROR",
             };
             let recorded = self

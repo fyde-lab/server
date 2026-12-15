@@ -14,14 +14,6 @@ async fn main() {
     let admin_username = std::env::var("FYDE_ADMIN_USERNAME")
         .ok()
         .filter(|username| !username.is_empty());
-    // The script store (fyde-lab/store) scripts and icons are read from.
-    let store_url = match std::env::var("FYDE_STORE_URL") {
-        Ok(url) if !url.is_empty() => url,
-        _ => {
-            eprintln!("fyde-server: FYDE_STORE_URL must be set to the script store's URL");
-            std::process::exit(1);
-        }
-    };
     let grpc_addr = SocketAddr::from(([0, 0, 0, 0], 40051));
     // The admin MCP server (admin sessions only), on its own port; "off"
     // disables it. An invalid address fails startup rather than silently
@@ -40,15 +32,7 @@ async fn main() {
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting fyde-server");
 
-    if let Err(err) = fyde_server::run(
-        grpc_addr,
-        mcp_addr,
-        &database_url,
-        &store_url,
-        admin_username,
-    )
-    .await
-    {
+    if let Err(err) = fyde_server::run(grpc_addr, mcp_addr, &database_url, admin_username).await {
         tracing::error!(error = %err, "server stopped");
         std::process::exit(1);
     }

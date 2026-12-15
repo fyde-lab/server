@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,16 +5,12 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::{
-    AdminError, AdminService, CreateIcon, CreateScript, DeleteScript, DeleteUser, GetReport,
-    GetScript, GetStatsHistory, GetUser, ListAuditEvents, ListReports, ListScripts, ListSessions,
-    ListUsers, RevokeSession, RevokeUserSessions, ScriptContent, SetScriptVisibility,
-    SetUserLimits, SetUserRole, Stats, UpdateScript,
+    AdminError, AdminService, DeleteUser, GetReport, GetStatsHistory, GetUser, ListAuditEvents,
+    ListReports, ListSessions, ListUsers, RevokeSession, RevokeUserSessions, SetUserLimits,
+    SetUserRole, Stats,
 };
 use crate::domains::audit::AuditEvent;
 use crate::domains::reports::{DeviceType, ReportSummary};
-use crate::domains::scripts::{
-    Script, ScriptMetadata, ScriptParameter, ScriptParameterChoice, ScriptParameterType,
-};
 use crate::domains::sessions::Session;
 use crate::domains::users::{Role, User, UserLimits, UserSort as DomainUserSort};
 use crate::tools::auth;
@@ -25,17 +20,14 @@ pub mod proto {
 }
 
 use proto::{
-    CreateIconRequest, CreateIconResponse, CreateScriptRequest, CreateScriptResponse,
-    DeleteScriptRequest, DeleteScriptResponse, DeleteUserRequest, DeleteUserResponse,
-    GetReportRequest, GetReportResponse, GetScriptRequest, GetScriptResponse,
+    DeleteUserRequest, DeleteUserResponse, GetReportRequest, GetReportResponse,
     GetStatsHistoryRequest, GetStatsHistoryResponse, GetStatsRequest, GetStatsResponse,
     GetUserRequest, GetUserResponse, ListAuditEventsRequest, ListAuditEventsResponse,
-    ListReportsRequest, ListReportsResponse, ListScriptsRequest, ListScriptsResponse,
-    ListSessionsRequest, ListSessionsResponse, ListUsersRequest, ListUsersResponse,
-    ReportDeviceType, RevokeSessionRequest, RevokeSessionResponse, RevokeUserSessionsRequest,
-    RevokeUserSessionsResponse, SetScriptVisibilityRequest, SetScriptVisibilityResponse,
+    ListReportsRequest, ListReportsResponse, ListSessionsRequest, ListSessionsResponse,
+    ListUsersRequest, ListUsersResponse, ReportDeviceType, RevokeSessionRequest,
+    RevokeSessionResponse, RevokeUserSessionsRequest, RevokeUserSessionsResponse,
     SetUserLimitsRequest, SetUserLimitsResponse, SetUserRoleRequest, SetUserRoleResponse,
-    StatsSample, UpdateScriptRequest, UpdateScriptResponse, UserRole, UserSort,
+    StatsSample, UserRole, UserSort,
     admin_service_server::{AdminService as AdminServiceTrait, AdminServiceServer},
 };
 
@@ -85,62 +77,6 @@ fn parse_optional_uuid(field: &str, value: &str) -> Result<Option<Uuid>, Status>
     parse_uuid(field, value).map(Some)
 }
 
-/// Converts a request's script content into the domain's. An unspecified
-/// (or unknown) parameter type reads as a string, the most permissive form
-/// control, rather than failing the whole request.
-fn content_into_domain(content: Option<proto::ScriptContent>) -> Result<ScriptContent, Status> {
-    let content = content.ok_or_else(|| Status::invalid_argument("missing content"))?;
-
-    Ok(ScriptContent {
-        icon_id: parse_optional_uuid("content.icon_id", &content.icon_id)?,
-        name: content.name,
-        description: content.description,
-        short_description: content.short_description,
-        is_public: content.is_public,
-        script: content.script,
-        allowed_domains: content.allowed_domains,
-        parameters: parameters_into_domain(content.parameters),
-        script_type: content.r#type,
-        uses_browser: content.uses_browser,
-    })
-}
-
-fn parameters_into_domain(
-    parameters: HashMap<String, proto::ScriptParameter>,
-) -> HashMap<String, ScriptParameter> {
-    parameters
-        .into_iter()
-        .map(|(key, parameter)| {
-            let parameter_type = match proto::script_parameter::Type::try_from(parameter.r#type) {
-                Ok(proto::script_parameter::Type::Number) => ScriptParameterType::Number,
-                Ok(proto::script_parameter::Type::Boolean) => ScriptParameterType::Boolean,
-                _ => ScriptParameterType::String,
-            };
-            (
-                key,
-                ScriptParameter {
-                    label: parameter.label,
-                    placeholder: parameter.placeholder,
-                    parameter_type,
-                    required: parameter.required,
-                    secret: parameter.secret,
-                    choices: parameter
-                        .choices
-                        .into_iter()
-                        .map(|choice| ScriptParameterChoice {
-                            value: choice.value,
-                            label: choice.label,
-                        })
-                        .collect(),
-                },
-            )
-        })
-        .collect()
-}
-
-/// Maps a proto device type filter to the domain's: `None` (no filter) for
-/// REPORT_DEVICE_TYPE_UNSPECIFIED, INVALID_ARGUMENT for a value this server
-/// doesn't know.
 fn device_type_filter(device_type: i32) -> Result<Option<DeviceType>, Status> {
     match ReportDeviceType::try_from(device_type) {
         Ok(ReportDeviceType::Unspecified) => Ok(None),
@@ -266,7 +202,6 @@ impl AdminServiceTrait for GrpcService {
         Ok(Response::new(GetUserResponse {
             user: Some(details.user.into()),
             sessions: details.sessions.into_iter().map(Into::into).collect(),
-            enabled_scripts: saturating_u32(details.enabled_scripts),
             open_sessions: saturating_u32(details.open_sessions),
         }))
     }
@@ -329,7 +264,6 @@ impl AdminServiceTrait for GrpcService {
         self.service
             .set_user_limits(SetUserLimits {
                 user_id,
-                max_scripts: limits.max_scripts,
                 max_sessions: limits.max_sessions,
                 max_size: limits.max_size,
             })
@@ -368,127 +302,6 @@ impl AdminServiceTrait for GrpcService {
             .map_err(|err| to_status(err, "revoke user sessions"))?;
 
         Ok(Response::new(RevokeUserSessionsResponse { revoked }))
-    }
-
-    async fn list_scripts(
-        &self,
-        request: Request<ListScriptsRequest>,
-    ) -> Result<Response<ListScriptsResponse>, Status> {
-        let request = request.into_inner();
-        let page = request.page.unwrap_or_default();
-        let owner_user_id = parse_optional_uuid("owner_user_id", &request.owner_user_id)?;
-
-        let page = self
-            .service
-            .list_scripts(ListScripts {
-                offset: page.offset,
-                limit: page.limit,
-                owner_user_id,
-                script_type: non_empty(request.r#type),
-                is_public: request.is_public,
-                name_contains: non_empty(request.name_contains),
-            })
-            .await
-            .map_err(|err| to_status(err, "list scripts"))?;
-
-        Ok(Response::new(ListScriptsResponse {
-            scripts: page.scripts.into_iter().map(Into::into).collect(),
-            total: page.total,
-        }))
-    }
-
-    async fn set_script_visibility(
-        &self,
-        request: Request<SetScriptVisibilityRequest>,
-    ) -> Result<Response<SetScriptVisibilityResponse>, Status> {
-        auth::audit_target(&request, &request.get_ref().script_id);
-        let request = request.into_inner();
-        let script_id = parse_uuid("script_id", &request.script_id)?;
-
-        self.service
-            .set_script_visibility(SetScriptVisibility {
-                script_id,
-                is_public: request.is_public,
-            })
-            .await
-            .map_err(|err| to_status(err, "set script visibility"))?;
-
-        Ok(Response::new(SetScriptVisibilityResponse {}))
-    }
-
-    async fn delete_script(
-        &self,
-        request: Request<DeleteScriptRequest>,
-    ) -> Result<Response<DeleteScriptResponse>, Status> {
-        auth::audit_target(&request, &request.get_ref().script_id);
-        let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
-
-        self.service
-            .delete_script(DeleteScript { script_id })
-            .await
-            .map_err(|err| to_status(err, "delete script"))?;
-
-        Ok(Response::new(DeleteScriptResponse {}))
-    }
-
-    async fn create_script(
-        &self,
-        request: Request<CreateScriptRequest>,
-    ) -> Result<Response<CreateScriptResponse>, Status> {
-        let actor_id = auth::session(&request)?.user_id();
-        let audit_target = auth::AuditTarget::of(&request);
-        let content = content_into_domain(request.into_inner().content)?;
-
-        let script = self
-            .service
-            .create_script(CreateScript { actor_id, content })
-            .await
-            .map_err(|err| to_status(err, "create script"))?;
-        // Only now is there something to name: the script just created.
-        audit_target.set(&script.id().to_string());
-
-        Ok(Response::new(CreateScriptResponse {
-            script: Some(script.into()),
-        }))
-    }
-
-    async fn update_script(
-        &self,
-        request: Request<UpdateScriptRequest>,
-    ) -> Result<Response<UpdateScriptResponse>, Status> {
-        auth::audit_target(&request, &request.get_ref().script_id);
-        let request = request.into_inner();
-        let script_id = parse_uuid("script_id", &request.script_id)?;
-        let content = content_into_domain(request.content)?;
-
-        let script = self
-            .service
-            .update_script(UpdateScript { script_id, content })
-            .await
-            .map_err(|err| to_status(err, "update script"))?;
-
-        Ok(Response::new(UpdateScriptResponse {
-            script: Some(script.into()),
-        }))
-    }
-
-    async fn create_icon(
-        &self,
-        request: Request<CreateIconRequest>,
-    ) -> Result<Response<CreateIconResponse>, Status> {
-        let audit_target = auth::AuditTarget::of(&request);
-        let content = request.into_inner().content;
-
-        let icon = self
-            .service
-            .create_icon(CreateIcon { content })
-            .await
-            .map_err(|err| to_status(err, "create icon"))?;
-        audit_target.set(&icon.id().to_string());
-
-        Ok(Response::new(CreateIconResponse {
-            icon_id: icon.id().to_string(),
-        }))
     }
 
     async fn list_reports(
@@ -534,26 +347,6 @@ impl AdminServiceTrait for GrpcService {
         Ok(Response::new(GetReportResponse {
             summary: Some(stored.summary.into()),
             report: stored.report,
-        }))
-    }
-
-    async fn get_script(
-        &self,
-        request: Request<GetScriptRequest>,
-    ) -> Result<Response<GetScriptResponse>, Status> {
-        let script_id = parse_uuid("script_id", &request.into_inner().script_id)?;
-
-        let details = self
-            .service
-            .get_script(GetScript { script_id })
-            .await
-            .map_err(|err| to_status(err, "get script"))?;
-
-        let content = script_content(&details.script);
-        Ok(Response::new(GetScriptResponse {
-            script: Some(details.script.into()),
-            enabled_by_count: details.enabled_by_count,
-            content: Some(content),
         }))
     }
 
@@ -641,8 +434,6 @@ impl From<Stats> for GetStatsResponse {
             user_count: stats.user_count,
             admin_count: stats.admin_count,
             open_session_count: stats.open_session_count,
-            script_count: stats.script_count,
-            public_script_count: stats.public_script_count,
             changelog_entry_count: stats.changelog_entry_count,
             total_size: stats.total_size,
         }
@@ -659,53 +450,6 @@ impl From<AuditEvent> for proto::AuditEvent {
             target_id: event.target_id().unwrap_or_default().to_string(),
             status_code: event.status_code().to_string(),
         }
-    }
-}
-
-/// Everything `UpdateScript` takes, as `script` currently stores it.
-fn script_content(script: &Script) -> proto::ScriptContent {
-    proto::ScriptContent {
-        name: script.name().to_string(),
-        is_public: script.is_public(),
-        script: script.script().to_string(),
-        description: script.description().to_string(),
-        short_description: script.short_description().to_string(),
-        allowed_domains: script.allowed_domains().to_vec(),
-        r#type: script.r#type().to_string(),
-        parameters: script
-            .parameters()
-            .iter()
-            .map(|(key, parameter)| {
-                let r#type = match parameter.parameter_type {
-                    ScriptParameterType::String => proto::script_parameter::Type::String,
-                    ScriptParameterType::Number => proto::script_parameter::Type::Number,
-                    ScriptParameterType::Boolean => proto::script_parameter::Type::Boolean,
-                };
-                (
-                    key.clone(),
-                    proto::ScriptParameter {
-                        label: parameter.label.clone(),
-                        placeholder: parameter.placeholder.clone(),
-                        r#type: r#type as i32,
-                        required: parameter.required,
-                        secret: parameter.secret,
-                        choices: parameter
-                            .choices
-                            .iter()
-                            .map(|choice| proto::script_parameter::Choice {
-                                value: choice.value.clone(),
-                                label: choice.label.clone(),
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect(),
-        icon_id: script
-            .icon_id()
-            .map(|icon_id| icon_id.to_string())
-            .unwrap_or_default(),
-        uses_browser: script.uses_browser(),
     }
 }
 
@@ -753,7 +497,6 @@ impl From<User> for proto::User {
 impl From<UserLimits> for proto::UserLimits {
     fn from(limits: UserLimits) -> Self {
         Self {
-            max_scripts: limits.max_scripts,
             max_sessions: limits.max_sessions,
             max_size: limits.max_size,
         }
@@ -772,29 +515,6 @@ impl From<Session> for proto::Session {
     }
 }
 
-impl From<Script> for proto::Script {
-    fn from(script: Script) -> Self {
-        script.metadata().clone().into()
-    }
-}
-
-impl From<ScriptMetadata> for proto::Script {
-    fn from(script: ScriptMetadata) -> Self {
-        Self {
-            id: script.id().to_string(),
-            // Owners live in the store, which doesn't serve them.
-            owner_user_id: String::new(),
-            name: script.name().to_string(),
-            short_description: script.short_description().to_string(),
-            is_public: script.is_public(),
-            r#type: script.r#type().to_string(),
-            version: script.version(),
-            last_updated: unix_secs(script.last_updated()),
-            uses_browser: script.uses_browser(),
-        }
-    }
-}
-
 /// End-to-end: a real server — `tools::auth::AuthLayer`, every real
 /// service and Postgres storage — wired exactly as `lib.rs` does, driven
 /// over the network with fixture users and sessions inserted straight into
@@ -805,16 +525,10 @@ mod tests {
     use super::proto::admin_service_client::AdminServiceClient;
     use super::*;
     use crate::tools::postgres::TestDatabase;
-    use crate::tools::store::{StoreScript, fake_store, fake_store_script};
     use sqlx::PgPool;
     use tonic::transport::Channel;
 
     async fn start_server() -> (String, TestDatabase) {
-        start_server_with(Vec::new()).await
-    }
-
-    /// [`start_server`], its store serving `scripts`.
-    async fn start_server_with(scripts: Vec<StoreScript>) -> (String, TestDatabase) {
         let database = TestDatabase::create().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -824,7 +538,6 @@ mod tests {
             crate::serve(
                 listener,
                 pool,
-                Arc::new(fake_store(scripts)),
                 crate::domains::users::AdminBootstrap::Nobody,
             )
             .await
@@ -906,7 +619,6 @@ mod tests {
         assert_eq!(
             response.users[1].limits,
             Some(proto::UserLimits {
-                max_scripts: 5,
                 max_sessions: 1,
                 max_size: 5 * 1024 * 1024,
             })
@@ -1005,16 +717,7 @@ mod tests {
         let (url, database) = start_server().await;
         let (_, admin_token) = insert_user(&database, "root", "admin").await;
         let (user_id, user_token) = insert_user(&database, "alice", "user").await;
-        let (bystander_id, _) = insert_user(&database, "bob", "user").await;
-        // Scripts live in the store: what a user enabled names its ids.
-        sqlx::query(
-            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
-        )
-        .bind(bystander_id)
-        .bind(Uuid::now_v7())
-        .execute(&*database)
-        .await
-        .unwrap();
+        insert_user(&database, "bob", "user").await;
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
         for id in [first, second] {
@@ -1051,8 +754,6 @@ mod tests {
                 user_count: 2,
                 admin_count: 1,
                 open_session_count: 2,
-                script_count: 0,
-                public_script_count: 0,
                 changelog_entry_count: 0,
                 total_size: 6,
             }
@@ -1089,26 +790,8 @@ mod tests {
         .execute(&*database)
         .await
         .unwrap();
-        let script_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO scripts (id, user_id, version, script, last_updated, is_public) VALUES ($1, $2, 1, 'return {}', 1700000000, TRUE)",
-        )
-        .bind(script_id)
-        .bind(user_id)
-        .execute(&*database)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
-        )
-        .bind(user_id)
-        .bind(script_id)
-        .execute(&*database)
-        .await
-        .unwrap();
         let mut client = client(&url).await;
         let limits = proto::UserLimits {
-            max_scripts: 20,
             max_sessions: 3,
             max_size: 100 * 1024 * 1024,
         };
@@ -1139,7 +822,6 @@ mod tests {
         assert_eq!(user.total_size, 3);
         assert_eq!(details.sessions.len(), 2);
         assert_eq!(details.open_sessions, 1);
-        assert_eq!(details.enabled_scripts, 1);
         // The change is audited, naming the user.
         let response = client
             .list_audit_events(authorized(
@@ -1231,181 +913,11 @@ mod tests {
 
         let err = client(&url)
             .await
-            .list_scripts(authorized(ListScriptsRequest::default(), &admin_token))
+            .list_users(authorized(ListUsersRequest::default(), &admin_token))
             .await
             .unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    }
-
-    fn script_content(name: &str, icon_id: &str) -> Option<proto::ScriptContent> {
-        Some(proto::ScriptContent {
-            name: name.to_string(),
-            is_public: true,
-            script: "return { run = function(parameters) end }".to_string(),
-            description: "Fetches statements".to_string(),
-            short_description: "Statements".to_string(),
-            allowed_domains: vec!["example.com".to_string()],
-            r#type: "scraper".to_string(),
-            parameters: HashMap::from([(
-                "password".to_string(),
-                proto::ScriptParameter {
-                    label: "Mot de passe".to_string(),
-                    placeholder: String::new(),
-                    r#type: proto::script_parameter::Type::String as i32,
-                    required: true,
-                    secret: true,
-                    choices: Vec::new(),
-                },
-            )]),
-            icon_id: icon_id.to_string(),
-            uses_browser: true,
-        })
-    }
-
-    #[tokio::test]
-    #[allow(
-        deprecated,
-        reason = "drives the retired script and icon writes, to check they're refused"
-    )]
-    async fn script_and_icon_writes_are_refused_for_the_store() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let mut client = client(&url).await;
-        let script_id = Uuid::now_v7().to_string();
-
-        let codes = [
-            client
-                .create_icon(authorized(
-                    CreateIconRequest {
-                        content: vec![1, 2, 3],
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err()
-                .code(),
-            client
-                .create_script(authorized(
-                    CreateScriptRequest {
-                        content: script_content("Ameli", ""),
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err()
-                .code(),
-            client
-                .update_script(authorized(
-                    UpdateScriptRequest {
-                        script_id: script_id.clone(),
-                        content: script_content("Ameli", ""),
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err()
-                .code(),
-            client
-                .set_script_visibility(authorized(
-                    SetScriptVisibilityRequest {
-                        script_id: script_id.clone(),
-                        is_public: false,
-                    },
-                    &admin_token,
-                ))
-                .await
-                .unwrap_err()
-                .code(),
-            client
-                .delete_script(authorized(DeleteScriptRequest { script_id }, &admin_token))
-                .await
-                .unwrap_err()
-                .code(),
-        ];
-
-        assert_eq!(codes, [tonic::Code::FailedPrecondition; 5]);
-        let (scripts, icons): (i64, i64) =
-            sqlx::query_as("SELECT (SELECT COUNT(*) FROM scripts), (SELECT COUNT(*) FROM icons)")
-                .fetch_one(&*database)
-                .await
-                .unwrap();
-        assert_eq!((scripts, icons), (0, 0));
-    }
-
-    #[tokio::test]
-    #[allow(
-        deprecated,
-        reason = "drives the retired script and icon writes, to check they're refused"
-    )]
-    async fn a_regular_user_cant_write_scripts_or_icons() {
-        let (url, database) = start_server().await;
-        let (_, token) = insert_user(&database, "alice", "user").await;
-        let mut client = client(&url).await;
-
-        let err = client
-            .create_icon(authorized(
-                CreateIconRequest {
-                    content: vec![1, 2, 3],
-                },
-                &token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-
-        let err = client
-            .create_script(authorized(
-                CreateScriptRequest {
-                    content: script_content("Ameli", ""),
-                },
-                &token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-
-        let err = client
-            .update_script(authorized(
-                UpdateScriptRequest {
-                    script_id: Uuid::now_v7().to_string(),
-                    content: script_content("Ameli", ""),
-                },
-                &token,
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
-
-        let (scripts, icons): (i64, i64) =
-            sqlx::query_as("SELECT (SELECT COUNT(*) FROM scripts), (SELECT COUNT(*) FROM icons)")
-                .fetch_one(&*database)
-                .await
-                .unwrap();
-        assert_eq!((scripts, icons), (0, 0));
-    }
-
-    #[tokio::test]
-    #[allow(
-        deprecated,
-        reason = "drives the retired script and icon writes, to check they're refused"
-    )]
-    async fn rejects_invalid_script_writes_before_refusing_them() {
-        let (url, database) = start_server().await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let mut client = client(&url).await;
-
-        for content in [
-            None,
-            script_content("", ""),
-            script_content("Ameli", "not-a-uuid"),
-        ] {
-            let err = client
-                .create_script(authorized(CreateScriptRequest { content }, &admin_token))
-                .await
-                .unwrap_err();
-            assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        }
     }
 
     async fn insert_report(
@@ -1706,54 +1218,5 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(response.total, 2);
-    }
-
-    #[tokio::test]
-    async fn get_script_tells_how_many_users_enabled_it() {
-        let served = fake_store_script("Ameli", 1_700_000_000);
-        let script_id = served.id;
-        let (url, database) = start_server_with(vec![served]).await;
-        let (_, admin_token) = insert_user(&database, "root", "admin").await;
-        let (alice_id, _) = insert_user(&database, "alice", "user").await;
-        let mut client = client(&url).await;
-        sqlx::query(
-            "INSERT INTO user_scripts (user_id, script_id, enabled_at) VALUES ($1, $2, 1700000000)",
-        )
-        .bind(alice_id)
-        .bind(script_id)
-        .execute(&*database)
-        .await
-        .unwrap();
-
-        let response = client
-            .get_script(authorized(
-                GetScriptRequest {
-                    script_id: script_id.to_string(),
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-        let listed = client
-            .list_scripts(authorized(
-                ListScriptsRequest {
-                    page: page(10),
-                    ..Default::default()
-                },
-                &admin_token,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
-
-        assert_eq!(response.enabled_by_count, 1);
-        let content = response.content.unwrap();
-        assert_eq!(content.name, "Ameli");
-        assert_eq!(content.script, crate::tools::store::FAKE_SOURCE);
-        assert_eq!(listed.total, 1);
-        assert_eq!(listed.scripts[0].id, script_id.to_string());
-        assert_eq!(listed.scripts[0].owner_user_id, "");
-        assert!(listed.scripts[0].is_public);
     }
 }

@@ -16,8 +16,9 @@ service UsageService {
 
 // A user's quotas.
 message Limits {
-  // Scripts the user may have enabled at once.
-  uint32 max_scripts = 1;
+  // The server no longer bounds scripts: it knows nothing of them.
+  reserved 1;
+  reserved "max_scripts";
   // Sessions (logged-in devices) the user may have open at once.
   uint32 max_sessions = 2;
   // Bytes the user may store.
@@ -28,8 +29,9 @@ message Limits {
 // limit after an admin lowered it: what the user already stores is kept,
 // and only further writes are blocked.
 message Usage {
-  // Scripts enabled.
-  uint32 enabled_scripts = 1;
+  // The server no longer counts enabled scripts: it knows nothing of them.
+  reserved 1;
+  reserved "enabled_scripts";
   // Sessions open that count toward the limit: admin sessions (see
   // `users.v1.FinishLoginRequest.admin_session`) don't.
   uint32 open_sessions = 2;

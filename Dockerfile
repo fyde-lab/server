@@ -28,9 +28,7 @@ WORKDIR /app
 COPY --from=builder /build/target/release/fyde-server /app/fyde-server
 
 # Set DATABASE_URL to the Postgres database to use, e.g.
-# postgres://fyde:secret@db:5432/fyde (created on first start if missing),
-# and FYDE_STORE_URL to the script store (fyde-lab/store) to read scripts
-# from, e.g. https://store.example.com (required).
+# postgres://fyde:secret@db:5432/fyde (created on first start if missing).
 EXPOSE 40051 40052
 
 USER 10001:10001

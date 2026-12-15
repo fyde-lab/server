@@ -27,12 +27,12 @@ fn temp_data_dir() -> std::path::PathBuf {
 fn config(url: &str, data_dir: &std::path::Path) -> ClientConfig {
     ClientConfig {
         url: url.to_string(),
+        store_url: "http://127.0.0.1:9".to_string(),
         client_name: "test".to_string(),
         storage: Storage::Disk(data_dir.to_path_buf()),
         // Nothing here runs an on-device model, so nothing is ever
         // downloaded there.
         models_dir: std::env::temp_dir().join("fyde-server-test-models"),
-        attribute_model_idle_timeout: None,
         background_jobs: fyde_sdk::BackgroundJobs::default(),
         log_level: fyde_sdk::LogLevel::Off,
         on_log: None,

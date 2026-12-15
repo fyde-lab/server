@@ -3818,7 +3818,6 @@ mod tests {
         let mut storage = MockUsersStorage::new();
         let user_id = Uuid::now_v7();
         let limits = UserLimits {
-            max_scripts: 20,
             max_sessions: 3,
             max_size: 100 * 1024 * 1024,
         };

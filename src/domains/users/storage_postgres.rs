@@ -153,7 +153,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn insert(&self, user: &User) -> Result<()> {
         let mut conn = self.connection().await?;
         sqlx::query(
-            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO users (id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_sessions, max_size) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(user.id)
         .bind(&user.username)
@@ -163,7 +163,6 @@ impl UsersStorage for PostgresUsersStorage {
         .bind(user.language.to_string())
         .bind(to_unix_secs(user.created_at)?)
         .bind(user.role.to_string())
-        .bind(i64::from(user.limits.max_scripts))
         .bind(i64::from(user.limits.max_sessions))
         .bind(to_bigint(user.limits.max_size)?)
         .execute(&mut *conn)
@@ -182,7 +181,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_username(&self, username: &str) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size, deleted_at FROM users WHERE username = $1 AND deleted_at IS NULL",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_sessions, max_size, deleted_at FROM users WHERE username = $1 AND deleted_at IS NULL",
         )
         .bind(username)
         .fetch_optional(&mut *conn)
@@ -199,7 +198,7 @@ impl UsersStorage for PostgresUsersStorage {
     async fn fetch_by_id(&self, user_id: Uuid) -> Result<Option<User>> {
         let mut conn = self.connection().await?;
         let row = sqlx::query(
-            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_scripts, max_sessions, max_size, deleted_at FROM users WHERE id = $1",
+            "SELECT id, username, opaque_record, encrypted_master_key, total_size, language, created_at, role, max_sessions, max_size, deleted_at FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&mut *conn)
@@ -388,7 +387,7 @@ impl UsersStorage for PostgresUsersStorage {
         };
         let mut list = QueryBuilder::new(
             "SELECT u.id, u.username, u.opaque_record, u.encrypted_master_key, u.total_size, \
-             u.language, u.created_at, u.role, u.max_scripts, u.max_sessions, u.max_size, \
+             u.language, u.created_at, u.role, u.max_sessions, u.max_size, \
              u.deleted_at \
              FROM users u",
         );
@@ -436,18 +435,15 @@ impl UsersStorage for PostgresUsersStorage {
 
     async fn set_limits(&self, user_id: Uuid, limits: &UserLimits) -> Result<()> {
         let mut conn = self.connection().await?;
-        let result = sqlx::query(
-            "UPDATE users SET max_scripts = $1, max_sessions = $2, max_size = $3 WHERE id = $4",
-        )
-        .bind(i64::from(limits.max_scripts))
-        .bind(i64::from(limits.max_sessions))
-        .bind(to_bigint(limits.max_size)?)
-        .bind(user_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(|err| {
-            UsersError::Storage(format!("failed to set the limits of user {user_id}: {err}"))
-        })?;
+        let result = sqlx::query("UPDATE users SET max_sessions = $1, max_size = $2 WHERE id = $3")
+            .bind(i64::from(limits.max_sessions))
+            .bind(to_bigint(limits.max_size)?)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                UsersError::Storage(format!("failed to set the limits of user {user_id}: {err}"))
+            })?;
 
         if result.rows_affected() == 0 {
             return Err(UsersError::NotFound);
@@ -568,7 +564,6 @@ fn row_to_user(row: sqlx::postgres::PgRow) -> Result<User> {
         created_at: from_unix_secs(row.try_get("created_at").map_err(storage_err)?),
         role: role.parse().map_err(storage_err)?,
         limits: UserLimits {
-            max_scripts: quota(&row, "max_scripts")?,
             max_sessions: quota(&row, "max_sessions")?,
             max_size: quota(&row, "max_size")?,
         },
@@ -612,7 +607,6 @@ mod tests {
             created_at: from_unix_secs(1_700_000_000),
             role: Role::User,
             limits: UserLimits {
-                max_scripts: 7,
                 max_sessions: 2,
                 max_size: 10 * 1024 * 1024 * 1024,
             },
@@ -991,7 +985,6 @@ mod tests {
         let user = user("alice");
         storage.insert(&user).await.unwrap();
         let limits = UserLimits {
-            max_scripts: 0,
             max_sessions: u32::MAX,
             max_size: i64::MAX as u64,
         };

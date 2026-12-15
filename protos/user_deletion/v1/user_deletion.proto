@@ -3,8 +3,7 @@ syntax = "proto3";
 package user_deletion.v1;
 
 // Lets a signed-in user delete their own user and everything it holds on
-// the server: its sessions (every device is signed out), enabled scripts,
-// changelog entries (the whole encrypted vault), and the user itself (its
+// the server: its sessions (every device is signed out), changelog entries (the whole encrypted vault), and the user itself (its
 // OPAQUE record, wrapped master key and recovery key). Reports uploaded
 // from its runs aren't touched: they were never linked to it.
 //

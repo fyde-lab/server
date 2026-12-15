@@ -59,12 +59,10 @@ impl UsageServiceTrait for GrpcService {
 
         Ok(Response::new(GetUsageResponse {
             limits: Some(Limits {
-                max_scripts: usage.limits.max_scripts,
                 max_sessions: usage.limits.max_sessions,
                 max_size: usage.limits.max_size,
             }),
             usage: Some(Usage {
-                enabled_scripts: saturating_u32(usage.enabled_scripts),
                 open_sessions: saturating_u32(usage.open_sessions),
                 total_size: usage.total_size,
             }),
@@ -90,7 +88,6 @@ mod tests {
             crate::serve(
                 listener,
                 pool,
-                crate::unreachable_store(),
                 crate::domains::users::AdminBootstrap::Nobody,
             )
             .await
@@ -117,8 +114,8 @@ mod tests {
         let user_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO users (id, username, opaque_record, created_at, role, total_size, language, \
-             max_scripts, max_sessions, max_size) \
-             VALUES ($1, 'alice', $2, 1700000000, 'user', 42, 'en', 20, 3, 1000)",
+             max_sessions, max_size) \
+             VALUES ($1, 'alice', $2, 1700000000, 'user', 42, 'en', 3, 1000)",
         )
         .bind(user_id)
         .bind(vec![1u8, 2, 3])
@@ -155,12 +152,10 @@ mod tests {
             response,
             GetUsageResponse {
                 limits: Some(Limits {
-                    max_scripts: 20,
                     max_sessions: 3,
                     max_size: 1000,
                 }),
                 usage: Some(Usage {
-                    enabled_scripts: 0,
                     open_sessions: 1,
                     total_size: 42,
                 }),
