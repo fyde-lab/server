@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
   pull_request:
+    # labeled/unlabeled: re-run when `breaking-change` (see buf breaking) is
+    # added or removed.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -22,13 +25,19 @@ jobs:
           fetch-depth: 0
 
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          # Authenticated, so fetching buf isn't throttled by the runner IP's
+          # shared anonymous GitHub API rate limit.
+          github_token: ${{ github.token }}
 
       - name: buf lint
         working-directory: protos
         run: buf lint
 
+      # A PR labeled `breaking-change` breaks the protos on purpose (its
+      # clients' PRs land with it), so the check is skipped for it.
       - name: buf breaking
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-change')
         working-directory: protos
         run: buf breaking --against '../.git#ref=origin/${{ github.event.pull_request.base.ref }},subdir=protos'
 
@@ -40,6 +49,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          # Authenticated, so fetching buf isn't throttled by the runner IP's
+          # shared anonymous GitHub API rate limit.
+          github_token: ${{ github.token }}
 
       - name: buf registry login
         env:
@@ -65,6 +78,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          # Authenticated, so fetching buf isn't throttled by the runner IP's
+          # shared anonymous GitHub API rate limit.
+          github_token: ${{ github.token }}
       - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
       - name: cargo fmt --check
         run: nix-shell --run "cargo fmt --check"
@@ -92,6 +109,10 @@ jobs:
       # fyde-sdk is a git dev-dependency (used by tests/) whose build.rs
       # fetches the protos from the BSR with `buf`.
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          # Authenticated, so fetching buf isn't throttled by the runner IP's
+          # shared anonymous GitHub API rate limit.
+          github_token: ${{ github.token }}
 
       - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
 
@@ -133,6 +154,10 @@ jobs:
           path: server
 
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          # Authenticated, so fetching buf isn't throttled by the runner IP's
+          # shared anonymous GitHub API rate limit.
+          github_token: ${{ github.token }}
 
       - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
 

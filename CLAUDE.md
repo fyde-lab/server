@@ -46,7 +46,8 @@ task lint-protos            # = cd protos && buf lint
 One buf module, published by CI on every push to `master` to `buf.build/fyde-lab/api`, which
 is where `../sdk` fetches it from. This server compiles `protos/` directly, so a proto change
 and its implementation land in the same commit. A proto change is done only when `buf lint`
-passes; CI also runs `buf breaking` against the PR base, so breaking changes fail.
+passes; CI also runs `buf breaking` against the PR base, so breaking changes fail, unless
+the PR carries the `breaking-change` label (a deliberate break, its clients' PRs landing with it).
 
 ## Architecture
 
@@ -209,7 +210,7 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   cached 30 s; `MockStoreClient`/`fake_store` in tests). The store is the source of truth: it
   owns scripts, their versions, review and icons, and serves only each script's latest
   approved version (all public). This server keeps only `user_scripts` (which user enabled
-  which store id, no foreign key since migration `0002`), so `enable` asks the store first
+  which store id, no foreign key since migration `0004`), so `enable` asks the store first
   (outside the unit of work: never wait on the network holding the lock) and answers
   `NotFound` for an id it doesn't serve; an enabled script the store dropped is left out of
   `ListUserScripts` without shifting its pages. Listings page in memory over the store's

@@ -442,7 +442,7 @@ impl Service for DefaultService {
                 let entry = ChangelogEntry {
                     id: self.uuid_provider.generate(),
                     user_id,
-                    session_id: Some(session_id),
+                    session_id,
                     size_byte,
                     encrypted_content,
                 };
@@ -588,7 +588,7 @@ mod tests {
     fn recording(entry: &ChangelogEntry) -> RecordEntry {
         RecordEntry {
             user_id: entry.user_id(),
-            session_id: entry.session_id().unwrap(),
+            session_id: entry.session_id(),
             encrypted_content: entry.encrypted_content().to_vec(),
         }
     }

@@ -40,7 +40,6 @@ pub struct ScriptParameter {
     /// The only values a [`ScriptParameterType::String`] parameter accepts,
     /// offered by the client as a select, in this order. Empty means free
     /// input.
-    #[serde(default)]
     pub choices: Vec<ScriptParameterChoice>,
 }
 
@@ -58,11 +57,9 @@ pub struct ScriptParameterChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScriptSettings {
     /// Keyed by the parameter's machine name.
-    #[serde(default)]
     pub parameters: HashMap<String, ScriptParameter>,
     /// The only hosts (or subdomains of them) this script's HTTP/browser
     /// calls may reach. Empty means unrestricted.
-    #[serde(default)]
     pub allowed_domains: Vec<String>,
 }
 
@@ -439,16 +436,6 @@ impl FakeScript {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_parameter_without_choices_reads_with_none() {
-        let settings: ScriptSettings = serde_json::from_str(
-            r#"{"parameters":{"username":{"label":"Identifiant","parameter_type":"string"}}}"#,
-        )
-        .unwrap();
-
-        assert_eq!(settings.parameters["username"].choices, Vec::new());
-    }
 
     #[test]
     fn fake_script_overrides_defaults() {
