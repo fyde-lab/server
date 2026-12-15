@@ -96,8 +96,6 @@ mod tests {
         DefaultService as DefaultChangelogService, PostgresChangelogStorage,
     };
     use crate::domains::errors::DefaultErrorsService;
-    use crate::domains::icons::{DefaultIconsService, PostgresIconsStorage};
-    use crate::domains::scripts::{DefaultScriptsService, PostgresScriptsStorage};
     use crate::domains::sessions::{
         DefaultSessionsService, NewSession, PostgresSessionsStorage, Session, SessionsService,
     };
@@ -159,24 +157,9 @@ mod tests {
             sessions.clone(),
             transactor.clone(),
         ));
-        let icons = Arc::new(DefaultIconsService::new(
-            Arc::new(PostgresIconsStorage::new(pool.clone())),
-            uuid.clone(),
-            clock.clone(),
-            transactor.clone(),
-        ));
-        let scripts = Arc::new(DefaultScriptsService::new(
-            Arc::new(PostgresScriptsStorage::new(pool.clone())),
-            users.clone(),
-            icons,
-            uuid,
-            clock,
-            transactor.clone(),
-        ));
         let service = Arc::new(DefaultUserDeletionService::new(
             users.clone(),
             sessions.clone(),
-            scripts,
             changelog,
             transactor,
         ));

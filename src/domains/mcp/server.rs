@@ -27,9 +27,8 @@ use crate::tools::logging;
 /// Where the MCP endpoint lives, e.g. `http://127.0.0.1:40052/mcp`.
 pub const MCP_PATH: &str = "/mcp";
 
-/// The largest request body accepted: a script's source is up to 1 MiB and
-/// an icon 1 MiB, inflated by JSON escaping and base64.
-const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// The largest request body accepted: no tool takes anything near it.
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 /// How long a request may take to produce its response. Every tool is a
 /// quick unary call, nothing streams.
@@ -416,31 +415,23 @@ mod tests {
         assert_eq!(
             tools,
             [
-                "create_icon",
-                "create_script",
                 "delete_client",
-                "delete_script",
                 "delete_user",
                 "get_client",
-                "get_icon",
                 "get_report",
-                "get_script",
                 "get_stats",
                 "get_stats_history",
                 "get_user",
                 "list_audit_events",
                 "list_clients",
                 "list_reports",
-                "list_scripts",
                 "list_sessions",
                 "list_users",
                 "revoke_session",
                 "revoke_user_sessions",
                 "set_client",
-                "set_script_visibility",
                 "set_user_limits",
                 "set_user_role",
-                "update_script",
             ]
         );
     }
@@ -632,13 +623,12 @@ mod tests {
         // A user starts with the default quotas.
         assert_eq!(
             user["user"]["limits"],
-            json!({ "max_scripts": 5, "max_sessions": 1, "max_size": 5 * 1024 * 1024 }),
+            json!({ "max_sessions": 1, "max_size": 5 * 1024 * 1024 }),
             "{user}"
         );
         assert_eq!(user["open_sessions"], 1, "{user}");
-        assert_eq!(user["enabled_scripts"], 0, "{user}");
 
-        let limits = json!({ "max_scripts": 50, "max_sessions": 10, "max_size": 1_000_000_000u64 });
+        let limits = json!({ "max_sessions": 10, "max_size": 1_000_000_000u64 });
         let done = output(
             call(
                 &client,
@@ -667,7 +657,7 @@ mod tests {
                 "set_user_limits",
                 json!({
                     "user_id": other_id.to_string(),
-                    "limits": { "max_scripts": 1, "max_sessions": 1, "max_size": u64::MAX },
+                    "limits": { "max_sessions": 1, "max_size": u64::MAX },
                 }),
             )
             .await,
@@ -703,67 +693,6 @@ mod tests {
         assert!(
             history["samples"].as_array().unwrap().len() <= 1,
             "{history}"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_admin_creates_reads_and_updates_a_script() {
-        let (url, database) = start_server().await;
-        let (admin_id, token) = insert_user(&database, "root", "admin").await;
-        let client = connect(&url, &token).await;
-        let content = json!({
-            "name": "Impots",
-            "script": "return 1",
-            "type": "scraper",
-            "allowed_domains": ["impots.gouv.fr"],
-            "parameters": {
-                "method": {
-                    "label": "Méthode",
-                    "choices": [{ "value": "sms", "label": "SMS" }],
-                },
-            },
-        });
-
-        let created = output(call(&client, "create_script", json!({ "content": content })).await);
-        assert_eq!(created["owner_user_id"], admin_id.to_string());
-        assert_eq!(created["version"], 1);
-        let script_id = created["id"].as_str().unwrap().to_string();
-
-        let mut updated_content = content.clone();
-        updated_content["script"] = json!("return 2");
-        let updated = output(
-            call(
-                &client,
-                "update_script",
-                json!({ "script_id": script_id, "content": updated_content }),
-            )
-            .await,
-        );
-        assert_eq!(updated["version"], 2);
-
-        // Its creation is audited with the new script's id, as over gRPC.
-        let page = output(
-            call(
-                &client,
-                "list_audit_events",
-                json!({ "target_id": script_id }),
-            )
-            .await,
-        );
-        let methods: Vec<_> = page["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|event| event["method"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(methods, ["mcp/update_script", "mcp/create_script"]);
-
-        let fetched = output(call(&client, "get_script", json!({ "script_id": script_id })).await);
-        assert_eq!(fetched["script"], "return 2");
-        assert_eq!(fetched["type"], "scraper");
-        assert_eq!(
-            fetched["parameters"]["method"]["choices"][0]["value"],
-            "sms"
         );
     }
 

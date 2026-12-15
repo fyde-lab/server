@@ -69,8 +69,6 @@ mod tests {
             user_count: 3,
             admin_count: 1,
             open_session_count: 4,
-            script_count: 2,
-            public_script_count: 1,
             changelog_entry_count: 10,
             total_size: 1024,
         }

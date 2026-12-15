@@ -5,7 +5,6 @@ use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
 use crate::domains::changelog;
-use crate::domains::scripts::{self, ScriptsService};
 use crate::domains::sessions::{self, SessionsService};
 use crate::domains::users::{self, Role, User, UsersError, UsersService};
 use crate::tools::transactor::Transactor;
@@ -33,7 +32,6 @@ fn storage_err<E: std::fmt::Display>(
 pub struct DefaultUserDeletionService {
     users: Arc<dyn UsersService>,
     sessions: Arc<dyn SessionsService>,
-    scripts: Arc<dyn ScriptsService>,
     changelog: Arc<dyn changelog::Service>,
     transactor: Arc<dyn Transactor>,
 }
@@ -42,14 +40,12 @@ impl DefaultUserDeletionService {
     pub fn new(
         users: Arc<dyn UsersService>,
         sessions: Arc<dyn SessionsService>,
-        scripts: Arc<dyn ScriptsService>,
         changelog: Arc<dyn changelog::Service>,
         transactor: Arc<dyn Transactor>,
     ) -> Self {
         Self {
             users,
             sessions,
-            scripts,
             changelog,
             transactor,
         }
@@ -79,12 +75,6 @@ impl DefaultUserDeletionService {
     async fn erase(&self, user: &User) -> Result<()> {
         let user_id = user.id();
 
-        self.scripts
-            .delete_all_for_user(scripts::DeleteUserScripts { user_id })
-            .await
-            .map_err(storage_err(format!(
-                "failed to delete the scripts of user {user_id}"
-            )))?;
         self.changelog
             .delete_all_for_user(changelog::DeleteUserEntries { user_id })
             .await
@@ -262,8 +252,8 @@ impl UserDeletionService for DefaultUserDeletionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::changelog::ChangelogError;
     use crate::domains::changelog::MockService as MockChangelogService;
-    use crate::domains::scripts::{MockScriptsService, ScriptsError};
     use crate::domains::sessions::{MockSessionsService, SessionsError};
     use crate::domains::users::{FakeUser, MockUsersService};
     use crate::tools::transactor::FakeTransactor;
@@ -275,7 +265,6 @@ mod tests {
     struct Mocks {
         users: MockUsersService,
         sessions: MockSessionsService,
-        scripts: MockScriptsService,
         changelog: MockChangelogService,
     }
 
@@ -284,7 +273,6 @@ mod tests {
             Self {
                 users: MockUsersService::new(),
                 sessions: MockSessionsService::new(),
-                scripts: MockScriptsService::new(),
                 changelog: MockChangelogService::new(),
             }
         }
@@ -293,7 +281,6 @@ mod tests {
             DefaultUserDeletionService::new(
                 Arc::new(self.users),
                 Arc::new(self.sessions),
-                Arc::new(self.scripts),
                 Arc::new(self.changelog),
                 transactor,
             )
@@ -312,12 +299,6 @@ mod tests {
     /// Sets up every step of erasing `user`.
     fn expect_erasure(mocks: &mut Mocks, user: &User) {
         let user_id = user.id();
-        mocks
-            .scripts
-            .expect_delete_all_for_user()
-            .with(eq(scripts::DeleteUserScripts { user_id }))
-            .times(1)
-            .return_once(|_| Ok(1));
         mocks
             .changelog
             .expect_delete_all_for_user()
@@ -399,10 +380,10 @@ mod tests {
         // Mocks
         expect_user(&mut mocks.users, &user);
         mocks
-            .scripts
+            .changelog
             .expect_delete_all_for_user()
             .times(1)
-            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
+            .return_once(|_| Err(ChangelogError::Storage("boom".to_string())));
         // No further expectations: nothing after the failure must run.
 
         // Run
@@ -725,7 +706,7 @@ mod tests {
         let failing = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
         let erased = FakeUser::new().with_deleted_at(UNIX_EPOCH).build();
 
-        // Mocks: `failing`'s erasure stops at its scripts.
+        // Mocks: `failing`'s erasure stops at its changelog entries.
         expect_marked(
             &mut mocks.users,
             10,
@@ -734,13 +715,13 @@ mod tests {
         );
         expect_user(&mut mocks.users, &failing);
         mocks
-            .scripts
+            .changelog
             .expect_delete_all_for_user()
-            .with(eq(scripts::DeleteUserScripts {
+            .with(eq(changelog::DeleteUserEntries {
                 user_id: failing.id(),
             }))
             .times(1)
-            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
+            .return_once(|_| Err(ChangelogError::Storage("boom".to_string())));
         expect_user(&mut mocks.users, &erased);
         expect_erasure(&mut mocks, &erased);
 
@@ -780,13 +761,13 @@ mod tests {
         );
         expect_user(&mut mocks.users, &failing);
         mocks
-            .scripts
+            .changelog
             .expect_delete_all_for_user()
-            .with(eq(scripts::DeleteUserScripts {
+            .with(eq(changelog::DeleteUserEntries {
                 user_id: failing.id(),
             }))
             .times(1)
-            .return_once(|_| Err(ScriptsError::Storage("boom".to_string())));
+            .return_once(|_| Err(ChangelogError::Storage("boom".to_string())));
         expect_user(&mut mocks.users, &erased);
         expect_erasure(&mut mocks, &erased);
 

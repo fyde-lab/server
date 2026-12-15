@@ -20,10 +20,8 @@ use domains::changelog::{
 };
 use domains::clients::{self, DefaultClientsService, PostgresClientsStorage};
 use domains::errors::{DefaultErrorsService, ErrorsService};
-use domains::icons::{self, DefaultIconsService, PostgresIconsStorage};
 use domains::mcp;
 use domains::reports::{self, DefaultReportsService, PostgresReportsStorage};
-use domains::scripts::{self, DefaultScriptsService, PostgresScriptsStorage};
 use domains::sessions::{self, DefaultSessionsService, PostgresSessionsStorage};
 use domains::stats::{self, DefaultStatsService, PostgresStatsStorage};
 use domains::status;
@@ -152,14 +150,6 @@ pub(crate) async fn serve_with_limits(
     let clients_service: Arc<dyn clients::ClientsService> =
         Arc::new(DefaultClientsService::new(Arc::new(clients_storage)));
 
-    let icons_storage = PostgresIconsStorage::new(pool.clone());
-    let icons_service: Arc<dyn icons::IconsService> = Arc::new(DefaultIconsService::new(
-        Arc::new(icons_storage),
-        uuid_provider.clone(),
-        clock_provider.clone(),
-        transactor.clone(),
-    ));
-
     let reports_storage = PostgresReportsStorage::new(pool.clone());
     let reports_service: Arc<dyn reports::ReportsService> = Arc::new(DefaultReportsService::new(
         Arc::new(reports_storage),
@@ -174,33 +164,21 @@ pub(crate) async fn serve_with_limits(
         clock_provider.clone(),
     ));
 
-    let stats_storage = PostgresStatsStorage::new(pool.clone());
+    let stats_storage = PostgresStatsStorage::new(pool);
     let stats_service: Arc<dyn stats::StatsService> = Arc::new(DefaultStatsService::new(
         Arc::new(stats_storage),
         clock_provider.clone(),
     ));
 
-    let scripts_storage = PostgresScriptsStorage::new(pool);
-    let scripts_service: Arc<dyn scripts::ScriptsService> = Arc::new(DefaultScriptsService::new(
-        Arc::new(scripts_storage),
-        users_service.clone(),
-        icons_service.clone(),
-        uuid_provider,
-        clock_provider,
-        transactor.clone(),
-    ));
-
     let usage_service: Arc<dyn usage::UsageService> = Arc::new(DefaultUsageService::new(
         users_service.clone(),
         sessions_service.clone(),
-        scripts_service.clone(),
     ));
 
     let user_deletion_service: Arc<dyn user_deletion::UserDeletionService> =
         Arc::new(DefaultUserDeletionService::new(
             users_service.clone(),
             sessions_service.clone(),
-            scripts_service.clone(),
             changelog_service.clone(),
             transactor.clone(),
         ));
@@ -212,8 +190,6 @@ pub(crate) async fn serve_with_limits(
     let admin_service: Arc<dyn admin::AdminService> = Arc::new(DefaultAdminService::new(
         users_service.clone(),
         sessions_service.clone(),
-        scripts_service.clone(),
-        icons_service.clone(),
         changelog_service.clone(),
         reports_service.clone(),
         user_deletion_service.clone(),
@@ -231,7 +207,6 @@ pub(crate) async fn serve_with_limits(
             mcp::AdminTools::new(
                 admin_service.clone(),
                 clients_service.clone(),
-                icons_service.clone(),
                 audit_service.clone(),
             ),
             sessions_service.clone(),
@@ -266,8 +241,6 @@ pub(crate) async fn serve_with_limits(
         ))
         .add_service(user_deletion::server(user_deletion_service))
         .add_service(changelog::server(changelog_service))
-        .add_service(scripts::server(scripts_service))
-        .add_service(icons::server(icons_service))
         .add_service(usage::server(usage_service))
         .add_service(reports::server(reports_service))
         .add_service(status::server())

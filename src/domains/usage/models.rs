@@ -15,9 +15,6 @@ pub struct GetUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserUsage {
     pub limits: UserLimits,
-    /// Scripts the user has enabled, bounded by
-    /// [`UserLimits::max_scripts`].
-    pub enabled_scripts: u64,
     /// Sessions the user has open, admin ones aside, bounded by
     /// [`UserLimits::max_sessions`].
     pub open_sessions: u64,

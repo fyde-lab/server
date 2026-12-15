@@ -124,7 +124,7 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   the calling session stays open. It only needs a session: the old password is checked
   client-side, not proven to the server.
 - **user_deletion** (`user_deletion.v1.UserDeletionService`) — no storage: erases a
-  user and everything it holds through each owning domain (sessions, `user_scripts`, changelog
+  user and everything it holds through each owning domain (sessions, changelog
   entries, the user row with its OPAQUE record, master and recovery keys and limits), in one
   unit of work per user. A user may only delete itself; admins delete others. A user deleting
   itself (`StartDeleteUser`/`FinishDeleteUser`) first proves its password again with
@@ -146,14 +146,13 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
 - **users / quotas** — the server knows no account, plan nor role beyond the admin flag
   (`users.role`): those live in the admin panel's own database, which pushes a user's quotas
   here with `admin.v1`'s `SetUserLimits` (`AdminService::set_user_limits` →
-  `users::set_limits`). Each user carries its own `UserLimits` (`users.max_scripts`,
-  `max_sessions`, `max_size`), counting only what it alone has. Registration creates user +
-  session in one transaction, with `DEFAULT_USER_LIMITS` (5 scripts, 1 session, 5 MiB — also
-  the columns' defaults), or `ADMIN_USER_LIMITS` (200 scripts, 3 sessions, 10 GiB) for the
+  `users::set_limits`). Each user carries its own `UserLimits` (`users.max_sessions`,
+  `max_size`), counting only what it alone has. Registration creates user +
+  session in one transaction, with `DEFAULT_USER_LIMITS` (1 session, 5 MiB — also
+  the columns' defaults), or `ADMIN_USER_LIMITS` (3 sessions, 10 GiB) for the
   admin `AdminBootstrap` names. Quotas are enforced in `service.rs` inside the caller's unit
   of work: size (`changelog::record` → `users::add_to_total_size`, `QuotaExceeded` →
-  `RESOURCE_EXHAUSTED` past `max_size`; `prune` releases it with `remove_from_total_size`),
-  enabled scripts (`scripts::enable` counts the user's own against `max_scripts`), open
+  `RESOURCE_EXHAUSTED` past `max_size`; `prune` releases it with `remove_from_total_size`), open
   sessions (`users::finish_login`/`replace_session_id` count the user's own non-admin ones
   and return `SessionLimitReached`, carrying the user's `max_sessions`, as a normal response;
   the client retries with `replace_session_id`). A lowered limit keeps what the user already
@@ -163,14 +162,9 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   `ADMIN_PATH_PREFIXES` (role re-read on every call). Never add an admin RPC to a public
   service; never re-check the role in a handler. An admin can't change its own role or delete
   itself.
-  Writing scripts and icons is admin-only too: `scripts.v1`/`icons.v1` only read (and
-  enable/disable) them, and `AdminService`'s `CreateScript`/`UpdateScript`/`CreateIcon` write
-  them through the `scripts`/`icons` services, after validating every field in
-  `admin/models.rs` (`ScriptContent`). An admin updates any script, whoever owns it.
-  `admin` lists users (with their limits; filters on role/username, sorts), scripts
-  (owner/type/visibility/name) and every session server-wide, reads one user with its
-  sessions and usage (`GetUser`: `enabled_scripts`, `open_sessions`), and sets a user's
-  limits (`SetUserLimits`).
+  `admin` lists users (with their limits; filters on role/username, sorts) and every session
+  server-wide, reads one user with its sessions and usage (`GetUser`: `open_sessions`), and
+  sets a user's limits (`SetUserLimits`).
 - **audit** — the admin audit trail (`audit_events`), listed by `ListAuditEvents`. Recorded by
   the transports once a call is answered, never by a handler: `tools::auth`'s middleware for
   every call under `ADMIN_PATH_PREFIXES` made with a session (refused ones included, with their
@@ -204,17 +198,17 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   id order (a stream drops one at or before the last it sent). `PruneEntries` (`prune`) hard-deletes the caller's entries among the ids it's
   given and releases their size (`users::remove_from_total_size`) in one unit of work: only
   clients can tell a dead entry (superseded, or about a deleted subject) from a live one.
-- **icons** — images other entities point at by id (a script's `icon_id`), stored in clear and
-  readable by any signed-in user, created only by admins (`admin.v1`'s `CreateIcon`).
-  Immutable once created, so clients cache them by id for good; `create` dedups by SHA-256 of
-  the content (same image → same id). Max 1 MiB. Not linked to any user: the table has no
-  creator column. `scripts` checks an `icon_id` exists (`IconsService::exists`) on
-  create/update.
+- **No scripts nor icons** — the script store (fyde-lab/store) publishes, reviews and serves
+  them, and clients (`../sdk`) list and fetch them from it directly; which scripts a user
+  installed travels only in its encrypted changelog (each installation carrying the store's
+  URL of its exact version). Never add script logic here. The old `scripts`/`icons` tables
+  (from `0001`, unread since `0004`) stay until `fyde-store import-from-server` has copied
+  them into the store; a later migration drops them.
 - **reports** (`reports.v1.ReportsService`) — `UploadReport` stores a report a client generated
   after running a script (a JSON object stored as sent, optional user note, device type, client
   id, script id + version, duration). Requires a session but is **never linked to a user**: the
   handler only checks a session exists, `UploadReport` has no user field and the table no
-  user/account/session column. `script_id` doesn't reference `scripts`, so reports outlive it.
+  user/account/session column. `script_id` is the store's id, referencing nothing here.
   Uploads are rate limited per session (`MAX_UPLOADS_PER_WINDOW` per `UPLOAD_WINDOW`, in memory:
   `UploadReport.uploader_session_id` is that key only, never stored), `RESOURCE_EXHAUSTED` past it.
   Admins read them through `admin.v1`'s `ListReports` (newest first, without content; filters on
@@ -222,8 +216,7 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   `error_code` from the JSON) and `GetReport`.
 - **mcp** (`domains/mcp/`) — an MCP server (rmcp, streamable HTTP, stateless, JSON
   responses) on its own port, exposing administration to AI agents: one tool per
-  `admin.v1`/`clients.v1` RPC, plus what the admin panel reads elsewhere (`get_script`
-  with its source, `get_icon`). A transport adapter like a
+  `admin.v1`/`clients.v1` RPC. A transport adapter like a
   `grpc_handler.rs` (`handler.rs` tools, `models.rs` JSON shapes): no business logic, it
   calls the same services. **Adding an admin RPC means adding its tool too.** Every HTTP
   request must carry `authorization: Bearer <session token>` of an admin, checked per
@@ -232,7 +225,7 @@ Postgres types: `UUID` ids (`uuid::Uuid`), `BYTEA`, `BIGINT` (decoded as `i64`; 
   bearer token is the guard). Domain failures are tool errors (`isError`, message shown
   to the model); storage faults are logged and answered generically.
 - **usage** (`usage.v1.UsageService`) — `GetUsage` reports the caller's own limits and what
-  it uses of each (enabled scripts, non-admin open sessions, total size), reading each figure
+  it uses of each (non-admin open sessions, total size), reading each figure
   from its owning domain; the user always comes from the session, never the request.
 
 ## Rules

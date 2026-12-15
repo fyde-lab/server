@@ -1,8 +1,7 @@
 //! An MCP (Model Context Protocol) server exposing the server's
 //! administration to AI agents: every action of the admin API
-//! (`admin.v1.AdminService`, `clients.v1.ClientsService`) and what the admin
-//! panel reads besides (a script's source, icons) is
-//! a tool — the reports clients upload after a run especially, which is what
+//! (`admin.v1.AdminService`, `clients.v1.ClientsService`) is a tool — the
+//! reports clients upload after a run especially, which is what
 //! an agent investigating failing scripts needs.
 //!
 //! A transport adapter only, like a `grpc_handler.rs`: no storage, no
