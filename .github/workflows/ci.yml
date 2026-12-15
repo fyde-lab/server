@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
   pull_request:
+    # labeled/unlabeled: re-run when `breaking-change` (see buf breaking) is
+    # added or removed.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -27,8 +30,10 @@ jobs:
         working-directory: protos
         run: buf lint
 
+      # A PR labeled `breaking-change` breaks the protos on purpose (its
+      # clients' PRs land with it), so the check is skipped for it.
       - name: buf breaking
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-change')
         working-directory: protos
         run: buf breaking --against '../.git#ref=origin/${{ github.event.pull_request.base.ref }},subdir=protos'
 
