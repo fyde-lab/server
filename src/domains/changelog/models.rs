@@ -33,8 +33,8 @@ pub struct ChangelogEntry {
     /// by the client. Clients order and dedupe entries per session (by a
     /// sequence number inside `encrypted_content`). Sessions are
     /// soft-deleted, so it stays a valid reference once the session is
-    /// closed. `None` only for entries recorded before the column existed.
-    pub(super) session_id: Option<Uuid>,
+    /// closed.
+    pub(super) session_id: Uuid,
     pub(super) encrypted_content: Vec<u8>,
     /// The size, in bytes, of `encrypted_content`. Filled in by
     /// `DefaultService::record` from `encrypted_content.len()` when the
@@ -54,7 +54,7 @@ impl ChangelogEntry {
         self.user_id
     }
 
-    pub fn session_id(&self) -> Option<Uuid> {
+    pub fn session_id(&self) -> Uuid {
         self.session_id
     }
 
@@ -157,7 +157,7 @@ impl FakeChangelogEntry {
             entry: ChangelogEntry {
                 id: Uuid::now_v7(),
                 user_id: Uuid::new_v4(),
-                session_id: Some(Uuid::now_v7()),
+                session_id: Uuid::now_v7(),
                 encrypted_content,
                 size_byte,
             },
@@ -175,7 +175,7 @@ impl FakeChangelogEntry {
     }
 
     pub(crate) fn with_session_id(mut self, session_id: Uuid) -> Self {
-        self.entry.session_id = Some(session_id);
+        self.entry.session_id = session_id;
         self
     }
 
@@ -219,7 +219,7 @@ mod tests {
             ChangelogEntry {
                 id,
                 user_id,
-                session_id: Some(session_id),
+                session_id,
                 encrypted_content: vec![1, 2, 3],
                 size_byte: 3,
             }

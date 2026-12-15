@@ -1013,7 +1013,8 @@ mod tests {
         let second = Uuid::now_v7();
         for id in [first, second] {
             sqlx::query(
-                "INSERT INTO changelog (id, user_id, encrypted_content, size_byte) VALUES ($1, $2, 'x', 1)",
+                "INSERT INTO changelog (id, user_id, session_id, encrypted_content, size_byte) \
+                 VALUES ($1, $2, (SELECT id FROM sessions WHERE user_id = $2), 'x', 1)",
             )
             .bind(id)
             .bind(user_id)
