@@ -716,6 +716,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_stored_without_settings_reads_as_having_none() {
+        let (storage, pool) = storage().await;
+        let user_id = Uuid::now_v7();
+        insert_user(&pool, user_id).await;
+        let script_id = Uuid::now_v7();
+        insert_script(&pool, script_id, user_id).await;
+
+        let fetched = storage.fetch_by_id(script_id).await.unwrap().unwrap();
+
+        assert_eq!(fetched.settings, ScriptSettings::default());
+    }
+
+    #[tokio::test]
     async fn fetching_an_unknown_id_returns_none() {
         let (storage, _pool) = storage().await;
 

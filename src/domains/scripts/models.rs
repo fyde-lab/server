@@ -39,9 +39,7 @@ pub struct ScriptParameter {
     pub secret: bool,
     /// The only values a [`ScriptParameterType::String`] parameter accepts,
     /// offered by the client as a select, in this order. Empty means free
-    /// input. `#[serde(default)]` so rows persisted before choices existed
-    /// read as having none.
-    #[serde(default)]
+    /// input.
     pub choices: Vec<ScriptParameterChoice>,
 }
 
@@ -61,40 +59,11 @@ pub struct ScriptParameterChoice {
 /// field.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScriptSettings {
-    /// Keyed by the parameter's machine name. See [`legacy_parameters`] for
-    /// the older shape still found in persisted rows.
-    #[serde(default, deserialize_with = "legacy_parameters")]
+    /// Keyed by the parameter's machine name.
     pub parameters: HashMap<String, ScriptParameter>,
     /// The only hosts (or subdomains of them) this script's HTTP/browser
-    /// calls may reach. Empty means unrestricted. `#[serde(default)]` so
-    /// rows persisted before this field existed still deserialize.
-    #[serde(default)]
+    /// calls may reach. Empty means unrestricted.
     pub allowed_domains: Vec<String>,
-}
-
-/// Reads [`ScriptSettings::parameters`], also accepting the list rows were
-/// persisted with before parameters were keyed by machine name (the
-/// migration's `{"parameters":[]}` default, and what every script was
-/// stored with while the gRPC handler dropped parameters). A list carries
-/// no machine names to key its entries by, so it reads as no parameters;
-/// the next update of the script stores the current shape.
-fn legacy_parameters<'de, D>(
-    deserializer: D,
-) -> std::result::Result<HashMap<String, ScriptParameter>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Parameters {
-        Keyed(HashMap<String, ScriptParameter>),
-        Legacy(#[allow(dead_code, reason = "only its shape matters")] Vec<serde::de::IgnoredAny>),
-    }
-
-    Ok(match Parameters::deserialize(deserializer)? {
-        Parameters::Keyed(parameters) => parameters,
-        Parameters::Legacy(_) => HashMap::new(),
-    })
 }
 
 /// A user-authored script.
@@ -626,25 +595,6 @@ impl FakeScriptMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_parameter_persisted_before_choices_reads_with_none() {
-        let settings: ScriptSettings = serde_json::from_str(
-            r#"{"parameters":{"username":{"label":"Identifiant","parameter_type":"string"}}}"#,
-        )
-        .unwrap();
-
-        assert_eq!(settings.parameters["username"].choices, Vec::new());
-    }
-
-    #[test]
-    fn settings_persisted_with_a_parameter_list_read_as_no_parameters() {
-        let settings: ScriptSettings =
-            serde_json::from_str(r#"{"parameters":[],"allowed_domains":["example.com"]}"#).unwrap();
-
-        assert_eq!(settings.parameters, HashMap::new());
-        assert_eq!(settings.allowed_domains, vec!["example.com".to_string()]);
-    }
 
     #[test]
     fn settings_round_trip_through_json() {
