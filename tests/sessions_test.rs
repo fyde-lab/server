@@ -95,16 +95,18 @@ async fn a_device_lists_the_users_sessions_and_closes_another_one() {
             .context("upload from the closed session should fail")?;
         // The laptop's changelog stream re-checks its session every 15 s
         // and, once the server rejects it, ends the session on the laptop
-        // (wiping its keys). If that already happened, the upload fails on
-        // the laptop itself, unable to encrypt without a master key, before
-        // reaching the server; otherwise the server rejects it.
+        // (wiping its session id and keys). If that already happened, the
+        // upload fails on the laptop itself, signed out (or unable to
+        // encrypt without a master key), before reaching the server;
+        // otherwise the server rejects it.
         let connected = laptop
             .is_connected()
             .await
             .context("failed to check the laptop's session")?;
         ensure!(
             err.code() == ErrorCode::SessionExpired
-                || (err.code() == ErrorCode::Encryption && !connected),
+                || (matches!(err.code(), ErrorCode::NotSignedIn | ErrorCode::Encryption)
+                    && !connected),
             "unexpected error from the closed session: {err}"
         );
         ensure!(!connected, "the closed session is still open on the laptop");

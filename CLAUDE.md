@@ -45,7 +45,8 @@ task lint-protos            # = cd protos && buf lint
 One buf module, published by CI on every push to `master` to `buf.build/fyde-lab/api`, which
 is where `../sdk` fetches it from. This server compiles `protos/` directly, so a proto change
 and its implementation land in the same commit. A proto change is done only when `buf lint`
-passes; CI also runs `buf breaking` against the PR base, so breaking changes fail.
+passes; CI also runs `buf breaking` against the PR base, so breaking changes fail, unless
+the PR carries the `breaking-change` label (a deliberate break, its clients' PRs landing with it).
 
 ## Architecture
 
